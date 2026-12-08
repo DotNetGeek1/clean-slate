@@ -13,12 +13,13 @@ use clean_slate_native_abi::storage_v2::{
     V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES, V2_MAX_DATA_BYTES,
     V2_MAX_SLICE_BYTES,
 };
+use clean_slate_store::slatefs::MAX_SESSIONS;
 use clean_slate_store::slatefs::{
     commit_objects, format, DatasetClass, MountOptions, ObjectKind, Scope, Volume,
 };
 use clean_slate_store::slatefs_service::{
     service_format_request, Attested, CapabilityScopes, ServiceNames, SlateService, V2Request,
-    SERVICE_HEAP_BYTES,
+    ENDED_SESSION_BYTES, SERVICE_HEAP_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
 };
 
 struct Counting;
@@ -104,7 +105,7 @@ impl BlockDevice for Ram {
 struct Scopes(BTreeMap<u64, Scope>);
 
 impl CapabilityScopes for Scopes {
-    fn scope(&mut self, capability: u64, _: u64) -> Option<Scope> {
+    fn scope(&mut self, capability: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
         self.0.get(&capability).copied()
     }
 }
@@ -210,28 +211,92 @@ fn host_measurement_of_peak_service_heap_for_a_representative_workload() {
         };
         serve(&mut service, *session, header, &[], &mut out);
     }
-    let header = V2Header {
-        object_id: home.id,
-        epoch: home.epoch,
-        arg: 64,
-        ..V2Header::new(V2Op::List)
-    };
-    for _ in 0..8 {
-        serve(&mut service, 1, header, &[], &mut out);
+    // The whole folder, page by page: each page resumes after the last name of the one before.
+    let mut cursor = [0u8; 255];
+    let mut cursor_len = 0;
+    let mut pages = 0;
+    let mut listed = 0;
+    loop {
+        let header = V2Header {
+            object_id: home.id,
+            epoch: home.epoch,
+            arg: 64,
+            input_len: cursor_len as u64,
+            ..V2Header::new(V2Op::List)
+        };
+        let written = serve(&mut service, 1, header, &cursor[..cursor_len], &mut out);
+        if written == V2_COMPLETION_BYTES {
+            break;
+        }
+        pages += 1;
+        let mut at = V2_COMPLETION_BYTES;
+        while at < written {
+            let (record, len) = V2Record::decode(&out[at..written]).unwrap();
+            cursor[..record.name.len()].copy_from_slice(record.name);
+            cursor_len = record.name.len();
+            listed += 1;
+            at += len;
+        }
     }
+    assert_eq!(listed, names.len());
     service.timer_tick();
     while service.idle() {}
 
     let peak = PEAK.load(Ordering::SeqCst) - baseline;
     let count = ALLOCATIONS.load(Ordering::SeqCst) - allocations;
     let stats = service.stats();
+
+    // The session tables: 1,024 sessions admitted (a write naming a stale epoch admits the
+    // session and records nothing), then all ended.
+    let before = LIVE.load(Ordering::SeqCst);
+    // The workload's 8 sessions hold records and count against the bound.
+    let admit_count = MAX_SESSIONS - 8;
+    let (_, id, epoch) = files[0];
+    for session in 0..admit_count as u64 {
+        let header = V2Header {
+            sequence: 1,
+            object_id: id,
+            epoch: epoch + 1,
+            input_len: 1,
+            ..V2Header::new(V2Op::WriteAt)
+        };
+        let attested = Attested {
+            holder: 10_000 + session,
+            session: 10_000 + session,
+            capability: CAP,
+            rights: 0,
+            capacity: V2_MAX_SLICE_BYTES as u64,
+            epoch: 0,
+        };
+        let written = service.serve(&V2Request { header, attested }, b"x", &mut out);
+        let completion = V2Completion::decode(&out[..written]).unwrap();
+        assert_eq!(completion.status, V2Status::Stale);
+    }
+    let admitted = LIVE.load(Ordering::SeqCst) - before;
+    for session in 0..admit_count as u64 {
+        service.session_ended(10_000 + session);
+    }
+    while service.idle() {}
+    assert_eq!(service.ended_sessions(), (admit_count, 0));
+    let ended = LIVE.load(Ordering::SeqCst).saturating_sub(before);
+    let per_session = admitted / admit_count;
+    let per_ended = ended / admit_count;
+
     let generation = service.coordinator().unwrap().volume().generation();
     let device = service.into_device().unwrap();
     eprintln!(
         "HOST MEASUREMENT (not the QEMU gate): peak service heap {peak} B of the {SERVICE_HEAP_BYTES} B \
-         budget; {count} allocations; {} requests ({} reads, {} mutations); device {} reads, {} writes, \
-         {} flushes; final generation {generation}",
+         budget; {count} allocations; {} requests ({} reads, {} mutations, {pages} list pages); device {} \
+         reads, {} writes, {} flushes; final generation {generation}; session tables {per_session} B per \
+         admitted session ({admitted} B for {admit_count}); {per_ended} B per ended session kept for the \
+         boot ({ended} B for {admit_count})",
         stats.requests, stats.reads, stats.mutations, device.reads, device.writes, device.flushes
     );
     assert!(peak < SERVICE_HEAP_BYTES, "peak {peak} B");
+    assert!(pages >= 7, "{pages} pages");
+    assert!(
+        per_session <= SESSION_TABLE_BYTES_PER_SESSION,
+        "{per_session} B"
+    );
+    assert!(per_ended <= ENDED_SESSION_BYTES, "{per_ended} B");
 }

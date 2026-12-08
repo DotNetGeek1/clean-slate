@@ -10,63 +10,70 @@
 //!
 //! **Which engine serves a disk** ([`detect`]). Only what is on the disk decides. The v4
 //! superblock magic in either superblock block keeps the v4 path; the SlateFS selector magic
-//! in the first sector of any of the four selector copies selects this module; anything
-//! else (a blank disk, or one holding something neither knows) goes to the v4 path, which
-//! formats only a blank disk and refuses the rest. All four selector copies are looked at
-//! because a SlateFS volume whose page-0 copy was destroyed reads blank in both v4
-//! superblock blocks, and the v4 path would format it. Detection only reads. Nothing in
-//! this module ever formats: a SlateFS volume is made by an explicit formatter (the lane's,
-//! on the host), never by the service.
+//! in the first sector of any of the four selector copies selects this module; a disk whose
+//! v4 superblock blocks and SlateFS genesis pages (0 to 6) are all zero is blank (the v4 path
+//! formats it); anything else is unknown (the v4 path refuses it without writing). All four
+//! copies and the genesis pages are looked at because a SlateFS volume whose selector sectors
+//! were destroyed reads blank in both v4 superblock blocks, and the v4 path would format it.
+//! Detection only reads. Nothing in this module ever formats.
 //!
-//! **Mount** ([`SlateService::start`]). A read-write mount, with the 4 MiB page cache. A
-//! volume normal mount refuses is reported as such ([`Notice::MountRefused`]) and nothing is
-//! served: no older generation is mounted, and the read-only administrative inspection is
-//! offered, not opened ([`SlateService::into_recovery_inspection`] is the explicit,
-//! administrative entry point; no automatic path reaches it). Degraded selector redundancy is
-//! reported ([`Notice::DegradedRedundancy`]).
+//! **Mount** ([`SlateService::start`]). Every check that can refuse (normal mount itself, the
+//! record features, the boot plan) runs on a read-only mount, which never writes; only then is
+//! the volume mounted read-write (which may restore degraded selector redundancy) with the
+//! 4 MiB page cache. A volume normal mount refuses is reported as such
+//! ([`Notice::MountRefused`]) and nothing is served: no older generation is mounted, and the
+//! read-only administrative inspection is offered, not opened
+//! ([`SlateService::into_recovery_inspection`] is the explicit entry point).
 //!
 //! **Boot or restart** ([`boot_plan`]). A pure function of what the kernel hands the instance
-//! (#709) and the volume record's boot epoch: no epoch handed over is a new boot
-//! (`start_boot`); an epoch handed over that equals the volume's is a same-boot restart
-//! (`resume` with it); a handed-over 0, or one that differs from the volume's, is refused and
-//! nothing is served, since neither call could then keep exactly-once.
+//! (#709) and the volume record's boot epoch: nothing handed over is a new boot
+//! (`start_boot`); an epoch equal to the volume's is a same-boot restart (`resume`); a
+//! handed-over 0, or one that differs from the volume's, is refused and nothing is served.
 //!
-//! **Requests** ([`SlateService::serve`]). The kernel-attested values ([`Attested`], read
-//! from the kernel-written part of the request frame, never from the client's header) give
-//! the session and the capability. The capability is turned into the engine scope it reaches
-//! by a [`CapabilityScopes`]; until alias records exist (#706) the service has
-//! [`NoAliases`], which resolves nothing, so every request is `NotFound`. Nothing here names
-//! a fixed launch ID or maps one by name. A mutation runs `admit`, then `begin`, `stage` and
-//! `commit` in one step, then `run`; anything that fails before `commit` is `abandon`ed. Every
-//! target is first opened through `read_as` with the capability's scope (source and
-//! destination of a rename both), in the same serial step, so the engine checks subtree reach
-//! and the handle's epoch; `Denied` and out-of-scope answer `NotFound`, byte for byte as
-//! absence does.
+//! **Requests** ([`SlateService::serve`]). The kernel-attested values ([`Attested`], from the
+//! kernel-written part of the frame, never from the client's header) give the session, the
+//! holder and the capability; a session number is bound to the holder first admitted with
+//! it. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
+//! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
+//! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
+//! names a fixed launch ID or maps one by name. Reads take no admission slot: an admitted
+//! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
+//! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
+//! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
+//! step; anything that fails before `commit` is `abandon`ed. `Denied` and out of scope answer
+//! `NotFound` with the same status, generation and length as absence; the time taken can
+//! differ (an out-of-scope object costs an ancestry walk).
 //!
-//! **Sequences.** Reads (lookup, list, read-at) and commit run nothing durable: their
-//! sequence is echoed, never checked. A mutation's sequence is its session's mutation
-//! sequence (the coordinator's: the latest recorded plus one). Its completion carries the
-//! generation that recorded it, or 0 when it was refused without a record and its sequence
-//! is still free. The same sequence again returns the recorded outcome and runs nothing.
+//! **Sequences and re-sends** (owner ruling 2026-12-08). Reads and `COMMIT` echo their
+//! sequence. A mutation's sequence is its session's mutation sequence (the latest recorded
+//! plus one), and its outcome is recorded with the request's tag. The completion's generation
+//! is the one that recorded the outcome, or 0 when nothing was recorded and the sequence is
+//! still free. The same sequence with the identical request returns the recorded outcome (or,
+//! if nothing was recorded, runs once); with a different request it is refused `Invalid`,
+//! nothing run. v2 has no inquiry operation: after `UnknownOutcome` the client re-sends the
+//! identical request with the same sequence, and that re-send is the inquiry.
 //!
-//! **Unknown outcomes.** A commit whose outcome is unknown is answered
-//! [`V2Status::UnknownOutcome`] and never re-issued by the service: the volume is reopened and
-//! the coordinator resumed with the same boot epoch, and the operation is gone from it.
+//! **Unknown outcomes.** Answered [`V2Status::UnknownOutcome`]; the volume is reopened and the
+//! coordinator resumed with the same boot epoch. The service never runs the operation again
+//! on its own; only the client's identical re-send can, and only if it was not recorded.
 //!
-//! **Sessions end** ([`SlateService::session_ended`]) when the kernel says so (#710): the
-//! session's temporaries are abandoned and its record retired, and the service never presents
-//! it again, even if a request for it arrives.
+//! **Sessions end** ([`SlateService::session_ended`]) when the kernel says so (#710): the end
+//! is queued and presented a few per step; the coordinator abandons the session's temporaries
+//! and retires its record, and a number whose end it took is never presented again. After a
+//! reopen, every ended session that still has a record is presented again.
 //!
-//! **Housekeeping** ([`SlateService::idle`]): one idle `run_once` per call while
-//! `housekeeping_pending()` and neither `housekeeping_blocked()` nor `housekeeping_failed()`;
-//! while either is set, only after a client commit or a timer tick ([`SlateService::timer_tick`]),
-//! once. It never loops on its own.
+//! **Housekeeping** ([`SlateService::idle`], [`SlateService::after_completion`]): one
+//! `run_once` per idle call while `housekeeping_pending()` and neither `housekeeping_blocked()`
+//! nor `housekeeping_failed()`; while either is set, only after a client commit or a timer
+//! tick, once; and under sustained requests one step every [`HOUSEKEEPING_EVERY`] completions.
+//! It never loops on its own.
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
-//! constants.
+//! constants, the session tables at `MAX_SESSIONS` included; ended sessions grow by up to
+//! [`ENDED_SESSION_BYTES`] each for the rest of the boot.
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -86,9 +93,10 @@ use clean_slate_service_fixtures::{
 use crate::slatefs::{
     Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
     MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
-    RecoveryInspection, ResultObject, Scope, SessionId, SlateError, Volume, DEFAULT_CACHE_BYTES,
-    DIRTY_PLAN_BYTES, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES,
-    MAX_LIST_ENTRIES, PAGE_SIZE, SELECTOR_MAGIC, TEMPORARY_NAME,
+    RecoveryInspection, RequestTag, ResultObject, Scope, SessionId, SlateError, Volume,
+    DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ORPHAN_RECORDS,
+    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE,
+    SELECTOR_MAGIC, TEMPORARY_NAME,
 };
 use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
 
@@ -105,6 +113,21 @@ pub const SERVICE_HELD_PAYLOAD_BYTES: usize = MAX_IO_BYTES;
 /// The bound on the cache's index per cached page that the #557 tests pin (125 bytes
 /// measured; 160 allowed).
 pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
+/// The bound on what one session costs while it counts against `MAX_SESSIONS`: the
+/// coordinator's session map entry (16-byte ID, 24-byte state) and its durable-set entry (16),
+/// this module's holder binding (16) and a queued end (8), with ordered-map node overhead.
+/// The host measurement (`store/tests/slatefs_service_memory.rs`) checks it holds.
+pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
+/// The bound on what one ended session costs for the rest of the boot: the coordinator's set
+/// of ended sessions (16-byte ID) and this module's (8), with node overhead. This grows with
+/// every session ended in a boot and is not bounded by `MAX_SESSIONS`; the host measurement
+/// checks the per-session figure.
+pub const ENDED_SESSION_BYTES: usize = 96;
+/// Served requests between two housekeeping steps under sustained load
+/// ([`SlateService::after_completion`]).
+pub const HOUSEKEEPING_EVERY: u64 = 16;
+/// Session ends attempted per step.
+pub const ENDS_PER_STEP: usize = 4;
 
 const _: () = assert!(SERVICE_CACHE_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(DIRTY_PLAN_BYTES == 5 * 256 * 1024);
@@ -124,8 +147,10 @@ pub struct MemoryBudget {
     /// The request frame, the kernel's staging copy of a request's input and the buffer the
     /// completion and its output are built in.
     pub ipc: usize,
-    /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's
-    /// own overhead.
+    /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
+    pub session_tables: usize,
+    /// What is left for the engine's other indexes, decoded nodes, scratch, the heap's own
+    /// overhead and the per-boot growth of ended sessions ([`ENDED_SESSION_BYTES`] each).
     pub remainder: usize,
 }
 
@@ -150,10 +175,20 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
     .iter()
     .try_fold(0usize, |sum, part| sum.checked_add(*part))
     .ok_or(BudgetError::Exceeded)?;
-    let fixed = [cache, DIRTY_PLAN_BYTES, held_payload, cache_index, ipc]
-        .iter()
-        .try_fold(0usize, |sum, part| sum.checked_add(*part))
+    let session_tables = MAX_SESSIONS
+        .checked_mul(SESSION_TABLE_BYTES_PER_SESSION)
         .ok_or(BudgetError::Exceeded)?;
+    let fixed = [
+        cache,
+        DIRTY_PLAN_BYTES,
+        held_payload,
+        cache_index,
+        ipc,
+        session_tables,
+    ]
+    .iter()
+    .try_fold(0usize, |sum, part| sum.checked_add(*part))
+    .ok_or(BudgetError::Exceeded)?;
     let remainder = SERVICE_HEAP_BYTES
         .checked_sub(fixed)
         .ok_or(BudgetError::Exceeded)?;
@@ -164,6 +199,7 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
         held_payload,
         cache_index,
         ipc,
+        session_tables,
         remainder,
     })
 }
@@ -203,6 +239,47 @@ pub fn service_format_request(
     }
 }
 
+// --- Request tags -------------------------------------------------------------------------
+
+/// The tag the coordinator records with a mutation's outcome (#550 owner ruling 2026-12-08):
+/// 64-bit FNV-1a over a versioned, length-delimited encoding of everything that makes the
+/// request what it is: the op, object ID, epoch, expected revision, `arg`, destination epoch,
+/// the capability's resource ID and the whole input (names and payload). The sequence is not in
+/// it: the record is keyed by the session and holds the sequence.
+///
+/// Its only job is to tell an identical re-send from a different request on the same sequence.
+/// The only party that can choose requests on a session is that session's client, which can at
+/// most get back its own earlier outcome, so collision resistance against an adversary is not
+/// needed and FNV gives none; accidental collisions between two different requests are about
+/// 2^-64 for unstructured inputs. Not CRC-32C twice with different prefixes: CRC is linear, so
+/// for inputs of one length two prefixed CRCs collide together, which leaves 32 bits.
+pub fn request_tag(header: &V2Header, input: &[u8], capability: u64) -> RequestTag {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    feed(b"clean-slate v2 request tag 1\0");
+    feed(&header.op.as_u16().to_le_bytes());
+    for word in [
+        header.object_id,
+        header.epoch,
+        header.expected_revision,
+        header.arg,
+        header.destination_epoch,
+        capability,
+        input.len() as u64,
+    ] {
+        feed(&word.to_le_bytes());
+    }
+    feed(input);
+    RequestTag(hash)
+}
+
 // --- Detection ----------------------------------------------------------------------------
 
 /// What the first sectors of a disk say.
@@ -212,8 +289,8 @@ pub enum DiskKind {
     V4,
     /// A SlateFS selector copy's magic: this module.
     SlateFs,
-    /// Both v4 superblock blocks and every selector copy's first sector are zero: the v4
-    /// path, which formats it as v4.
+    /// Every byte of the two v4 superblock blocks and of the pages SlateFS genesis writes
+    /// (pages 0 to 6) is zero: the v4 path, which formats it as v4.
     Blank,
     /// Something neither knows: the v4 path, which refuses it without writing.
     Unknown,
@@ -226,8 +303,11 @@ impl DiskKind {
     }
 }
 
-/// Reads the two v4 superblock blocks and the first sector of each SlateFS selector copy
-/// (pages 0 to 3) and says which engine the disk belongs to. Reads only.
+/// Reads the two v4 superblock blocks and the pages SlateFS genesis writes (pages 0 to 6: the
+/// four selector copies and the first tree roots) and says which engine the disk belongs to.
+/// "Blank" is precise: every one of those bytes zero. A SlateFS volume whose selector sectors
+/// were all destroyed still has tree pages there, so it is `Unknown` (the v4 path refuses it
+/// without writing), never blank. Reads only.
 pub fn detect<D: BlockDevice>(device: &mut D) -> Result<DiskKind, BlockIoError> {
     let geometry = device.geometry();
     let sector = geometry.logical_block_size() as usize;
@@ -245,14 +325,18 @@ pub fn detect<D: BlockDevice>(device: &mut D) -> Result<DiskKind, BlockIoError> 
     let mut slatefs = false;
     if sector == 512 || sector == PAGE_SIZE {
         let per_page = (PAGE_SIZE / sector) as u64;
-        for page in 0..4u64 {
-            let lba = page * per_page;
-            if lba >= geometry.block_count() {
-                break;
+        for page in 0..GENESIS_RESERVED_PAGES {
+            for index in 0..per_page {
+                let lba = page * per_page + index;
+                if lba >= geometry.block_count() {
+                    break;
+                }
+                device.read_blocks(lba, 1, &mut bytes)?;
+                if page < 4 && index == 0 {
+                    slatefs |= bytes.starts_with(&SELECTOR_MAGIC);
+                }
+                all_zero &= bytes.iter().all(|byte| *byte == 0);
             }
-            device.read_blocks(lba, 1, &mut bytes)?;
-            slatefs |= bytes.starts_with(&SELECTOR_MAGIC);
-            all_zero &= bytes.iter().all(|byte| *byte == 0);
         }
     }
     Ok(if slatefs {
@@ -364,8 +448,9 @@ pub fn decode_v2_frame(frame: &ObjectServiceRequest) -> Option<V2Request> {
 /// Turns a kernel capability into the engine scope it reaches. The production one is the alias
 /// record's (#706); until then the service has [`NoAliases`].
 pub trait CapabilityScopes {
-    /// The scope capability `capability` (frame epoch `epoch`) reaches, or `None`.
-    fn scope(&mut self, capability: u64, epoch: u64) -> Option<Scope>;
+    /// The scope capability `capability` (frame epoch `epoch`, rights `rights`) reaches for
+    /// `holder`, or `None`. All four are the kernel's.
+    fn scope(&mut self, capability: u64, epoch: u64, rights: u64, holder: u64) -> Option<Scope>;
 }
 
 /// Resolves no capability: until alias records exist (#706), no fixed launch ID or folder
@@ -374,7 +459,7 @@ pub trait CapabilityScopes {
 pub struct NoAliases;
 
 impl CapabilityScopes for NoAliases {
-    fn scope(&mut self, _: u64, _: u64) -> Option<Scope> {
+    fn scope(&mut self, _: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
         None
     }
 }
@@ -403,6 +488,8 @@ pub enum Notice {
     MountRefused(SlateError),
     /// The boot plan refused.
     BootRefused(BootRefusal),
+    /// The volume lacks incompatible features the service needs (these bits).
+    MissingFeatures { missing: u64 },
     /// The coordinator could not open.
     OpenFailed(ObjectError),
     /// Serving, with this boot epoch (for the kernel's handover, #709).
@@ -416,6 +503,8 @@ pub enum Notice {
     HousekeepingSuspended(ObjectError),
     /// A commit's outcome was unknown; the volume was reopened and the coordinator resumed.
     Reopened,
+    /// Notices of a kind already waiting to be taken were dropped (this many).
+    Dropped(u64),
 }
 
 impl fmt::Display for Notice {
@@ -430,6 +519,11 @@ impl fmt::Display for Notice {
             Self::BootRefused(refusal) => write!(
                 f,
                 "storage: the SlateFS volume was not opened ({refusal:?}); nothing is served."
+            ),
+            Self::MissingFeatures { missing } => write!(
+                f,
+                "storage: the SlateFS volume lacks incompatible features {missing:#x} the \
+                 service needs; nothing is served."
             ),
             Self::OpenFailed(error) => write!(
                 f,
@@ -467,6 +561,7 @@ impl fmt::Display for Notice {
                 f,
                 "storage: a commit's outcome was unknown; the volume was reopened"
             ),
+            Self::Dropped(count) => write!(f, "storage: {count} repeated notices dropped"),
         }
     }
 }
@@ -482,6 +577,9 @@ pub struct ServiceStats {
     /// Idle housekeeping `run_once` calls.
     pub housekeeping_runs: u64,
     pub sessions_ended: u64,
+    /// Session ends dropped: the queue was full, or the volume was not serving or failed
+    /// closed (the kernel redelivers them to the next instance, #710).
+    pub ends_dropped: u64,
 }
 
 enum State<D> {
@@ -499,13 +597,20 @@ pub struct SlateService<D, R> {
     state: State<D>,
     scopes: R,
     boot_epoch: u64,
-    /// Kernel session numbers ended in this boot epoch: never presented again.
+    /// Kernel session numbers whose end the coordinator took (admitted or recorded): never
+    /// presented again, and presented again to a reopened coordinator for retirement.
     ended: BTreeSet<u64>,
-    /// Ended sessions whose `end_session` has not succeeded yet.
-    pending_ends: BTreeSet<u64>,
+    /// Ends still to present, at most `MAX_SESSIONS`.
+    pending_ends: VecDeque<u64>,
+    /// The holder each admitted session number was first used by.
+    holders: BTreeMap<u64, u64>,
     /// One housekeeping try armed by a client commit or a timer tick.
     armed: bool,
+    /// Requests served since the last housekeeping step.
+    served_since_housekeeping: u64,
+    /// At most one notice of each kind waits; repeats are counted.
     notices: Vec<Notice>,
+    dropped_notices: u64,
     cleanup_reported: bool,
     suspension_reported: bool,
     stats: ServiceStats,
@@ -520,52 +625,69 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             scopes,
             boot_epoch: 0,
             ended: BTreeSet::new(),
-            pending_ends: BTreeSet::new(),
+            pending_ends: VecDeque::new(),
+            holders: BTreeMap::new(),
             armed: false,
+            served_since_housekeeping: 0,
             notices: Vec::new(),
+            dropped_notices: 0,
             cleanup_reported: false,
             suspension_reported: false,
             stats: ServiceStats::default(),
         };
-        let volume =
-            match Volume::mount_with_cache(device, MountOptions::default(), SERVICE_CACHE_BYTES) {
-                Ok(volume) => volume,
-                Err(MountError { error, device }) => {
-                    service.notices.push(Notice::MountRefused(error));
-                    service.state = State::MountRefused(device);
-                    return service;
-                }
-            };
+        // Every check that can refuse runs on a read-only mount first, which never writes: a
+        // read-write mount may write (it restores degraded selector redundancy) before anything
+        // else could refuse.
+        let probe = match Volume::mount_with_cache(device, MountOptions { read_only: true }, 0) {
+            Ok(volume) => volume,
+            Err(MountError { error, device }) => {
+                service.notice(Notice::MountRefused(error));
+                service.state = State::MountRefused(device);
+                return service;
+            }
+        };
+        // A volume without both record features would be refused by `start_boot` (outcome
+        // records) or would refuse every temporary (orphan records): refused here, whole.
+        let missing = SERVICE_INCOMPATIBLE & !probe.selector().features.incompatible;
+        if missing != 0 {
+            service.notice(Notice::MissingFeatures { missing });
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        let plan = boot_plan(handed_over, probe.volume_record().boot_epoch);
+        if let BootPlan::Refuse(refusal) = plan {
+            service.notice(Notice::BootRefused(refusal));
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        let volume = match Volume::mount_with_cache(
+            probe.into_device(),
+            MountOptions::default(),
+            SERVICE_CACHE_BYTES,
+        ) {
+            Ok(volume) => volume,
+            Err(MountError { error, device }) => {
+                service.notice(Notice::MountRefused(error));
+                service.state = State::MountRefused(device);
+                return service;
+            }
+        };
         if !volume.mount_report().is_fully_redundant() {
-            service.notices.push(Notice::DegradedRedundancy {
+            service.notice(Notice::DegradedRedundancy {
                 restored: volume.redundancy_restore_error().is_none()
                     && volume.selector_report().is_fully_redundant(),
             });
         }
-        // A volume without both record features would be refused by `start_boot` (outcome
-        // records) or would refuse every temporary (orphan records): refused here, whole.
-        if volume.selector().features.incompatible & SERVICE_INCOMPATIBLE != SERVICE_INCOMPATIBLE {
-            service
-                .notices
-                .push(Notice::OpenFailed(ObjectError::Unsupported));
-            service.state = State::Closed(Box::new(volume));
-            return service;
-        }
-        let opened = match boot_plan(handed_over, volume.volume_record().boot_epoch) {
-            BootPlan::StartBoot => Coordinator::start_boot(volume, ServiceNames, service_options()),
+        let opened = match plan {
             BootPlan::Resume(epoch) => {
                 Coordinator::resume(volume, ServiceNames, service_options(), epoch)
             }
-            BootPlan::Refuse(refusal) => {
-                service.notices.push(Notice::BootRefused(refusal));
-                service.state = State::Closed(Box::new(volume));
-                return service;
-            }
+            _ => Coordinator::start_boot(volume, ServiceNames, service_options()),
         };
         match opened {
             Ok(coordinator) => {
                 service.boot_epoch = coordinator.boot_epoch();
-                service.notices.push(Notice::Serving {
+                service.notice(Notice::Serving {
                     boot_epoch: service.boot_epoch,
                     resumed: handed_over.is_some(),
                 });
@@ -573,11 +695,25 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 service.check_health();
             }
             Err(error) => {
-                service.notices.push(Notice::OpenFailed(error.error));
+                service.notice(Notice::OpenFailed(error.error));
                 service.state = State::Closed(error.volume);
             }
         }
         service
+    }
+
+    /// Queues a notice: at most one of each kind waits; a repeat is counted.
+    fn notice(&mut self, notice: Notice) {
+        let kind = core::mem::discriminant(&notice);
+        if self
+            .notices
+            .iter()
+            .any(|waiting| core::mem::discriminant(waiting) == kind)
+        {
+            self.dropped_notices = self.dropped_notices.saturating_add(1);
+        } else {
+            self.notices.push(notice);
+        }
     }
 
     /// Whether requests are served.
@@ -595,9 +731,20 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         }
     }
 
-    /// What the person must be told, in order, since the last call.
+    /// What the person must be told, in order, since the last call: the first notice of each
+    /// kind, and how many repeats were dropped.
     pub fn take_notices(&mut self) -> Vec<Notice> {
-        core::mem::take(&mut self.notices)
+        let mut notices = core::mem::take(&mut self.notices);
+        if self.dropped_notices > 0 {
+            notices.push(Notice::Dropped(self.dropped_notices));
+            self.dropped_notices = 0;
+        }
+        notices
+    }
+
+    /// Session numbers whose end the coordinator took, and ends still queued.
+    pub fn ended_sessions(&self) -> (usize, usize) {
+        (self.ended.len(), self.pending_ends.len())
     }
 
     pub fn stats(&self) -> ServiceStats {
@@ -647,6 +794,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// attested capacity. Returns the bytes written.
     pub fn serve(&mut self, request: &V2Request, input: &[u8], out: &mut [u8]) -> usize {
         self.stats.requests = self.stats.requests.saturating_add(1);
+        self.served_since_housekeeping = self.served_since_housekeeping.saturating_add(1);
         let capacity = usize::try_from(request.attested.capacity)
             .unwrap_or(usize::MAX)
             .min(out.len())
@@ -669,16 +817,31 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         V2_COMPLETION_BYTES + returned
     }
 
-    /// The kernel says session `session` ended (#710): it is never presented again; its
-    /// temporaries are abandoned and its record retired. An `end_session` that cannot run now
-    /// is retried by [`SlateService::idle`].
+    /// The kernel says session `session` ended (#710): its end is queued and the next step
+    /// presents it ([`ENDS_PER_STEP`] at most per step). The coordinator abandons its
+    /// temporaries and retires its record, and once it took the end the number is never
+    /// presented again. A number the coordinator never admitted and holds no record for is
+    /// simply dropped. Not serving, or failed closed, nothing can run: the end is dropped
+    /// (counted) for the kernel to redeliver to the next instance.
     pub fn session_ended(&mut self, session: u64) {
-        if session == 0 {
+        let failed_closed = match &self.state {
+            State::Serving(coordinator) => coordinator.cleanup_error().is_some(),
+            _ => true,
+        };
+        if session == 0
+            || failed_closed
+            || self.ended.contains(&session)
+            || self.pending_ends.len() >= MAX_SESSIONS
+        {
+            if session != 0 && !self.ended.contains(&session) {
+                self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(1);
+            }
             return;
         }
-        self.ended.insert(session);
-        self.pending_ends.insert(session);
-        self.finish_ends();
+        if !self.pending_ends.contains(&session) {
+            self.pending_ends.push_back(session);
+        }
+        self.step_ends();
     }
 
     /// A timer tick: arms one more housekeeping try while housekeeping is blocked or failed.
@@ -686,18 +849,38 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         self.armed = true;
     }
 
-    /// One idle step, when no request waits: a pending session end, else at most one
+    /// One idle step, when no request waits: queued session ends, else at most one
     /// housekeeping commit (see [`housekeeping_may_run`]). Returns whether another idle step
     /// may do more now; the caller calls again only while it does, and otherwise waits for a
     /// request, a session end or a timer tick. It never loops on its own.
     pub fn idle(&mut self) -> bool {
-        if !self.pending_ends.is_empty() {
-            let before = self.pending_ends.len();
-            self.finish_ends();
-            if self.pending_ends.len() < before {
-                return true;
-            }
+        if !self.pending_ends.is_empty() && self.step_ends() {
+            return true;
         }
+        let armed = core::mem::take(&mut self.armed);
+        self.housekeeping_step(armed)
+    }
+
+    /// Called after each completion has been handed back (slice 4: after
+    /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
+    /// [`HOUSEKEEPING_EVERY`] served requests, one step of queued ends or one housekeeping
+    /// commit while housekeeping may run unarmed (not blocked, not failed). Under requests
+    /// that never let the queue empty, `idle` never runs; this keeps retirement and cleanup
+    /// moving. Returns whether it did a step.
+    pub fn after_completion(&mut self) -> bool {
+        if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
+            return false;
+        }
+        self.served_since_housekeeping = 0;
+        if !self.pending_ends.is_empty() && self.step_ends() {
+            return true;
+        }
+        self.housekeeping_step(false);
+        true
+    }
+
+    /// At most one housekeeping `run_once`, if [`housekeeping_may_run`].
+    fn housekeeping_step(&mut self, armed: bool) -> bool {
         let State::Serving(coordinator) = &mut self.state else {
             return false;
         };
@@ -705,12 +888,12 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             coordinator.housekeeping_pending(),
             coordinator.housekeeping_blocked().is_some(),
             coordinator.housekeeping_failed().is_some(),
-            self.armed,
+            armed,
         );
         if !may {
             return false;
         }
-        self.armed = false;
+        self.served_since_housekeeping = 0;
         self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
         let ran = coordinator.run_once().is_ok();
         let more = ran
@@ -724,24 +907,54 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         more && self.is_serving()
     }
 
-    fn finish_ends(&mut self) {
-        let State::Serving(coordinator) = &mut self.state else {
-            return;
-        };
-        let epoch = coordinator.boot_epoch();
-        let mut done = Vec::new();
-        for session in self.pending_ends.iter().copied() {
-            match coordinator.end_session(SessionId::new(epoch, session)) {
-                // Ended; or never admitted here and holding no record: nothing to end.
-                Ok(()) | Err(ObjectError::InvalidName) => done.push(session),
-                Err(_) => break,
+    /// Presents at most [`ENDS_PER_STEP`] queued ends. An end that cannot run now goes to the
+    /// back of the queue and the step goes on with the next. Returns whether any end was
+    /// taken or dropped.
+    fn step_ends(&mut self) -> bool {
+        let mut progressed = false;
+        for _ in 0..ENDS_PER_STEP {
+            let State::Serving(coordinator) = &mut self.state else {
+                self.drop_pending_ends();
+                return progressed;
+            };
+            if coordinator.cleanup_error().is_some() {
+                self.drop_pending_ends();
+                return true;
+            }
+            let Some(session) = self.pending_ends.pop_front() else {
+                break;
+            };
+            let id = SessionId::new(coordinator.boot_epoch(), session);
+            match coordinator.end_session(id) {
+                Ok(()) => {
+                    if self.ended.insert(session) {
+                        self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
+                    }
+                    self.holders.remove(&session);
+                    progressed = true;
+                }
+                // Never admitted here and holding no record: nothing to end.
+                Err(ObjectError::InvalidName) => {
+                    self.holders.remove(&session);
+                    progressed = true;
+                }
+                Err(_) => {
+                    self.pending_ends.push_back(session);
+                    let poisoned = coordinator.is_poisoned();
+                    if poisoned {
+                        self.check_health();
+                    }
+                }
             }
         }
-        for session in done {
-            self.pending_ends.remove(&session);
-            self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
-        }
         self.check_health();
+        progressed
+    }
+
+    fn drop_pending_ends(&mut self) {
+        let dropped = self.pending_ends.len() as u64;
+        self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(dropped);
+        self.pending_ends.clear();
     }
 
     /// Reports a fail-closed cleanup or suspended housekeeping once, and reopens after a
@@ -750,27 +963,34 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let State::Serving(coordinator) = &self.state else {
             return;
         };
-        if let Some(error) = coordinator.cleanup_error() {
+        let cleanup = coordinator.cleanup_error();
+        let failed = coordinator.housekeeping_failed();
+        let poisoned = coordinator.is_poisoned();
+        if let Some(error) = cleanup {
             if !self.cleanup_reported {
                 self.cleanup_reported = true;
-                self.notices.push(Notice::CleanupFailedClosed(error));
+                self.notice(Notice::CleanupFailedClosed(error));
             }
         }
-        match coordinator.housekeeping_failed() {
+        match failed {
             Some(error) if !self.suspension_reported => {
                 self.suspension_reported = true;
-                self.notices.push(Notice::HousekeepingSuspended(error));
+                self.notice(Notice::HousekeepingSuspended(error));
             }
             None => self.suspension_reported = false,
             Some(_) => {}
         }
-        if coordinator.is_poisoned() {
+        if poisoned {
             self.reopen();
         }
     }
 
     /// After a poisoned commit: reopen the volume and resume with the same boot epoch. The
-    /// operations it held are gone; none is run again.
+    /// coordinator's operations are gone and the service runs none of them again; a client's
+    /// identical re-send is what finds out (its recorded outcome, or one run if it was not
+    /// durable). The resumed coordinator has forgotten which sessions ended, so every ended
+    /// session that still has an outcome record is presented again for retirement; admissions
+    /// start again, so the holder bindings do too.
     fn reopen(&mut self) {
         let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
             return;
@@ -779,19 +999,32 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let volume = match volume.reopen() {
             Ok(volume) => volume,
             Err(MountError { error, device }) => {
-                self.notices.push(Notice::MountRefused(error));
+                self.notice(Notice::MountRefused(error));
                 self.state = State::MountRefused(device);
+                self.drop_pending_ends();
                 return;
             }
         };
         match Coordinator::resume(volume, names, service_options(), self.boot_epoch) {
-            Ok(coordinator) => {
-                self.notices.push(Notice::Reopened);
+            Ok(mut coordinator) => {
+                self.notice(Notice::Reopened);
+                self.holders.clear();
+                // `inquire` at sequence 0: `Stale` exactly when a record exists.
+                for session in self.ended.iter().copied() {
+                    let id = SessionId::new(self.boot_epoch, session);
+                    if coordinator.inquire(id, 0) == Err(ObjectError::Stale)
+                        && !self.pending_ends.contains(&session)
+                        && self.pending_ends.len() < MAX_SESSIONS
+                    {
+                        self.pending_ends.push_back(session);
+                    }
+                }
                 self.state = State::Serving(Box::new(coordinator));
             }
             Err(error) => {
-                self.notices.push(Notice::OpenFailed(error.error));
+                self.notice(Notice::OpenFailed(error.error));
                 self.state = State::Closed(error.volume);
+                self.drop_pending_ends();
             }
         }
     }
@@ -811,13 +1044,6 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             return Err(Answer::status(V2Status::Invalid));
         }
         match header.op {
-            V2Op::Commit => {
-                // Every mutation is durable when it completes: nothing is pending.
-                let State::Serving(coordinator) = &self.state else {
-                    return Err(Answer::status(V2Status::Corrupt));
-                };
-                return Ok((coordinator.volume().generation(), 0));
-            }
             // The kernel mints no capability from a v2 completion yet.
             V2Op::OpenFolder => return Err(Answer::status(V2Status::Unsupported)),
             // The header cannot carry the replaced incarnation a replacing link names.
@@ -826,29 +1052,67 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             }
             _ => {}
         }
-        // The session is the kernel's; an ended one is never presented again.
-        if attested.session == 0 || self.ended.contains(&attested.session) {
+        // The session is the kernel's; an ended one is never presented again, and one is bound
+        // to the holder that was admitted with it.
+        if attested.session == 0
+            || self.ended.contains(&attested.session)
+            || self
+                .holders
+                .get(&attested.session)
+                .is_some_and(|holder| *holder != attested.holder)
+        {
             return Err(Answer::status(V2Status::Invalid));
         }
         let scope = self
             .scopes
-            .scope(attested.capability, attested.epoch)
+            .scope(
+                attested.capability,
+                attested.epoch,
+                attested.rights,
+                attested.holder,
+            )
             .ok_or(Answer::status(V2Status::NotFound))?;
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
         };
         let session = SessionId::new(coordinator.boot_epoch(), attested.session);
-        coordinator.admit(session).map_err(Answer::error)?;
         let revision =
             (header.expected_revision != V2_NO_REVISION_CHECK).then_some(header.expected_revision);
         let result = match header.op {
+            // Every mutation is durable when it completes: nothing is pending.
+            V2Op::Commit => Ok((coordinator.volume().generation(), 0)),
             V2Op::Lookup | V2Op::List | V2Op::ReadAt => {
                 self.stats.reads = self.stats.reads.saturating_add(1);
-                read(coordinator, session, &scope, header, input, revision, out)
+                // Reads take no admission slot. An admitted session reads as itself (its
+                // temporaries); any other reads plainly, which reaches no temporary.
+                let as_session = coordinator.is_admitted(&session).then_some(session);
+                read(
+                    coordinator,
+                    as_session,
+                    &scope,
+                    header,
+                    input,
+                    revision,
+                    out,
+                )
             }
             _ => {
                 self.stats.mutations = self.stats.mutations.saturating_add(1);
-                let result = mutate(coordinator, session, &scope, header, input, revision, out);
+                coordinator.admit(session).map_err(Answer::error)?;
+                self.holders
+                    .entry(attested.session)
+                    .or_insert(attested.holder);
+                let tag = request_tag(header, input, attested.capability);
+                let result = mutate(
+                    coordinator,
+                    session,
+                    &scope,
+                    header,
+                    input,
+                    revision,
+                    tag,
+                    out,
+                );
                 if result
                     .as_ref()
                     .is_ok_and(|(generation, _)| *generation != 0)
@@ -924,9 +1188,21 @@ fn result_of(info: &ObjectInfo) -> ResultObject {
     }
 }
 
+/// One read: as `session` when given (it reaches that session's temporaries), else plainly.
+fn read_with<D: BlockDevice, T>(
+    coordinator: &mut Coordinator<D, ServiceNames>,
+    session: Option<SessionId>,
+    read: impl FnOnce(&mut crate::slatefs::ObjectReader<'_>) -> Result<T, ObjectError>,
+) -> Result<T, ObjectError> {
+    match session {
+        Some(session) => coordinator.read_as(session, read),
+        None => coordinator.read(read),
+    }
+}
+
 fn read<D: BlockDevice>(
     coordinator: &mut Coordinator<D, ServiceNames>,
-    session: SessionId,
+    session: Option<SessionId>,
     scope: &Scope,
     header: &V2Header,
     input: &[u8],
@@ -937,12 +1213,11 @@ fn read<D: BlockDevice>(
     let written = match header.op {
         V2Op::Lookup => {
             validate_v2_name(input).map_err(|_| Answer::status(V2Status::Invalid))?;
-            let info = coordinator
-                .read_as(session, |reader| {
-                    reader.open(scope, header.object_id, header.epoch)?;
-                    reader.lookup(scope, header.object_id, input)
-                })
-                .map_err(Answer::error)?;
+            let info = read_with(coordinator, session, |reader| {
+                reader.open(scope, header.object_id, header.epoch)?;
+                reader.lookup(scope, header.object_id, input)
+            })
+            .map_err(Answer::error)?;
             put_record(out, &result_of(&info), &info.name)?
         }
         V2Op::List => {
@@ -951,12 +1226,11 @@ fn read<D: BlockDevice>(
                 .unwrap_or(MAX_LIST_ENTRIES)
                 .min(MAX_LIST_ENTRIES);
             let after = (!input.is_empty()).then_some(input);
-            let entries = coordinator
-                .read_as(session, |reader| {
-                    reader.open(scope, header.object_id, header.epoch)?;
-                    reader.list(scope, header.object_id, after, limit, revision)
-                })
-                .map_err(Answer::error)?;
+            let entries = read_with(coordinator, session, |reader| {
+                reader.open(scope, header.object_id, header.epoch)?;
+                reader.list(scope, header.object_id, after, limit, revision)
+            })
+            .map_err(Answer::error)?;
             // Only whole records that fit; a name is never cut short.
             let mut at = 0;
             for info in &entries {
@@ -977,11 +1251,10 @@ fn read<D: BlockDevice>(
                 return Err(Answer::status(V2Status::TooLarge));
             }
             let buffer = &mut out[..wanted];
-            coordinator
-                .read_as(session, |reader| {
-                    reader.read_at(scope, header.object_id, header.epoch, header.arg, buffer)
-                })
-                .map_err(Answer::error)?
+            read_with(coordinator, session, |reader| {
+                reader.read_at(scope, header.object_id, header.epoch, header.arg, buffer)
+            })
+            .map_err(Answer::error)?
         }
         _ => return Err(Answer::status(V2Status::Invalid)),
     };
@@ -1117,6 +1390,7 @@ fn check_targets<D: BlockDevice>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mutate<D: BlockDevice>(
     coordinator: &mut Coordinator<D, ServiceNames>,
     session: SessionId,
@@ -1124,11 +1398,14 @@ fn mutate<D: BlockDevice>(
     header: &V2Header,
     input: &[u8],
     revision: Option<u64>,
+    tag: RequestTag,
     out: &mut [u8],
 ) -> Result<(u64, usize), Answer> {
     let (mutation, name) = mutation_of(scope, header, input, revision)?;
+    // The same sequence again is answered from its record only if it is the same request
+    // (the tag); a different request on it is refused, nothing run.
     let operation = match coordinator
-        .begin(session, header.sequence)
+        .begin(session, header.sequence, tag)
         .map_err(Answer::error)?
     {
         Begun::Duplicate(outcome) => return answer_outcome(&outcome, name, out),

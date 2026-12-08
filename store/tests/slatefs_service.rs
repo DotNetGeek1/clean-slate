@@ -27,10 +27,11 @@ use clean_slate_store::slatefs::{
     INCOMPAT_OUTCOME_RECORDS, MAX_SESSIONS,
 };
 use clean_slate_store::slatefs_service::{
-    boot_plan, decode_v2_frame, detect, housekeeping_may_run, memory_budget,
+    boot_plan, decode_v2_frame, detect, housekeeping_may_run, memory_budget, request_tag,
     service_format_request, Attested, BootPlan, BootRefusal, CapabilityScopes, DiskKind, NoAliases,
-    Notice, ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, SERVICE_CACHE_BYTES,
-    SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES, SERVICE_INCOMPATIBLE,
+    Notice, ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, ENDS_PER_STEP,
+    HOUSEKEEPING_EVERY, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES,
+    SERVICE_INCOMPATIBLE,
 };
 use clean_slate_store::ObjectStore;
 use slatefs_testkit::{Disk, UUID};
@@ -83,7 +84,7 @@ fn provision() -> Fixture {
 struct Scopes(BTreeMap<u64, Scope>);
 
 impl CapabilityScopes for Scopes {
-    fn scope(&mut self, capability: u64, _: u64) -> Option<Scope> {
+    fn scope(&mut self, capability: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
         self.0.get(&capability).copied()
     }
 }
@@ -242,9 +243,11 @@ fn handle(reply: &Reply) -> (u64, u64) {
 
 /// #544 item 1: the session the coordinator sees is the boot epoch and the kernel's session
 /// number, nothing else; two numbers are two sessions, each with its own sequence 1, and one
-/// number's sequence again is that session's recorded outcome. (So a reused number would be
-/// taken for the old session: the negative control shows a "new client" on a reused number
-/// gets the old client's outcome back instead of running its request.)
+/// number's sequence again is that session's recorded outcome. A reused number would be taken
+/// for the old session: since the outcome is bound to its request (owner ruling 2026-12-08), a
+/// "new client" on a reused number asking for something else is refused rather than answered
+/// with the old outcome, but its sequence 1 is still not run, and the identical request would
+/// get the old client's answer. Uniqueness stays the kernel's (#710).
 #[test]
 fn r544_1_distinct_kernel_session_numbers_are_distinct_sessions() {
     let fixture = provision();
@@ -255,12 +258,13 @@ fn r544_1_distinct_kernel_session_numbers_are_distinct_sessions() {
     assert_eq!(b.status(), V2Status::Ok);
     assert_eq!(a.record().name, b"a");
     assert_eq!(b.record().name, b"b");
-    // Negative control: a client on reused number 7 asking to create "c" as its sequence 1
-    // gets session 7's recorded outcome ("a"), and "c" is never made.
+    // Negative control: a client on reused number 7 asking to create "c" as its sequence 1 is
+    // refused, and "c" is never made; the identical request gets session 7's answer.
     let reused = create(&mut service, 7, 1, &fixture.home, b"c");
-    assert_eq!(reused.status(), V2Status::Ok);
-    assert_eq!(reused.completion.generation, a.completion.generation);
-    assert_eq!(reused.record().id, a.record().id);
+    assert_eq!(reused.status(), V2Status::Invalid);
+    assert_eq!(reused.completion.generation, 0);
+    let same = create(&mut service, 7, 1, &fixture.home, b"a");
+    assert_eq!(same.bytes, a.bytes);
     assert_eq!(
         lookup(&mut service, 9, &fixture.home, b"c").status(),
         V2Status::NotFound
@@ -378,9 +382,9 @@ fn r544_4_r545_1_the_formatter_requests_outcome_and_orphan_records() {
         assert!(!service.is_serving(), "features {features:#x}");
         assert_eq!(
             service.take_notices(),
-            vec![Notice::OpenFailed(
-                clean_slate_store::slatefs::ObjectError::Unsupported
-            )]
+            vec![Notice::MissingFeatures {
+                missing: SERVICE_INCOMPATIBLE & !features
+            }]
         );
         assert_eq!(fixture.device.write_count(), writes);
     }
@@ -504,8 +508,10 @@ fn r545_3_the_idle_loop_does_not_spin_when_housekeeping_is_blocked() {
     assert!(!service.coordinator().unwrap().orphans_waiting());
 }
 
-/// #544 item 6: an unknown outcome is answered `UnknownOutcome` with no generation and never
-/// re-issued: the operation is gone from the reopened coordinator, which serves on.
+/// #544 item 6 as the owner reworded it (2026-12-08: never re-issued as a new request): an
+/// unknown outcome is answered `UnknownOutcome` with no generation, and the service runs the
+/// operation no further on its own: nothing is left queued in the reopened coordinator, which
+/// serves on. The client's identical re-send is covered by the `p2*` tests below.
 #[test]
 fn r544_6_no_reissue_after_an_unknown_outcome() {
     let fixture = provision();
@@ -604,9 +610,14 @@ fn r545_2_one_step_per_request_and_abandon_what_cannot_finish() {
     let taken = create(&mut service, 7, 3, &fixture.home, b"f");
     assert_eq!(taken.status(), V2Status::Conflict);
     assert_ne!(taken.completion.generation, 0);
+    // The same sequence: the identical request gets the recorded failure, another is refused.
+    assert_eq!(
+        create(&mut service, 7, 3, &fixture.home, b"f").bytes,
+        taken.bytes
+    );
     assert_eq!(
         create(&mut service, 7, 3, &fixture.home, b"g").status(),
-        V2Status::Conflict
+        V2Status::Invalid
     );
     assert_eq!(
         create(&mut service, 7, 4, &fixture.home, b"g").status(),
@@ -752,7 +763,8 @@ fn r545_5_cleanup_error_is_reported_and_no_repair_tool_exists() {
 // --- #548 -----------------------------------------------------------------------------------
 
 /// #548 item 6: no alias records yet (#706), so the service maps no fixed launch ID: with
-/// `NoAliases` every request, through any capability, is `NotFound`, and nothing is admitted.
+/// `NoAliases` every request with a kernel session, through any capability, is `NotFound`, and
+/// nothing is admitted.
 #[test]
 fn r548_without_alias_records_no_capability_reaches_anything() {
     let fixture = provision();
@@ -904,39 +916,30 @@ fn a_session_end_frees_its_admission_slot_and_abandons_its_temporaries() {
     );
     assert_eq!(temp.status(), V2Status::Ok);
     assert!(!service.coordinator().unwrap().orphans_waiting());
+    // A mutation refused before its commit admits its session and writes no record.
+    let admit = |service: &mut Service, session: u64| {
+        create(service, session, 1, &fixture.outside, b"x").status()
+    };
     for session in 2..=MAX_SESSIONS as u64 {
-        assert_eq!(
-            lookup(&mut service, session, &fixture.home, b"none").status(),
-            V2Status::NotFound
-        );
+        assert_eq!(admit(&mut service, session), V2Status::NotFound);
     }
     assert_eq!(
         service.coordinator().unwrap().sessions_counted(),
         MAX_SESSIONS
     );
-    let full = lookup(&mut service, 5000, &fixture.home, b"none");
-    assert_eq!(full.status(), V2Status::NoSpace);
+    assert_eq!(admit(&mut service, 5000), V2Status::NoSpace);
     // A session with no record frees its slot at once.
     service.session_ended(2);
-    assert_eq!(
-        lookup(&mut service, 5000, &fixture.home, b"none").status(),
-        V2Status::NotFound
-    );
+    assert_eq!(admit(&mut service, 5000), V2Status::NotFound);
     // Session 1 holds a record and a temporary: its end abandons the temporary, and its slot
     // frees once housekeeping retires the record.
-    assert_eq!(
-        lookup(&mut service, 5001, &fixture.home, b"none").status(),
-        V2Status::NoSpace
-    );
+    assert_eq!(admit(&mut service, 5001), V2Status::NoSpace);
     service.session_ended(1);
     assert!(service.coordinator().unwrap().orphans_waiting());
     while service.idle() {}
     assert!(!service.coordinator().unwrap().orphans_waiting());
     assert_eq!(service.coordinator().unwrap().retiring(), 0);
-    assert_eq!(
-        lookup(&mut service, 5001, &fixture.home, b"none").status(),
-        V2Status::NotFound
-    );
+    assert_eq!(admit(&mut service, 5001), V2Status::NotFound);
 }
 
 /// Unauthorised is absent: a source or a destination outside the capability's subtree is
@@ -1282,6 +1285,7 @@ fn the_memory_budget_adds_up_within_eight_mib() {
             + budget.held_payload
             + budget.cache_index
             + budget.ipc
+            + budget.session_tables
             + budget.remainder,
         SERVICE_HEAP_BYTES
     );
@@ -1291,4 +1295,472 @@ fn the_memory_budget_adds_up_within_eight_mib() {
     assert!(memory_budget(SERVICE_CACHE_BYTES, 1 << 20).is_ok());
     assert!(memory_budget(SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES).is_err());
     assert!(memory_budget(usize::MAX, 0).is_err());
+}
+
+// --- Review round 1 -------------------------------------------------------------------------
+
+/// Fails the flush that makes the next commit's first selector copy durable: the commit's
+/// outcome is unknown to the service, though the copy is written (and the reopen's flush makes
+/// it durable).
+fn fail_first_copy_flush(device: &FaultDevice) {
+    let flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+}
+
+/// Fails the next commit's first flush (its pages, before any selector): not durable.
+fn fail_pages_flush(device: &FaultDevice) {
+    let flush = device.flush_count();
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+}
+
+/// The reviewer's P2 (owner ruling 2026-12-08): after an unknown outcome a different request on
+/// the same sequence is refused, nothing run, and never answered with the earlier outcome.
+#[test]
+fn p2_a_different_request_on_a_used_sequence_is_refused() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    let wrote = write_at(&mut service, 7, 2, file, 0, b"durable");
+    assert_eq!(wrote.status(), V2Status::UnknownOutcome);
+    let other = create(&mut service, 7, 2, &fixture.home, b"next");
+    assert_eq!(
+        other.status(),
+        V2Status::Invalid,
+        "a different request on sequence 2"
+    );
+    assert_eq!(other.completion.generation, 0);
+    assert!(other.output.is_empty());
+    assert_eq!(
+        lookup(&mut service, 8, &fixture.home, b"next").status(),
+        V2Status::NotFound
+    );
+}
+
+/// P2b: the identical re-send after an unknown outcome is the inquiry: the write was durable,
+/// so it returns the recorded Ok and runs nothing.
+#[test]
+fn p2b_an_identical_resend_after_an_unknown_outcome_returns_the_recorded_ok() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"durable").status(),
+        V2Status::UnknownOutcome
+    );
+    let generation = service.coordinator().unwrap().volume().generation();
+    let again = write_at(&mut service, 7, 2, file, 0, b"durable");
+    assert_eq!(again.status(), V2Status::Ok);
+    assert_ne!(again.completion.generation, 0);
+    assert_eq!(
+        service.coordinator().unwrap().volume().generation(),
+        generation,
+        "nothing ran"
+    );
+    assert_eq!(read_at(&mut service, 7, file, 0, 16).output, b"durable");
+}
+
+/// An identical re-send after an unknown outcome that was not durable runs exactly once.
+#[test]
+fn an_identical_resend_after_an_unknown_outcome_that_was_not_durable_runs_once() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    let before = service.coordinator().unwrap().volume().generation();
+    fail_pages_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"lost").status(),
+        V2Status::UnknownOutcome
+    );
+    assert_eq!(service.coordinator().unwrap().volume().generation(), before);
+    assert_eq!(read_at(&mut service, 7, file, 0, 16).output, b"");
+    let again = write_at(&mut service, 7, 2, file, 0, b"lost");
+    assert_eq!(again.status(), V2Status::Ok);
+    assert_eq!(again.completion.generation, before + 1, "one commit");
+    let twice = write_at(&mut service, 7, 2, file, 0, b"lost");
+    assert_eq!(twice.bytes, again.bytes, "then the recorded answer");
+    assert_eq!(
+        service.coordinator().unwrap().volume().generation(),
+        before + 1
+    );
+}
+
+/// The reviewer's P3: a reopen after an unknown outcome keeps the sessions ended before it:
+/// their records are still retired this boot and free their admission slots.
+#[test]
+fn p3_a_reopen_keeps_ended_sessions_retiring() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 5, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    service.session_ended(5);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    service.timer_tick();
+    while service.idle() {}
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert_eq!(
+        service.coordinator().unwrap().sessions_counted(),
+        1,
+        "only session 7 still counts"
+    );
+}
+
+/// Reads take no admission slot: more read-only clients than `MAX_SESSIONS` all answer.
+#[test]
+fn read_only_clients_take_no_admission_slots() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=MAX_SESSIONS as u64 + 10 {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"none").status(),
+            V2Status::NotFound,
+            "{session}"
+        );
+    }
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(
+        create(&mut service, 1, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+}
+
+/// Reads still answer on a volume whose coordinator failed closed; changes are refused.
+#[test]
+fn reads_answer_on_a_failed_closed_volume() {
+    let fixture = provision();
+    let named = plant_inconsistent_orphan(&fixture);
+    let mut service = start(&fixture, None);
+    while service.idle() {}
+    assert!(service.coordinator().unwrap().cleanup_error().is_some());
+    let looked = lookup(&mut service, 9, &fixture.home, b"named");
+    assert_eq!(looked.status(), V2Status::Ok);
+    assert_eq!(looked.record().id, named.id);
+    assert_eq!(
+        create(&mut service, 9, 1, &fixture.home, b"x").status(),
+        V2Status::Corrupt
+    );
+}
+
+/// The reviewer's P6: a SlateFS volume whose four selector sectors are zeroed but whose trees
+/// are intact is not blank: the v4 path must refuse it, never format it. A truly blank disk is
+/// blank.
+#[test]
+fn p6_a_volume_with_zeroed_selectors_is_unknown_not_blank() {
+    let fixture = provision();
+    let mut device = fixture.device.clone();
+    let zero = vec![0u8; 512];
+    for slot in 0..2 {
+        for copy in 0..2 {
+            device
+                .write_blocks(DISK.selector_lba(slot, copy), 1, &zero)
+                .unwrap();
+        }
+    }
+    device.flush().unwrap();
+    assert_eq!(detect(&mut device).unwrap(), DiskKind::Unknown);
+    let mut blank = DISK.device(FaultConfig::default());
+    assert_eq!(detect(&mut blank).unwrap(), DiskKind::Blank);
+}
+
+/// `COMMIT` is checked like every request: a missing session is `Invalid`, an unresolved
+/// capability `NotFound`, both with no generation.
+#[test]
+fn commit_is_checked_like_every_request() {
+    let fixture = provision();
+    let mut service = SlateService::start(fixture.device.clone(), None, NoAliases);
+    assert!(service.is_serving());
+    for (session, status) in [(0, V2Status::Invalid), (7, V2Status::NotFound)] {
+        let header = V2Header::new(V2Op::Commit);
+        let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+        let written = service.serve(
+            &V2Request {
+                header,
+                attested: attested(session),
+            },
+            &[],
+            &mut out,
+        );
+        let completion = V2Completion::decode(&out[..written]).unwrap();
+        assert_eq!(completion.status, status, "session {session}");
+        assert_eq!(completion.generation, 0);
+    }
+}
+
+/// A session number is bound to the holder that first used it: another holder presenting it
+/// is refused.
+#[test]
+fn a_session_is_bound_to_the_holder_that_first_used_it() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    let stranger = Attested {
+        holder: 999,
+        ..attested(7)
+    };
+    let header = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 2, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, stranger, header, b"b").status(),
+        V2Status::Invalid
+    );
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, stranger, read, b"a").status(),
+        V2Status::Invalid
+    );
+    assert_eq!(
+        create(&mut service, 7, 2, &fixture.home, b"b").status(),
+        V2Status::Ok
+    );
+}
+
+/// A degraded volume the service refuses (a missing feature, a mismatched epoch) is refused
+/// before anything is written: the redundancy restore of a read-write mount never runs.
+#[test]
+fn a_degraded_volume_refused_before_mounting_writes_nothing() {
+    for (features, handed_over) in [
+        (INCOMPAT_OUTCOME_RECORDS, None),
+        (SERVICE_INCOMPATIBLE, Some(42)),
+    ] {
+        let fixture = provision_with(features);
+        let volume = Volume::mount(fixture.device.clone(), MountOptions::default()).unwrap();
+        let generation = volume.generation();
+        drop(volume);
+        let mut raw = fixture.device.clone();
+        raw.write_blocks(DISK.selector_lba(generation % 2, 1), 1, &[0u8; 512])
+            .unwrap();
+        raw.flush().unwrap();
+        let writes = fixture.device.write_count();
+        let mut service = SlateService::start(fixture.device.clone(), handed_over, NoAliases);
+        assert!(!service.is_serving());
+        assert_eq!(
+            fixture.device.write_count(),
+            writes,
+            "{features:#x} {handed_over:?}"
+        );
+        let notices = service.take_notices();
+        match handed_over {
+            None => assert_eq!(
+                notices,
+                vec![Notice::MissingFeatures {
+                    missing: INCOMPAT_ORPHAN_RECORDS
+                }]
+            ),
+            Some(_) => assert!(matches!(notices.as_slice(), [Notice::BootRefused(_)])),
+        }
+    }
+}
+
+/// Sets up three boots so the first boot's outcome record waits for retirement.
+fn with_record_to_retire() -> (Fixture, Service) {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 5, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    drop(service);
+    drop(start(&fixture, None));
+    let service = start(&fixture, None);
+    assert_eq!(service.coordinator().unwrap().retiring(), 1);
+    (fixture, service)
+}
+
+/// Sustained requests never let `idle` run; `after_completion` still moves housekeeping, one
+/// step every `HOUSEKEEPING_EVERY` served requests. Negative control: without it, retirement
+/// never runs under the same load.
+#[test]
+fn housekeeping_progresses_under_requests_that_never_let_the_queue_empty() {
+    let (fixture, mut service) = with_record_to_retire();
+    let mut steps = 0;
+    for _ in 0..2 * HOUSEKEEPING_EVERY {
+        let _ = lookup(&mut service, 9, &fixture.home, b"a");
+        steps += u32::from(service.after_completion());
+    }
+    assert_eq!(steps, 2, "one step every {HOUSEKEEPING_EVERY} requests");
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert!(service.stats().housekeeping_runs >= 1);
+
+    let (fixture, mut service) = with_record_to_retire();
+    for _ in 0..2 * HOUSEKEEPING_EVERY {
+        let _ = lookup(&mut service, 9, &fixture.home, b"a");
+    }
+    assert_eq!(service.coordinator().unwrap().retiring(), 1, "starved");
+    assert_eq!(service.stats().housekeeping_runs, 0);
+}
+
+/// Memory outside the budget stays bounded: an end the coordinator does not take records
+/// nothing; ends are not queued while failed closed; notices keep one of each kind.
+#[test]
+fn ended_sessions_queued_ends_and_notices_stay_bounded() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=10_000 {
+        service.session_ended(session);
+    }
+    assert_eq!(
+        service.ended_sessions(),
+        (0, 0),
+        "never admitted: nothing kept"
+    );
+
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    for sequence in 2..5 {
+        fail_first_copy_flush(&fixture.device);
+        assert_eq!(
+            write_at(&mut service, 7, sequence, file, 0, b"x").status(),
+            V2Status::UnknownOutcome
+        );
+        // The identical re-send finds the recorded outcome.
+        assert_eq!(
+            write_at(&mut service, 7, sequence, file, 0, b"x").status(),
+            V2Status::Ok
+        );
+    }
+    let notices = service.take_notices();
+    assert_eq!(
+        notices
+            .iter()
+            .filter(|notice| **notice == Notice::Reopened)
+            .count(),
+        1
+    );
+    assert!(notices.contains(&Notice::Dropped(2)), "{notices:?}");
+
+    let fixture = provision();
+    plant_inconsistent_orphan(&fixture);
+    let mut service = start(&fixture, None);
+    while service.idle() {}
+    assert!(service.coordinator().unwrap().cleanup_error().is_some());
+    for session in 1..=100 {
+        service.session_ended(session);
+    }
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(service.stats().ends_dropped, 100);
+}
+
+/// Session ends are bounded per step: a reopen re-presents every ended session that still has
+/// a record, and `idle` takes at most `ENDS_PER_STEP` of them a step.
+#[test]
+fn session_ends_are_bounded_per_step() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=10 {
+        let name = format!("s{session}");
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.home, name.as_bytes()).status(),
+            V2Status::Ok
+        );
+        service.session_ended(session);
+    }
+    assert_eq!(service.ended_sessions(), (10, 0));
+    let file = handle(&create(&mut service, 20, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 20, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    assert_eq!(
+        service.ended_sessions(),
+        (10, 10),
+        "re-presented after the reopen"
+    );
+    assert!(service.idle());
+    assert_eq!(service.ended_sessions().1, 10 - ENDS_PER_STEP);
+    while service.idle() {}
+    assert_eq!(service.ended_sessions(), (10, 0));
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 1);
+}
+
+/// The request tag covers every field and the whole input, and the capability.
+#[test]
+fn the_request_tag_covers_the_whole_request() {
+    let base = V2Header {
+        sequence: 3,
+        object_id: 1 << 63 | 9,
+        epoch: 2,
+        arg: 4096,
+        input_len: 5,
+        ..V2Header::new(V2Op::WriteAt)
+    };
+    let tag = request_tag(&base, b"hello", CAP);
+    assert_eq!(
+        request_tag(
+            &V2Header {
+                sequence: 4,
+                ..base
+            },
+            b"hello",
+            CAP
+        ),
+        tag,
+        "the sequence is not part of it"
+    );
+    for other in [
+        request_tag(&base, b"hellp", CAP),
+        request_tag(&base, b"hello", CAP + 1),
+        request_tag(&V2Header { arg: 4097, ..base }, b"hello", CAP),
+        request_tag(&V2Header { epoch: 3, ..base }, b"hello", CAP),
+        request_tag(
+            &V2Header {
+                object_id: base.object_id + 1,
+                ..base
+            },
+            b"hello",
+            CAP,
+        ),
+        request_tag(
+            &V2Header {
+                op: V2Op::CreateFile,
+                ..base
+            },
+            b"hello",
+            CAP,
+        ),
+        request_tag(
+            &V2Header {
+                expected_revision: 1,
+                ..base
+            },
+            b"hello",
+            CAP,
+        ),
+        request_tag(
+            &V2Header {
+                destination_epoch: 1,
+                ..base
+            },
+            b"hello",
+            CAP,
+        ),
+    ] {
+        assert_ne!(other, tag);
+    }
 }
