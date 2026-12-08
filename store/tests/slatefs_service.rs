@@ -26,6 +26,7 @@ use clean_slate_store::slatefs::{
     ObjectKind, Orphan, OrphanKind, Scope, SessionId, SlateError, Volume, INCOMPAT_ORPHAN_RECORDS,
     INCOMPAT_OUTCOME_RECORDS, MAX_SESSIONS,
 };
+use clean_slate_store::slatefs::{RecoveryInspection, INCOMPAT_ENCRYPTED_EXTENTS};
 use clean_slate_store::slatefs_service::{
     boot_plan, decode_v2_frame, detect, housekeeping_may_run, memory_budget, request_tag,
     service_format_request, Attested, BootPlan, BootRefusal, CapabilityScopes, DiskKind, NoAliases,
@@ -2151,4 +2152,76 @@ fn ended_sessions_stay_refused_across_a_reopen() {
             session: 5
         }]
     );
+}
+
+// --- The merge with #713 --------------------------------------------------------------------
+
+/// A volume with encrypted extents (incompatible bit 0) is refused until the service can
+/// attach keys: not served, nothing written, the person told it is encrypted. Decided on the
+/// read-only probe mount, before any read-write mount.
+#[test]
+fn an_encrypted_volume_is_refused_with_a_notice_and_nothing_written() {
+    let mut device = DISK.device(FaultConfig::default());
+    let mut request = service_format_request(512, DISK.pages, UUID);
+    request.features.incompatible |= INCOMPAT_ENCRYPTED_EXTENTS;
+    format(&mut device, &request).unwrap();
+    let writes = device.write_count();
+    let flushes = device.flush_count();
+    let mut service = SlateService::start(device.clone(), None, NoAliases);
+    assert!(!service.is_serving());
+    assert_eq!(device.write_count(), writes, "nothing written");
+    assert_eq!(
+        device.flush_count(),
+        flushes,
+        "not even a read-write mount's flush"
+    );
+    let notices = service.take_notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    let text = notices[0].to_string();
+    assert!(text.contains("encrypted"), "{text}");
+    assert!(text.contains("cannot open"), "{text}");
+    let header = V2Header {
+        input_len: 1,
+        ..V2Header::new(V2Op::Lookup)
+    };
+    let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+    let written = service.serve(
+        &V2Request {
+            header,
+            attested: attested(7),
+        },
+        b"a",
+        &mut out,
+    );
+    assert_eq!(
+        V2Completion::decode(&out[..written]).unwrap().status,
+        V2Status::Corrupt
+    );
+    // A plain volume of the same features otherwise is served.
+    let fixture = provision();
+    assert!(start_raw(&fixture, None).is_serving());
+}
+
+/// The administrative path a refused volume is offered exists and scrubs: the read-only
+/// inspection runs the namespace check (#713 replaced `check_namespace` with it).
+#[test]
+fn a_refused_volume_can_be_inspected_and_scrubbed() {
+    let fixture = provision();
+    let volume = Volume::mount(fixture.device.clone(), MountOptions::default()).unwrap();
+    let generation = volume.generation();
+    let device = volume.into_device();
+    let mut raw = device.clone();
+    for copy in 0..2 {
+        raw.write_blocks(DISK.selector_lba(generation % 2, copy), 1, &[0u8; 512])
+            .unwrap();
+    }
+    raw.flush().unwrap();
+    let service = SlateService::start(device, None, NoAliases);
+    assert!(!service.is_serving());
+    let mut inspection: RecoveryInspection<FaultDevice> = service
+        .into_recovery_inspection()
+        .expect("refused")
+        .expect("inspection opens");
+    let report = inspection.check_namespace().unwrap();
+    assert!(report.is_clean(), "{report:?}");
 }

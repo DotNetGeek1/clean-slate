@@ -74,11 +74,14 @@
 //! tick, once; and under sustained requests one step every [`HOUSEKEEPING_EVERY`] completions.
 //! It never loops on its own.
 //!
+//! **Encrypted volumes** (#713): a volume with encrypted extents (incompatible bit 0) is
+//! refused on the read-only probe mount with [`Notice::UnservableFeatures`]: not served, nothing
+//! written. Key attachment, a real key provider and an entropy source are slice 4 / #555.
+//!
 //! **Slice 4 blockers** (`docs/SLATEFS-CORE.md`, this slice's entry, item 16): a session end
 //! whose abandonment is refused for space on a full volume cannot be acknowledged, so the
-//! kernel's 48 pending ends fill and new v2 sessions get `EAGAIN`; a volume with encrypted
-//! extents (#713) must be refused with a notice until keys are plumbed; and a double
-//! `start_boot` in one kernel boot retires the previous boot's outcome records one boot early.
+//! kernel's 48 pending ends fill and new v2 sessions get `EAGAIN`; and a double `start_boot` in
+//! one kernel boot retires the previous boot's outcome records one boot early.
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
 //! constants, the session tables at `MAX_SESSIONS` included. An ended session is kept only
@@ -106,9 +109,9 @@ use crate::slatefs::{
     Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
     MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
     RecoveryInspection, RequestTag, ResultObject, Scope, SessionId, SlateError, Volume,
-    DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE,
-    SELECTOR_MAGIC, TEMPORARY_NAME,
+    DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
+    MAX_SESSIONS, PAGE_SIZE, SELECTOR_MAGIC, TEMPORARY_NAME,
 };
 use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
 
@@ -498,6 +501,9 @@ pub enum Notice {
     BootRefused(BootRefusal),
     /// The volume lacks incompatible features the service needs (these bits).
     MissingFeatures { missing: u64 },
+    /// The volume has features this build of the service cannot serve (these bits): today
+    /// only encrypted extents (bit 0), for which it would need keys it cannot attach yet.
+    UnservableFeatures { present: u64 },
     /// The coordinator could not open.
     OpenFailed(ObjectError),
     /// Serving, with this boot epoch (for the kernel's handover, #709).
@@ -522,6 +528,7 @@ impl Notice {
             Self::MountRefused(_) => "mount-refused",
             Self::BootRefused(_) => "boot-refused",
             Self::MissingFeatures { .. } => "missing-features",
+            Self::UnservableFeatures { .. } => "unservable-features",
             Self::OpenFailed(_) => "open-failed",
             Self::Serving { .. } => "serving",
             Self::DegradedRedundancy { .. } => "degraded-redundancy",
@@ -558,6 +565,16 @@ impl fmt::Display for Notice {
                 f,
                 "storage: the SlateFS volume lacks incompatible features {missing:#x} the \
                  service needs; nothing is served."
+            ),
+            Self::UnservableFeatures { present } => write!(
+                f,
+                "storage: the SlateFS volume has features {present:#x}{}; this build cannot open \
+                 it (it attaches no extent keys), so nothing is served and nothing is written.",
+                if present & INCOMPAT_ENCRYPTED_EXTENTS != 0 {
+                    " (its extents are encrypted)"
+                } else {
+                    ""
+                }
             ),
             Self::OpenFailed(error) => write!(
                 f,
@@ -692,6 +709,17 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let missing = SERVICE_INCOMPATIBLE & !probe.selector().features.incompatible;
         if missing != 0 {
             service.notice(Notice::MissingFeatures { missing });
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        // Encrypted extents need keys this service cannot attach yet (key plumbing, a key
+        // provider and an entropy source are slice 4 / #555): refused here, before the
+        // read-write mount, rather than served as names whose every read fails.
+        let unservable = probe.selector().features.incompatible & INCOMPAT_ENCRYPTED_EXTENTS;
+        if unservable != 0 {
+            service.notice(Notice::UnservableFeatures {
+                present: unservable,
+            });
             service.state = State::Closed(Box::new(probe));
             return service;
         }
