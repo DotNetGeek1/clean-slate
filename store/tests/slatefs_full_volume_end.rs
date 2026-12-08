@@ -1209,10 +1209,13 @@ fn a_crash_in_ends_on_a_volume_filled_by_the_old_rule_leaves_each_ended_or_as_it
         MAX_TEMPORARIES,
         4,
     );
-    // Whether an end completes here at all depends on whether its abandonment splits a node:
-    // such a volume has no reserve (measured: both ended on the plain volume; on the
-    // encrypted one both stayed refused, the stall of before #717). Either way nothing is
-    // half done.
+    // What it asserts: whatever the crash point, each session is as it was or ended by
+    // whole batches, never half a batch, and the scrubs pass. What it does not assert:
+    // that the ends complete. Whether they do depends on whether an abandonment splits a
+    // node, since such a volume is below the reserve (the stall predates #717; before #717 a
+    // refused end wrote nothing, now at most one reclaim is published per generation advanced
+    // by anything else). Measured: both ended on the plain volume; on the encrypted one both
+    // stayed refused, so its crash points are only the one reclaim and the housekeeping.
     let (as_it_was, partly, ended) = crash_matrix(&case);
     eprintln!("old rule: {ended} holder states ended");
     assert!(as_it_was > 0);
@@ -1858,4 +1861,135 @@ fn after_a_reboot_cleanup_abandons_before_it_frees_and_an_end_during_it_is_measu
     h.drain();
     assert_eq!(orphan_count(&mut h.coord), 0);
     check(h.coord);
+}
+
+// ---------------------------------------------------------------------------------------
+// Review round 2: futile reclaims are bounded.
+// ---------------------------------------------------------------------------------------
+
+/// Ends every holder in turn, `rounds` times, with nothing else committing in between.
+/// Checks the bound: a refused end publishes at most one generation (its reclaim), and none
+/// at all once a refused end has already reclaimed since the last other commit. Returns
+/// (refused calls, generations they published, ends that committed).
+fn refused_rounds(
+    h: &mut Harness,
+    holders: &mut Vec<SessionId>,
+    rounds: usize,
+) -> (usize, u64, usize) {
+    let (mut refused, mut published, mut ended) = (0, 0, 0);
+    let mut reclaimed_since_commit = false;
+    let mut done: Vec<SessionId> = Vec::new();
+    for _ in 0..rounds {
+        for holder in holders.iter() {
+            if done.contains(holder) {
+                continue;
+            }
+            let generation = h.coord.volume().generation();
+            match h.coord.end_session(*holder) {
+                Ok(()) => {
+                    ended += 1;
+                    done.push(*holder);
+                    reclaimed_since_commit = false;
+                }
+                Err(ObjectError::NoSpace) => {
+                    refused += 1;
+                    let wrote = h.coord.volume().generation() - generation;
+                    assert!(wrote <= 1, "a refused end published {wrote} generations");
+                    if wrote == 1 {
+                        assert!(!reclaimed_since_commit, "a second futile reclaim");
+                        reclaimed_since_commit = true;
+                    }
+                    published += wrote;
+                }
+                Err(other) => panic!("{other:?}"),
+            }
+        }
+    }
+    holders.retain(|holder| !done.contains(holder));
+    (refused, published, ended)
+}
+
+/// Review round 2, item 1, on a real volume filled by the old rule (S = 2 × floor): ends
+/// that stay refused publish at most one reclaim until something else commits; after a
+/// client commit advances the generation, one more is allowed.
+#[test]
+fn refused_ends_on_an_old_rule_volume_publish_at_most_one_reclaim_per_generation() {
+    let (image, epoch, saved) = full_image(full(&MID, without_reserve(), 8, 0));
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    for holder in &saved.holders {
+        h.coord.admit(*holder).unwrap();
+    }
+    let mut waiting = saved.holders.clone();
+    let (refused, published, ended) = refused_rounds(&mut h, &mut waiting, 3);
+    eprintln!("old rule, first rounds: {refused} refused calls published {published} generations; {ended} ends committed");
+    assert!(refused >= 2, "ends did not stay refused");
+    // Something else commits: one housekeeping step (the ended sessions' records retire).
+    let generation = h.coord.volume().generation();
+    assert!(h.coord.housekeeping_pending());
+    assert!(h.coord.run_once().unwrap().is_empty());
+    assert!(h.coord.volume().generation() > generation);
+    let (refused, published, ended) = refused_rounds(&mut h, &mut waiting, 3);
+    eprintln!("old rule, after a housekeeping commit: {refused} refused calls published {published} generations; {ended} ends committed");
+    assert!(published <= 1 + ended as u64);
+    check(h.coord);
+}
+
+/// Review round 2, item 1, deterministic: every abandonment refused (test hook). Ten
+/// refused ends of four sessions publish exactly one generation; after a client commit,
+/// exactly one more; once the hook is lifted every end commits.
+#[test]
+fn ends_that_stay_refused_publish_one_reclaim_until_something_else_commits() {
+    let mut full = full(&MID, CoordinatorFaults::default(), 4, 0);
+    let stuck = CoordinatorFaults {
+        abandonment_always_refused_for_space: true,
+        ..CoordinatorFaults::default()
+    };
+    full.harness.coord.inject_faults(stuck);
+    let start = full.harness.coord.volume().generation();
+    for k in 0..10 {
+        let holder = full.holders[k % full.holders.len()];
+        assert_eq!(
+            full.harness.coord.end_session(holder),
+            Err(ObjectError::NoSpace)
+        );
+    }
+    let first = full.harness.coord.volume().generation();
+    assert_eq!(
+        first - start,
+        1,
+        "ten refused ends published {}",
+        first - start
+    );
+    // A client commit that does not lower S.
+    let client = full.harness.session(2);
+    let overwrite = full
+        .harness
+        .write(client, &full.filler, 0, vec![4; PAGE_SIZE]);
+    assert!(is_ok(&overwrite), "{overwrite:?}");
+    let advanced = full.harness.coord.volume().generation();
+    for k in 0..10 {
+        let holder = full.holders[k % full.holders.len()];
+        assert_eq!(
+            full.harness.coord.end_session(holder),
+            Err(ObjectError::NoSpace)
+        );
+    }
+    assert_eq!(full.harness.coord.volume().generation() - advanced, 1);
+    // Every refused session is as it was.
+    for (holder, temps) in full
+        .holders
+        .iter()
+        .zip(full.temporaries.chunks(MAX_TEMPORARIES))
+    {
+        let generation = full.harness.coord.volume().generation();
+        assert_as_it_was(&mut full.harness.coord, *holder, temps, generation);
+    }
+    full.harness
+        .coord
+        .inject_faults(CoordinatorFaults::default());
+    for holder in &full.holders {
+        assert_eq!(full.harness.coord.end_session(*holder), Ok(()));
+    }
+    full.harness.drain();
+    check(full.harness.coord);
 }

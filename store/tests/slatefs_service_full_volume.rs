@@ -339,3 +339,53 @@ fn forty_eight_session_ends_on_a_full_volume_all_become_acknowledgeable() {
     assert_eq!(service.ended_sessions(), (0, 0));
     assert_eq!(service.stats().ends_dropped, 0);
 }
+
+fn generation(service: &Service) -> u64 {
+    service.coordinator().unwrap().volume().generation()
+}
+
+/// Review round 2: ends that stay refused (every abandonment refused for space, the test
+/// hook standing in for a volume below twice the floor) are retried by the service on every
+/// idle step and timer tick; the coordinator publishes one reclaim the first time and nothing
+/// after it, so the retries write nothing.
+#[test]
+fn stuck_ends_retried_on_every_idle_step_write_nothing_after_the_first_reclaim() {
+    let fixture = provision();
+    let mut service = start(&fixture);
+    let holders: Vec<u64> = (100..104).collect();
+    for session in &holders {
+        let (status, _) = call(
+            &mut service,
+            *session,
+            in_home(V2Op::CreateTemporary, 1, &fixture.home),
+            &[],
+        );
+        assert_eq!(status, V2Status::Ok);
+    }
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults {
+            abandonment_always_refused_for_space: true,
+            ..CoordinatorFaults::default()
+        });
+    let before = generation(&service);
+    for session in &holders {
+        service.session_ended(holder(*session), *session);
+    }
+    while service.idle() {}
+    let settled = generation(&service);
+    for _ in 0..50 {
+        service.timer_tick();
+        while service.idle() {}
+    }
+    let after = generation(&service);
+    eprintln!(
+        "stuck ends: generation {before} -> {settled} after the first attempts, {after} after 50 more rounds; {} ends queued",
+        service.ended_sessions().1
+    );
+    assert_eq!(settled - before, 1, "one reclaim, then nothing");
+    assert_eq!(after, settled, "retries of stuck ends wrote");
+    assert_eq!(service.ended_sessions().1, holders.len());
+    assert!(service.take_acknowledgeable().is_empty());
+}
