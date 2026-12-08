@@ -77,7 +77,9 @@ pub(crate) const REMOVE_MARKERS: [&str; 13] = [
 pub(crate) fn run() -> Result<(), XtaskError> {
     run_cargo_package_tests("clean-slate-native-abi", &["object"])?;
     run_cargo_package_tests("clean-slate-native-abi", &["directory"])?;
-    run_cargo_package_tests("clean-slate-store", &["service"])?;
+    // The v4 object service's unit tests (`service::` in the library). `--lib` keeps the name
+    // filter off the integration binaries, whose tests run in the check and store-release jobs.
+    run_cargo_package_tests("clean-slate-store", &["--lib", "service"])?;
     run_cargo_package_tests("clean-slate-runtime", &["--features", "fake", "storage"])?;
     run_cargo_package_tests(
         "clean-slate-runtime",
