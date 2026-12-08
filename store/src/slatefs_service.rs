@@ -33,8 +33,9 @@
 //! **Requests** ([`SlateService::serve`]). The kernel-attested values ([`Attested`], from the
 //! kernel-written part of the frame, never from the client's header) give the session, the
 //! holder and the capability; a session number is bound to the holder of its first request.
-//! Once the coordinator has failed closed, every client request, reads included, answers
-//! `Corrupt` (owner ruling 2026-12-08). The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
+//! Once the volume has failed closed (an inconsistent orphan state, found by cleanup or, for a
+//! record already there, when the coordinator opens), every client request, reads included,
+//! answers `Corrupt` (owner ruling 2026-12-08), from the first request on. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
 //! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
 //! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
 //! names a fixed launch ID or maps one by name. Reads take no admission slot: an admitted
@@ -72,6 +73,12 @@
 //! nor `housekeeping_failed()`; while either is set, only after a client commit or a timer
 //! tick, once; and under sustained requests one step every [`HOUSEKEEPING_EVERY`] completions.
 //! It never loops on its own.
+//!
+//! **Slice 4 blockers** (`docs/SLATEFS-CORE.md`, this slice's entry, item 16): a session end
+//! whose abandonment is refused for space on a full volume cannot be acknowledged, so the
+//! kernel's 48 pending ends fill and new v2 sessions get `EAGAIN`; a volume with encrypted
+//! extents (#713) must be refused with a notice until keys are plumbed; and a double
+//! `start_boot` in one kernel boot retires the previous boot's outcome records one boot early.
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
 //! constants, the session tables at `MAX_SESSIONS` included. An ended session is kept only
@@ -850,7 +857,17 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let body = &mut out[V2_COMPLETION_BYTES..capacity];
         let (status, generation, returned) = match self.answer(request, input, body) {
             Ok((generation, returned)) => (V2Status::Ok, generation, returned),
-            Err(Answer { status, generation }) => (status, generation, 0),
+            Err(Answer {
+                status,
+                generation,
+                latest,
+            }) => match (latest, body.get_mut(..LATEST_SEQUENCE_BYTES)) {
+                (Some(latest), Some(output)) => {
+                    output.copy_from_slice(&latest.to_le_bytes());
+                    (status, generation, LATEST_SEQUENCE_BYTES)
+                }
+                _ => (status, generation, 0),
+            },
         };
         let completion = V2Completion {
             status,
@@ -980,8 +997,10 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                     self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
                     progressed = true;
                 }
-                // Never admitted here and holding no record: nothing to end.
+                // Never admitted here and holding no record (or, re-presented after a reopen,
+                // its record already removed): nothing to end.
                 Err(ObjectError::InvalidName) => {
+                    self.ended.remove(&session);
                     self.holders.remove(&session);
                     self.acknowledgeable.push(SessionEnd { holder, session });
                     progressed = true;
@@ -1064,7 +1083,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         match Coordinator::resume(volume, names, service_options(), self.boot_epoch) {
             Ok(coordinator) => {
                 self.notice(Notice::Reopened);
-                for (session, holder) in core::mem::take(&mut self.ended) {
+                // Copied, not taken: the sessions stay refused until their ends complete again.
+                for (session, holder) in self.ended.clone() {
                     if !self
                         .pending_ends
                         .iter()
@@ -1161,10 +1181,11 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             }
             _ => {
                 self.stats.mutations = self.stats.mutations.saturating_add(1);
-                coordinator.admit(session).map_err(Answer::error)?;
+                let latest = coordinator.admit(session).map_err(Answer::error)?;
                 let tag = request_tag(header, input, attested.capability);
                 let result = mutate(
                     coordinator,
+                    latest,
                     session,
                     &scope,
                     header,
@@ -1194,13 +1215,21 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
 struct Answer {
     status: V2Status,
     generation: u64,
+    /// The session's latest recorded sequence, returned as the output (8 bytes, little
+    /// endian) of a gap (`Invalid`) and of `SequenceUsed`, so the client can resynchronise.
+    latest: Option<u64>,
 }
+
+/// Bytes of the output of a gap or `SequenceUsed`: the session's latest recorded sequence,
+/// u64 little-endian.
+pub const LATEST_SEQUENCE_BYTES: usize = 8;
 
 impl Answer {
     const fn status(status: V2Status) -> Self {
         Self {
             status,
             generation: 0,
+            latest: None,
         }
     }
 
@@ -1453,6 +1482,7 @@ fn check_targets<D: BlockDevice>(
 #[allow(clippy::too_many_arguments)]
 fn mutate<D: BlockDevice>(
     coordinator: &mut Coordinator<D, ServiceNames>,
+    latest: u64,
     session: SessionId,
     scope: &Scope,
     header: &V2Header,
@@ -1462,20 +1492,27 @@ fn mutate<D: BlockDevice>(
     out: &mut [u8],
 ) -> Result<(u64, usize), Answer> {
     let (mutation, name) = mutation_of(scope, header, input, revision)?;
+    let resynchronise = |status, generation| Answer {
+        status,
+        generation,
+        latest: Some(latest),
+    };
     // The same sequence again is answered from its record only if it is the same request
     // (the tag); a different request on it is refused, nothing run.
-    let operation = match coordinator
-        .begin(session, header.sequence, tag)
-        .map_err(Answer::error)?
-    {
+    let begun = match coordinator.begin(session, header.sequence, tag) {
+        Ok(begun) => begun,
+        // A gap (or sequence 0): nothing recorded; the latest recorded sequence comes back.
+        Err(ObjectError::InvalidName) => {
+            return Err(resynchronise(V2Status::Invalid, 0));
+        }
+        Err(error) => return Err(Answer::error(error)),
+    };
+    let operation = match begun {
         Begun::Duplicate(outcome) => return answer_outcome(&outcome, name, out),
         // Used by another request (or older than the latest): this one did not run; the
-        // non-zero generation says the sequence is used.
+        // non-zero generation says the sequence is used, and the latest comes back.
         Begun::Used { generation } => {
-            return Err(Answer {
-                status: V2Status::SequenceUsed,
-                generation,
-            })
+            return Err(resynchronise(V2Status::SequenceUsed, generation));
         }
         Begun::Operation(operation) => operation,
     };
@@ -1519,6 +1556,7 @@ fn answer_outcome(outcome: &Outcome, name: &[u8], out: &mut [u8]) -> Result<(u64
         return Err(Answer {
             status: V2Status::from_u16(status).unwrap_or(V2Status::Corrupt),
             generation: outcome.generation,
+            latest: None,
         });
     }
     if name.is_empty() {
@@ -1527,6 +1565,7 @@ fn answer_outcome(outcome: &Outcome, name: &[u8], out: &mut [u8]) -> Result<(u64
     let object = ResultObject::decode(&outcome.result).ok_or(Answer {
         status: V2Status::Corrupt,
         generation: outcome.generation,
+        latest: None,
     })?;
     let written = put_record(out, &object, name).map_err(|answer| Answer {
         generation: outcome.generation,

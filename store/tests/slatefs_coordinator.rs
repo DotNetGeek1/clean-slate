@@ -1714,7 +1714,9 @@ fn an_ended_session_is_kept_only_until_its_record_is_removed() {
 }
 
 /// Owner ruling 2026-12-08: once failed closed, client reads and inquiries answer `Corrupt`;
-/// `read_for_inspection` still reads, for administration.
+/// `read_for_inspection` still reads, for administration. An inconsistent orphan record already
+/// on the volume fails the coordinator closed at open (`start_boot` and `resume`), before any
+/// write.
 #[test]
 fn a_failed_closed_coordinator_refuses_client_reads_and_inquiries() {
     let device = formatted(INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS);
@@ -1746,22 +1748,45 @@ fn a_failed_closed_coordinator_refuses_client_reads_and_inquiries() {
         cursor: 0,
     };
     plant(coord.volume_mut(), &orphan.key(), &orphan.encode());
+    let generation = coord.volume().generation();
+    let epoch = coord.boot_epoch();
     drop(coord);
-    let mut coord = boot(device, CoordinatorOptions::default());
-    let client = SessionId::new(coord.boot_epoch(), 3_000);
-    coord.admit(client).unwrap();
-    coord.run_once().unwrap();
+    // The open-time pass (#550) finds it: failed closed before anyone is admitted, with no
+    // boot-epoch commit and nothing written.
+    let writes = device.write_count();
+    let mut coord = boot(device.clone(), CoordinatorOptions::default());
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert_eq!(coord.volume().generation(), generation);
+    assert_eq!(coord.boot_epoch(), epoch, "no epoch advanced");
+    assert_eq!(device.write_count(), writes, "nothing written");
+    let client = SessionId::new(coord.boot_epoch(), 3_000);
+    assert_eq!(coord.admit(client), Err(ObjectError::Corrupt));
+    assert!(!coord.orphans_waiting());
+    // The same on a same-boot resume.
+    let (volume, names) = coord.into_parts();
+    let resumed = Coordinator::resume(
+        mount(volume.into_device()),
+        names,
+        CoordinatorOptions::default(),
+        epoch,
+    )
+    .unwrap();
+    assert_eq!(resumed.cleanup_error(), Some(ObjectError::Corrupt));
+    let (volume, names) = resumed.into_parts();
+    let mut coord = Coordinator::resume(
+        mount(volume.into_device()),
+        names,
+        CoordinatorOptions::default(),
+        epoch,
+    )
+    .unwrap();
     let lookup = |r: &mut ObjectReader<'_>| r.lookup(&Scope::dataset(A), A, b"kept");
     assert_eq!(coord.read(lookup).map(|i| i.id), Err(ObjectError::Corrupt));
     assert_eq!(
         coord.read_as(client, lookup).map(|i| i.id),
         Err(ObjectError::Corrupt)
     );
-    assert_eq!(
-        coord.inquire(SessionId::new(1, 3_000), 1),
-        Err(ObjectError::Corrupt)
-    );
+    assert_eq!(coord.inquire(client, 1), Err(ObjectError::Corrupt));
     assert_eq!(
         coord.read_for_inspection(lookup).map(|i| i.id),
         Ok(named.id)

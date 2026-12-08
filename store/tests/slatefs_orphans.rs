@@ -1962,14 +1962,14 @@ fn an_inconsistent_orphan_record_stops_the_coordinator_loudly_and_fails_closed()
                 .map(|_| ())
         })
         .unwrap();
-    // The next end_session's abandonment is fine; cleanup then meets the planted record.
+    // The next open finds the planted record (#550's open-time pass): failed closed at once,
+    // before the boot-epoch commit, so nothing is written.
     let (volume, names) = coord.into_parts();
     let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let generation = volume.generation();
     let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
-    assert!(coord.orphans_waiting());
-    let generation = coord.volume().generation();
-    coord.run_once().unwrap();
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert!(!coord.orphans_waiting());
     assert_eq!(coord.volume().generation(), generation, "nothing written");
     assert!(!coord.is_poisoned());
     // Fail closed: no mutation, and (owner ruling 2026-12-08, #550) no client read either;
@@ -2237,7 +2237,8 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
     let device = coordinator_device();
     let (mut coord, _) = coordinator_with_temporary(device);
     let epoch = coord.boot_epoch();
-    // A kind 1 record planted on a live, named file: cleanup will meet it.
+    // A kind 1 record planted on a live, named file, on the live coordinator (an open would
+    // find it at once, #550): cleanup will meet it.
     let admin = SessionId::new(epoch, 1);
     let named = ok_object(&request(
         &mut coord,
@@ -2259,27 +2260,8 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
         session: SessionId::from_bytes([0; 16]),
         cursor: 0,
     };
-    coord
-        .volume_mut()
-        .commit(|tx| {
-            let parts = tx.parts();
-            parts
-                .security
-                .insert(
-                    parts.store,
-                    parts.space,
-                    parts.generation,
-                    &orphan.key(),
-                    &orphan.encode(),
-                )
-                .map(|_| ())
-        })
-        .unwrap();
-    // A session ending with a queued request of another session and a begun one: the end's
-    // abandonment is fine, then an idle call meets the planted record.
-    let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
-    let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
+    // A queued request of one session and a begun one of another; the planted record is
+    // written on the live coordinator after they began.
     let epoch = coord.boot_epoch();
     let queued = SessionId::new(epoch, 10);
     let begun = SessionId::new(epoch, 11);
@@ -2335,8 +2317,46 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
             },
         )
         .unwrap();
-    // Not committed yet: cleanup runs on an idle call (an empty queue).
-    coord.run_once().unwrap();
+    coord
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    // A session that ends with a temporary: its abandonment writes a kind 1 record, so cleanup
+    // has work and an idle call meets the planted record too.
+    let ender = SessionId::new(epoch, 12);
+    coord.admit(ender).unwrap();
+    let made = request(
+        &mut coord,
+        ender,
+        1,
+        Mutation::CreateTemporary {
+            scope: scope(),
+            folder: A,
+        },
+    );
+    assert_eq!(status(&made), STATUS_OK);
+    coord.end_session(ender).unwrap();
+    assert!(coord.orphans_waiting());
+    // Not committed yet: housekeeping runs on idle calls (an empty queue); the ended session's
+    // record retires first, then cleanup meets the planted record.
+    for _ in 0..4 {
+        if coord.cleanup_error().is_some() {
+            break;
+        }
+        assert!(coord.run_once().unwrap().is_empty());
+    }
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
     // Every begun operation has a definite answer, and nothing is held.
     let answered = coord.run_once().unwrap();

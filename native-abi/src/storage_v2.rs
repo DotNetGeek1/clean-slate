@@ -196,9 +196,12 @@ pub enum V2Status {
     NotEmpty = 10,
     /// The listed folder changed since the expected revision.
     StaleCursor = 11,
-    /// The mutation's sequence was already used by a different request (#550): this request
-    /// did not run. The completion carries a non-zero generation, at or after the one that
-    /// recorded the sequence's request.
+    /// The mutation's sequence was already used by a different request, or is older than the
+    /// session's latest (#550; adopted by the owner, 2026-12-08): this request did not run.
+    /// The completion carries a non-zero generation, at or after the one that recorded the
+    /// sequence's request, and, when the slice has room, 8 bytes of output: the session's latest
+    /// recorded sequence, u64 little-endian, so the client can resynchronise. An `Invalid`
+    /// answer to a mutation whose sequence leaves a gap carries the same 8 bytes (generation 0).
     SequenceUsed = 12,
 }
 

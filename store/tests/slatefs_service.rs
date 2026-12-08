@@ -93,6 +93,15 @@ impl CapabilityScopes for Scopes {
 
 type Service = SlateService<FaultDevice, Scopes>;
 
+/// Starts without taking the notices or requiring a serving volume.
+fn start_raw(fixture: &Fixture, handed_over: Option<u64>) -> Service {
+    let scopes = Scopes(BTreeMap::from([
+        (CAP, fixture.scope),
+        (CAP2, fixture.scope),
+    ]));
+    SlateService::start(fixture.device.clone(), handed_over, scopes)
+}
+
 fn start(fixture: &Fixture, handed_over: Option<u64>) -> Service {
     start_on(fixture.device.clone(), fixture, handed_over)
 }
@@ -742,9 +751,9 @@ fn plant_inconsistent_orphan(fixture: &Fixture) -> ObjectInfo {
 fn r545_5_cleanup_error_is_reported_and_no_repair_tool_exists() {
     let fixture = provision();
     plant_inconsistent_orphan(&fixture);
-    let mut service = start(&fixture, None);
-    assert!(service.coordinator().unwrap().orphans_waiting());
-    while service.idle() {}
+    // Found at open (#550): reported before the first request.
+    let mut service = start_raw(&fixture, None);
+    assert!(service.coordinator().unwrap().cleanup_error().is_some());
     let notices = service.take_notices();
     let reported: Vec<String> = notices
         .iter()
@@ -1347,7 +1356,11 @@ fn p2_a_different_request_on_a_used_sequence_is_refused() {
         "a different request on sequence 2"
     );
     assert_ne!(other.completion.generation, 0, "the sequence is used");
-    assert!(other.output.is_empty());
+    assert_eq!(
+        other.output,
+        2u64.to_le_bytes(),
+        "the latest recorded sequence"
+    );
     assert_eq!(
         lookup(&mut service, 8, &fixture.home, b"next").status(),
         V2Status::NotFound
@@ -1460,10 +1473,12 @@ fn read_only_clients_take_no_admission_slots() {
 #[test]
 fn every_client_request_answers_corrupt_on_a_failed_closed_volume() {
     let fixture = provision();
+    let mut first = start(&fixture, None);
+    let epoch = first.boot_epoch();
+    let file = handle(&create(&mut first, 7, 1, &fixture.home, b"a"));
+    drop(first.into_device());
     plant_inconsistent_orphan(&fixture);
-    let mut service = start(&fixture, None);
-    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"a"));
-    while service.idle() {}
+    let mut service = start(&fixture, Some(epoch));
     assert!(service.coordinator().unwrap().cleanup_error().is_some());
     let absent_folder = ObjectInfo {
         id: fixture.home.id + 1000,
@@ -1737,8 +1752,8 @@ fn session_ends_are_bounded_per_step() {
     );
     assert_eq!(
         service.ended_sessions(),
-        (0, 10),
-        "re-presented after the reopen"
+        (10, 10),
+        "re-presented after the reopen, still refused meanwhile"
     );
     assert!(service.idle());
     assert_eq!(service.ended_sessions().1, 10 - ENDS_PER_STEP);
@@ -2003,4 +2018,137 @@ fn an_end_is_acknowledgeable_only_once_its_record_is_retired() {
     service.session_ended(49, 9);
     assert_eq!(service.take_acknowledgeable(), vec![]);
     assert_eq!(service.stats().ends_dropped, 1);
+}
+
+// --- Review round 3 -------------------------------------------------------------------------
+
+/// The reviewer's PR3: an inconsistent orphan record already on the volume fails the volume
+/// closed at open, before the first request: a fresh start and a restarted instance both answer
+/// `Corrupt` to the very first request, read or write, write nothing, and commit nothing for a
+/// redelivered session end.
+#[test]
+fn pr3_an_inconsistent_orphan_state_fails_closed_before_the_first_request() {
+    // A fresh start.
+    let fixture = provision();
+    plant_inconsistent_orphan(&fixture);
+    let writes = fixture.device.write_count();
+    let mut service = start_raw(&fixture, None);
+    assert!(service.coordinator().unwrap().cleanup_error().is_some());
+    assert_eq!(
+        lookup(&mut service, 9, &fixture.home, b"named").status(),
+        V2Status::Corrupt
+    );
+    assert_eq!(
+        create(&mut service, 9, 1, &fixture.home, b"x").status(),
+        V2Status::Corrupt
+    );
+    service.session_ended(49, 9);
+    assert_eq!(fixture.device.write_count(), writes, "nothing written");
+    assert!(service
+        .take_notices()
+        .iter()
+        .any(|notice| matches!(notice, Notice::CleanupFailedClosed(_))));
+
+    // A busy instance, then the record appears, then a same-boot restart.
+    let fixture = provision();
+    let mut first = start(&fixture, None);
+    let epoch = first.boot_epoch();
+    for session in 1..=8 {
+        let name = format!("busy{session}");
+        assert_eq!(
+            create(&mut first, session, 1, &fixture.home, name.as_bytes()).status(),
+            V2Status::Ok
+        );
+    }
+    drop(first.into_device());
+    plant_inconsistent_orphan(&fixture);
+    let writes = fixture.device.write_count();
+    let mut second = start(&fixture, Some(epoch));
+    for request in [
+        write_at(
+            &mut second,
+            3,
+            2,
+            (fixture.home.id, fixture.home.epoch),
+            0,
+            b"x",
+        ),
+        lookup(&mut second, 3, &fixture.home, b"busy3"),
+    ] {
+        assert_eq!(request.status(), V2Status::Corrupt);
+    }
+    second.session_ended(43, 3);
+    assert_eq!(second.take_acknowledgeable(), vec![]);
+    assert_eq!(fixture.device.write_count(), writes, "nothing written");
+}
+
+/// A gap and a used sequence return the session's latest recorded sequence (8 bytes, little
+/// endian) so the client can resynchronise.
+#[test]
+fn a_gap_and_a_used_sequence_return_the_latest_recorded_sequence() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for sequence in 1..=3 {
+        let name = format!("n{sequence}");
+        assert_eq!(
+            create(&mut service, 7, sequence, &fixture.home, name.as_bytes()).status(),
+            V2Status::Ok
+        );
+    }
+    let gap = create(&mut service, 7, 9, &fixture.home, b"x");
+    assert_eq!(gap.status(), V2Status::Invalid);
+    assert_eq!(gap.completion.generation, 0);
+    assert_eq!(gap.output, 3u64.to_le_bytes());
+    for sequence in [3, 1] {
+        let used = create(&mut service, 7, sequence, &fixture.home, b"y");
+        assert_eq!(used.status(), V2Status::SequenceUsed);
+        assert_ne!(used.completion.generation, 0);
+        assert_eq!(used.output, 3u64.to_le_bytes(), "sequence {sequence}");
+    }
+    // Resynchronised: the next sequence after the latest runs.
+    assert_eq!(
+        create(&mut service, 7, 4, &fixture.home, b"y").status(),
+        V2Status::Ok
+    );
+    // Any other refusal carries no output.
+    let refused = create(&mut service, 7, 5, &fixture.outside, b"z");
+    assert_eq!(refused.status(), V2Status::NotFound);
+    assert!(refused.output.is_empty());
+}
+
+/// During a reopen the ended sessions stay refused (they are copied to the end queue, not
+/// taken from the ended map).
+#[test]
+fn ended_sessions_stay_refused_across_a_reopen() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 5, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    service.session_ended(45, 5);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    assert_eq!(service.ended_sessions(), (1, 1));
+    assert_eq!(
+        create(&mut service, 5, 2, &fixture.home, b"b").status(),
+        V2Status::Invalid
+    );
+    assert_eq!(
+        lookup(&mut service, 5, &fixture.home, b"a").status(),
+        V2Status::Invalid
+    );
+    while service.idle() {}
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 45,
+            session: 5
+        }]
+    );
 }

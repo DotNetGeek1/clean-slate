@@ -164,7 +164,7 @@ use super::objects::{
     read_objects, DatasetClass, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
     ObjectWriter, Rename, Renamed, Scope, MAX_NAME_BYTES,
 };
-use super::orphans::{has_eligible_orphans, MAX_TEMPORARIES, ORPHAN_BATCH};
+use super::orphans::{check_orphan_state, has_eligible_orphans, MAX_TEMPORARIES, ORPHAN_BATCH};
 use super::planner::MAX_PAYLOAD_PAGES;
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
@@ -186,8 +186,9 @@ pub const OUTCOME_VALUE_FIXED_BYTES: usize = 1 + 8 + 8 + 8 + 2 + 8;
 const _: () = assert!(OUTCOME_VALUE_FIXED_BYTES + MAX_RESULT_BYTES <= super::tree::MAX_VALUE_BYTES);
 /// The status of a request that succeeded (v2 status 0, OK).
 pub const STATUS_OK: u16 = 0;
-/// The highest v2 status code (11, StaleCursor); an outcome record with a higher one is
-/// refused as incompatible.
+/// The highest v2 status an outcome record may hold (11, StaleCursor); a record with a higher
+/// one is refused as incompatible. v2 status 12, SequenceUsed (#550), answers a request that
+/// was not run and is never recorded.
 const LAST_STATUS: u16 = 11;
 /// The most sessions a coordinator counts at once: sessions with an outcome record on the
 /// volume plus admitted ones.
@@ -937,7 +938,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if let Err(error) = check_writer(&volume, &options) {
             return Err(OpenError::new(error, volume));
         }
+        // The orphan state is checked before anything is written (#550): an inconsistent one
+        // opens the coordinator failed closed at the volume's current boot epoch, with no
+        // epoch commit.
+        let inconsistent = match check_orphan_state(&mut volume, &names) {
+            Ok(found) => found,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
         let record = volume.volume_record();
+        if inconsistent.is_some() {
+            let epoch = record.boot_epoch;
+            return Self::open(volume, names, options, epoch, true, faults, inconsistent);
+        }
         let next = match record.boot_epoch.checked_add(1) {
             Some(next) => next,
             None => return Err(OpenError::new(ObjectError::NoSpace, volume)),
@@ -965,14 +977,14 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 }
             }
         };
-        Self::open(volume, names, options, boot_epoch, true, faults)
+        Self::open(volume, names, options, boot_epoch, true, faults, None)
     }
 
     /// A same-boot service restart: keeps the boot epoch, which must be the volume record's
     /// (else [`ObjectError::Stale`]), and writes nothing. Sessions are admitted again; their
     /// sequences continue from their outcome records.
     pub fn resume(
-        volume: Volume<D>,
+        mut volume: Volume<D>,
         names: N,
         options: CoordinatorOptions,
         boot_epoch: u64,
@@ -984,13 +996,29 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if record.boot_epoch != boot_epoch || boot_epoch == 0 {
             return Err(OpenError::new(ObjectError::Stale, volume));
         }
-        Self::open(volume, names, options, boot_epoch, true, no_faults())
+        let inconsistent = match check_orphan_state(&mut volume, &names) {
+            Ok(found) => found,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
+        Self::open(
+            volume,
+            names,
+            options,
+            boot_epoch,
+            true,
+            no_faults(),
+            inconsistent,
+        )
     }
 
     /// A coordinator that never writes: no boot epoch advance, no session admitted; reads and
     /// inquiries only.
-    pub fn read_only(volume: Volume<D>, names: N) -> Result<Self, OpenError<D>> {
+    pub fn read_only(mut volume: Volume<D>, names: N) -> Result<Self, OpenError<D>> {
         let boot_epoch = volume.volume_record().boot_epoch;
+        let inconsistent = match check_orphan_state(&mut volume, &names) {
+            Ok(found) => found,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
         Self::open(
             volume,
             names,
@@ -998,9 +1026,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             boot_epoch,
             false,
             no_faults(),
+            inconsistent,
         )
     }
 
+    /// Opens on a volume whose orphan state `check_orphan_state` judged: `inconsistent` opens
+    /// it failed closed ([`Coordinator::cleanup_error`]) before anyone is admitted.
     fn open(
         mut volume: Volume<D>,
         names: N,
@@ -1008,6 +1039,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         boot_epoch: u64,
         writable: bool,
         faults: CoordinatorFaults,
+        inconsistent: Option<ObjectError>,
     ) -> Result<Self, OpenError<D>> {
         let durable = match durable_sessions(&mut volume) {
             Ok(durable) => durable,
@@ -1015,9 +1047,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         };
         // Mount-time cleanup (#545): every temporary of an earlier boot is abandoned, since
         // its session can never be admitted again; unlinked files are always eligible.
-        let orphans_waiting = match has_eligible_orphans(&mut volume, boot_epoch) {
-            Ok(waiting) => waiting,
-            Err(error) => return Err(OpenError::new(error, volume)),
+        let orphans_waiting = if inconsistent.is_some() {
+            false
+        } else {
+            match has_eligible_orphans(&mut volume, boot_epoch) {
+                Ok(waiting) => waiting,
+                Err(error) => return Err(OpenError::new(error, volume)),
+            }
         };
         // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
         // removed in batches by later commits; until then they are refused like any session of
@@ -1050,7 +1086,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             faults,
             orphans_waiting,
             held_payload: 0,
-            cleanup_error: None,
+            cleanup_error: inconsistent,
             stranded: Vec::new(),
             housekeeping_failures: 0,
             housekeeping_blocked: None,
