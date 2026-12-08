@@ -2446,3 +2446,322 @@ mod orphan_crashes {
         assert!(old_in_link > 0 && new_in_link > 0);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// Encrypted extents (#546): writes, a partial-page write, a truncate and a remove on an
+// encrypted volume, then a key rotation in batches (each an ordinary commit, then the
+// publication of the new epoch), crashed at every write and flush boundary. Every image
+// mounts at the acknowledged or in-flight generation with exactly its bytes, every extent
+// paired with its key record and every key record under the volume's current epoch or the
+// next; a rotation the crash interrupted finishes when run again.
+// ---------------------------------------------------------------------------------------
+
+mod encryption_crashes {
+    use std::collections::BTreeMap;
+
+    use clean_slate_block::fault_device::{
+        sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
+    };
+    use clean_slate_store::slatefs::{
+        check_volume_namespace, commit_objects, format, read_objects, rotate_key_epoch,
+        DatasetClass, Features, MountOptions, NameCheck, ObjectError, ObjectKind, Scope,
+        SlateError, Volume, INCOMPAT_ENCRYPTED_EXTENTS, OBJECT_ID_BASE, PAGE_SIZE,
+    };
+
+    use super::slatefs_testkit::{check_scrub, keys_for, Disk};
+
+    const DISK: Disk = Disk::new(512, 512, 256);
+    const A: u64 = OBJECT_ID_BASE + 1;
+    const PAGE: u64 = PAGE_SIZE as u64;
+    const SEED: u64 = 0x546_c000;
+    /// Key records per rotation batch: three batches for the workload's keys.
+    const BATCH: usize = 2;
+
+    struct Nfc;
+
+    impl NameCheck for Nfc {
+        fn unicode_version(&self) -> u32 {
+            clean_slate_names::UNICODE_VERSION
+        }
+
+        fn is_nfc(&self, name: &str) -> bool {
+            clean_slate_names::validate(name.as_bytes()).is_ok()
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        Setup,
+        Create(&'static str),
+        Write(&'static str, u64, u8, usize),
+        Truncate(&'static str, u64),
+        Remove(&'static str),
+        /// Rotates the key epoch 0 to 1 in batches of [`BATCH`].
+        Rotate,
+    }
+
+    const STEPS: &[Step] = &[
+        Step::Setup,
+        Step::Create("f"),
+        Step::Write("f", 0, 0xA1, 2 * PAGE_SIZE + 9),
+        Step::Write("f", PAGE - 3, 0xB2, 10),
+        Step::Truncate("f", PAGE + 100),
+        Step::Create("g"),
+        Step::Write("g", 0, 0xC3, 3 * PAGE_SIZE),
+        Step::Remove("g"),
+        Step::Rotate,
+    ];
+
+    type Files = Option<BTreeMap<&'static str, Vec<u8>>>;
+
+    fn model_step(files: &mut Files, step: Step) {
+        match step {
+            Step::Setup => *files = Some(BTreeMap::new()),
+            Step::Create(name) => {
+                files.as_mut().unwrap().insert(name, Vec::new());
+            }
+            Step::Write(name, offset, byte, len) => {
+                let bytes = files.as_mut().unwrap().get_mut(name).unwrap();
+                let end = offset as usize + len;
+                if bytes.len() < end {
+                    bytes.resize(end, 0);
+                }
+                bytes[offset as usize..end].fill(byte);
+            }
+            Step::Truncate(name, length) => {
+                files
+                    .as_mut()
+                    .unwrap()
+                    .get_mut(name)
+                    .unwrap()
+                    .resize(length as usize, 0);
+            }
+            Step::Remove(name) => {
+                files.as_mut().unwrap().remove(name);
+            }
+            Step::Rotate => {}
+        }
+    }
+
+    fn engine_step(volume: &mut Volume<FaultDevice>, step: Step) -> Result<(), String> {
+        let scope = Scope::dataset(A);
+        if let Step::Rotate = step {
+            return rotate_key_epoch(volume, BATCH)
+                .map(|_| ())
+                .map_err(|e| format!("{e:?}"));
+        }
+        commit_objects(volume, &Nfc, |w| {
+            let lookup = |w: &mut clean_slate_store::slatefs::ObjectWriter<'_>, name: &str| {
+                w.reader().lookup(&scope, A, name.as_bytes())
+            };
+            match step {
+                Step::Setup => {
+                    w.create_dataset(DatasetClass::User, 1)?;
+                }
+                Step::Create(name) => {
+                    w.create(&scope, A, name.as_bytes(), ObjectKind::File, None)?;
+                }
+                Step::Write(name, offset, byte, len) => {
+                    let file = lookup(w, name)?;
+                    w.write_at(&scope, file.id, file.epoch, offset, &vec![byte; len], None)?;
+                }
+                Step::Truncate(name, length) => {
+                    let file = lookup(w, name)?;
+                    w.truncate(&scope, file.id, file.epoch, length, None)?;
+                }
+                Step::Remove(name) => {
+                    w.remove(&scope, A, name.as_bytes(), None)?;
+                }
+                Step::Rotate => {}
+            }
+            Ok(())
+        })
+        .map(|_| ())
+        .map_err(|e| format!("{e:?}"))
+    }
+
+    fn contents(
+        volume: &mut Volume<FaultDevice>,
+    ) -> Result<BTreeMap<&'static str, Vec<u8>>, ObjectError> {
+        let scope = Scope::dataset(A);
+        read_objects(volume, &Nfc, |r| {
+            let mut files = BTreeMap::new();
+            for name in ["f", "g"] {
+                let info = match r.lookup(&scope, A, name.as_bytes()) {
+                    Ok(info) => info,
+                    Err(ObjectError::NotFound) => continue,
+                    Err(error) => return Err(error),
+                };
+                let mut out = vec![0u8; info.length as usize];
+                let mut at = 0;
+                while at < out.len() {
+                    at += r.read_at(&scope, info.id, info.epoch, at as u64, &mut out[at..])?;
+                }
+                files.insert(name, out);
+            }
+            Ok(files)
+        })
+    }
+
+    struct Run {
+        device: FaultDevice,
+        acked: u64,
+        in_flight: Option<u64>,
+        /// The files of every generation the run reached (a rotation's generations share
+        /// them).
+        models: BTreeMap<u64, Files>,
+        first_op: usize,
+    }
+
+    fn mount(device: FaultDevice) -> Result<Volume<FaultDevice>, String> {
+        let mut volume = Volume::mount(device, MountOptions::default())
+            .map_err(|e| format!("mount: {:?}", e.error))?;
+        // The provider holds epochs 0 and 1 throughout: the run destroys epoch 0 only in the
+        // provider it rotated with, after the publication, and a crash image is checked with
+        // the epochs its own volume record allows (see `check_image`).
+        volume
+            .attach_keys(keys_for(&[0, 1]))
+            .map_err(|e| format!("keys: {e:?}"))?;
+        Ok(volume)
+    }
+
+    fn run(config: FaultConfig) -> Result<Run, String> {
+        let clean = config.power_loss.is_none();
+        let device = DISK.device(config);
+        let mut request = DISK.format_request();
+        request.features = Features {
+            incompatible: INCOMPAT_ENCRYPTED_EXTENTS,
+            ..Features::default()
+        };
+        format(&mut device.clone(), &request).map_err(|e| format!("format: {e:?}"))?;
+        let mut run = Run {
+            device: device.clone(),
+            acked: 1,
+            in_flight: None,
+            models: BTreeMap::from([(1, None)]),
+            first_op: 0,
+        };
+        let mut volume = mount(device.clone())?;
+        run.first_op = device.log().len();
+        let mut model: Files = None;
+        for step in STEPS {
+            let mut next = model.clone();
+            model_step(&mut next, *step);
+            let before = volume.generation();
+            match engine_step(&mut volume, *step) {
+                Ok(()) => {
+                    for generation in before + 1..=volume.generation() {
+                        run.models.insert(generation, next.clone());
+                    }
+                    run.acked = volume.generation();
+                    model = next;
+                }
+                Err(error) => {
+                    if clean {
+                        return Err(format!("the clean run failed at {step:?}: {error}"));
+                    }
+                    // A poisoned writer still reports the generation before the failed
+                    // commit: the last acknowledged one. A rotation may have published some
+                    // batches before it.
+                    for generation in before + 1..=volume.generation() {
+                        run.models.insert(generation, next.clone());
+                    }
+                    run.acked = volume.generation();
+                    run.in_flight = Some(run.acked + 1);
+                    run.models.insert(run.acked + 1, next);
+                    return Ok(run);
+                }
+            }
+        }
+        Ok(run)
+    }
+
+    fn check_image(run: &Run, image: &[u8]) -> Result<(), String> {
+        let device = DISK.device_from_image(image);
+        let mut volume = Volume::mount(device, MountOptions::default())
+            .map_err(|e| format!("mount refused: {:?}", e.error))?;
+        let found = volume.generation();
+        if found != run.acked && Some(found) != run.in_flight {
+            return Err(format!(
+                "mounted generation {found}, acknowledged {}, in flight {:?}",
+                run.acked, run.in_flight
+            ));
+        }
+        // Once epoch 1 is published every key record must open without epoch 0, which the
+        // rotation destroys next; before that, a record may be under either.
+        let epoch = volume.volume_record().key_epoch;
+        let epochs: &[u32] = if epoch == 1 { &[1] } else { &[0, 1] };
+        volume
+            .attach_keys(keys_for(epochs))
+            .map_err(|e| format!("keys: {e:?}"))?;
+        let Some(model) = run.models[&found].clone() else {
+            return Ok(());
+        };
+        let files = contents(&mut volume).map_err(|e| format!("read: {e:?}"))?;
+        if files != model {
+            return Err(format!("generation {found}: the files differ"));
+        }
+        let report = check_volume_namespace(&mut volume).map_err(|e| format!("{e:?}"))?;
+        if !report.is_clean() {
+            return Err(format!("findings {:?}", report.findings));
+        }
+        check_scrub(&mut volume)?;
+        // An interrupted rotation finishes when run again; a finished one needs epoch 2.
+        if epoch == 0 {
+            let rotation = rotate_key_epoch(&mut volume, BATCH).map_err(|e| format!("{e:?}"))?;
+            if rotation.to != 1 {
+                return Err(format!("rotated to {}", rotation.to));
+            }
+        } else if rotate_key_epoch(&mut volume, BATCH)
+            != Err(SlateError::Crypto(
+                clean_slate_store::slatefs::crypto::CryptoError::UnknownEpoch(2),
+            ))
+        {
+            return Err("a rotation past epoch 1 ran without its secret".into());
+        }
+        let again = contents(&mut volume).map_err(|e| format!("read after rotation: {e:?}"))?;
+        if again != model {
+            return Err("the files changed across the rotation".into());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn encrypted_writes_removes_and_a_rotation_survive_a_crash_at_every_boundary() {
+        let started = std::time::Instant::now();
+        let clean = run(FaultConfig::default()).unwrap();
+        assert!(clean.in_flight.is_none());
+        let mut rng = Rng(SEED);
+        let mut points = 0;
+        let mut cases = 0;
+        for at in clean.first_op..=clean.device.log().len() {
+            let config = FaultConfig {
+                power_loss: Some(PowerLoss {
+                    at: OpRef::Op(at),
+                    completes: false,
+                }),
+                ..FaultConfig::default()
+            };
+            let crashed = run(config).unwrap();
+            points += 1;
+            let pending = crashed.device.pending();
+            let mut plans: Vec<Vec<CrashStep>> = vec![
+                Vec::new(),
+                (0..pending.len()).map(CrashStep::Persist).collect(),
+            ];
+            plans.extend(sampled_plans(pending.len(), 2, &mut rng));
+            for plan in plans {
+                cases += 1;
+                let image = crashed.device.crash_image(&plan);
+                check_image(&crashed, &image)
+                    .map_err(|e| format!("crash at operation {at}, plan {plan:?}: {e}"))
+                    .unwrap();
+            }
+        }
+        eprintln!(
+            "encrypted: {points} crash points, {cases} cases in {:.2?}",
+            started.elapsed()
+        );
+        assert!(points > 60, "{points} crash points");
+    }
+}
