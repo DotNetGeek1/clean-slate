@@ -66,6 +66,14 @@
 //! large to free in one transaction and for temporaries, [`ObjectWriter::create_temporary`],
 //! [`ObjectWriter::link`] and batched cleanup ([`reclaim_orphans`]).
 //!
+//! Encrypted extents (FS2, #546, `keys.rs`): on a volume with [`INCOMPAT_ENCRYPTED_EXTENTS`]
+//! every extent is sealed under its own key by [`crypto`], with a key record (security tag
+//! 0x03) written and removed in the same transaction as the extent; [`Volume::attach_keys`]
+//! takes the [`ExtentKeys`] (a key provider and an entropy source); [`rotate_key_epoch`]
+//! re-wraps every key under the next epoch and then destroys the old one. Behind `test-hooks`,
+//! `rollback.rs` holds synthetic grant records (tag 0x09) and the test-only import of an older
+//! data state (`ObjectWriter::import_older_state`).
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.

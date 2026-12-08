@@ -7,8 +7,9 @@
 //! ID and page index, both big-endian): schema version 1, extent ID u64, physical page u64,
 //! page count u32, birth generation u64 and the payload's CRC-32C u32 (33 bytes). In v1 every
 //! extent is one immutable 4 KiB page: a page count other than 1 is refused as incompatible
-//! ([`ObjectError::Unsupported`]). Payload is stored unencrypted: an encrypted volume (feature
-//! bit 0) does not mount in this engine yet (#546), so no extent here is ever ciphertext.
+//! ([`ObjectError::Unsupported`]). On a volume with feature bit 0 the payload page holds the
+//! extent's ciphertext and the record's CRC-32C covers it; the extent's key record (security
+//! tag 0x03) is written and removed in the same transaction as the extent (#546, `keys.rs`).
 //!
 //! **Identity.** Extent IDs come from the volume record's extent-ID high-water, never from
 //! data: an operation that writes `n` pages raises the high-water by exactly `n` in S(N + 1)
