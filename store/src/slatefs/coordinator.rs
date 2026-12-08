@@ -99,12 +99,14 @@
 //!    `resume` is called only for the boot epoch whose `start_boot` succeeded on this boot.
 //!
 //! Clause 1 relies on uniqueness within a boot, not on any order of session numbers. The
-//! coordinator's in-memory set of ended sessions grows by one entry per session ended in the
-//! current boot.
+//! coordinator keeps an ended session in memory only until its outcome record is removed
+//! (#550): its set of ended sessions is bounded by the sessions with records, not by every
+//! session ended in the boot.
 //!
 //! What the engine itself enforces: sessions of another boot epoch are refused, sequences
 //! never go back against the durable record, and within one coordinator's life an ended
-//! session is not admitted again.
+//! session is not admitted again while its record remains; after that, clause 2 is the
+//! caller's.
 //!
 //! **Outcome records** (security tag 0x05, key the tag and the session ID; the layout is
 //! [`Outcome::encode`]). Each session has one, holding its latest request's sequence, the
@@ -112,9 +114,9 @@
 //! [`MAX_RESULT_BYTES`] of result and the generation that published it, written in the same
 //! transaction as the request's mutations. One outstanding mutating request per session; its
 //! sequence must be the latest plus one (the first is 1): the latest again with the same tag
-//! returns the recorded outcome without running anything, with another tag it is refused
-//! ([`ObjectError::InvalidName`]: a recorded outcome answers only the request it recorded, #550
-//! owner ruling 2026-12-08), an older one is [`ObjectError::Stale`] and a gap is refused
+//! returns the recorded outcome without running anything; with another tag, and for an older
+//! sequence, it is [`Begun::Used`] with the record's generation (a recorded outcome answers
+//! only the request it recorded, #550 owner ruling 2026-12-08); a gap is refused
 //! ([`ObjectError::InvalidName`], v2 InvalidRequest). An outcome record only moves forward: a commit refuses a record whose
 //! sequence or generation is not above the one it replaces ([`Outcome::rewinds`],
 //! `SlateError::HighWaterRewound`). A record is removed only when the session ends
@@ -611,8 +613,13 @@ pub struct OperationId(pub u64);
 pub enum Begun {
     /// A new request: stage its mutations and commit it.
     Operation(OperationId),
-    /// The session's latest sequence again: its recorded outcome, nothing run.
+    /// The session's latest sequence again, with the recorded tag: its recorded outcome,
+    /// nothing run.
     Duplicate(Outcome),
+    /// The sequence is used by another request: the latest sequence with another tag, or an
+    /// older sequence. Nothing run, nothing written; `generation` is the generation of the
+    /// session's record (non-zero), so the caller can say the sequence is used (#550).
+    Used { generation: u64 },
 }
 
 /// How a request ended.
@@ -853,8 +860,14 @@ pub struct Coordinator<D, N> {
     durable: BTreeSet<SessionId>,
     /// Ended sessions whose records the next commit removes.
     retiring: BTreeSet<SessionId>,
-    /// Sessions ended in this coordinator's life: never admitted again.
+    /// Sessions ended in this coordinator's life whose outcome record is not removed yet:
+    /// never admitted again meanwhile. A session leaves when its record is removed (and one
+    /// without a record never enters); after that the kernel's contract (a session number is
+    /// never reused and an ended session sends nothing) is what keeps it out (#550).
     retired: BTreeSet<SessionId>,
+    /// Ended sessions whose end is complete (abandonment durable, record removed), not yet
+    /// taken by [`Coordinator::take_released`].
+    released: Vec<SessionId>,
     building: BTreeMap<OperationId, Pending>,
     queue: VecDeque<Pending>,
     next_operation: u64,
@@ -1029,6 +1042,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             durable,
             retiring,
             retired: BTreeSet::new(),
+            released: Vec::new(),
             building: BTreeMap::new(),
             queue: VecDeque::new(),
             next_operation: 1,
@@ -1127,8 +1141,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     ///
     /// Once set: every operation queued or begun was answered `Refused(Corrupt)` (returned by
     /// the next `run` or `run_once`; nothing of them was written); every later mutation,
-    /// admission and housekeeping call is [`ObjectError::Corrupt`]; reads and inquiries still
-    /// answer. Nothing of the failed batch was written. No repair tool exists yet: an
+    /// admission and housekeeping call is [`ObjectError::Corrupt`], and so are client reads and
+    /// inquiries (owner ruling 2026-12-08, superseding "reads and inquiries still answer");
+    /// [`Coordinator::read_for_inspection`] still reads, for administration only. Nothing of
+    /// the failed batch was written. No repair tool exists yet: an
     /// administrator can inspect the volume (`RecoveryInspection`, `check_orphan_records`,
     /// `check_namespace`), and a restart or a new boot detects the same record again and stops
     /// again. A repair path under administrative authority is a requirement on #550 and #553.
@@ -1194,7 +1210,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// Ends `session` once the kernel attests it cannot replay: its outcome record is removed
-    /// by a later commit and it is never admitted again by this coordinator. Works for a
+    /// by a later commit, and until then it is not admitted again. The end is complete, and
+    /// [`Coordinator::take_released`] returns the session, once the abandonment is durable and
+    /// the record removed (at once, when it had no record). Works for a
     /// session of an earlier boot that still has a record (after its client's inquiry).
     /// Refused while it has a request outstanding, and for a session neither admitted by
     /// this coordinator nor holding a record.
@@ -1222,11 +1240,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.abandon_temporaries(&session)?;
         self.sessions.remove(&session);
         if recorded {
+            // Kept out until its record is removed by a later retirement commit.
             self.retiring.insert(session);
-        }
-        // A session of another boot epoch is refused by its epoch already.
-        if session.boot_epoch() == self.boot_epoch {
             self.retired.insert(session);
+        } else {
+            self.released.push(session);
         }
         Ok(())
     }
@@ -1315,10 +1333,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// The engine API's `begin()`: starts `session`'s request `sequence`, which the caller
     /// tags (`tag`, recorded with its outcome). The latest sequence again with the recorded
     /// tag returns its recorded outcome ([`Begun::Duplicate`]) and runs nothing; with another
-    /// tag it is refused ([`ObjectError::InvalidName`]), nothing run and nothing written; an
-    /// older one is [`ObjectError::Stale`]; a gap, a sequence of 0, a session not admitted or
-    /// one with a request outstanding is refused ([`ObjectError::InvalidName`], v2
-    /// InvalidRequest).
+    /// tag, or an older sequence, it is [`Begun::Used`] with the record's generation, nothing
+    /// run and nothing written; a gap, a sequence of 0, a session not admitted or one with a
+    /// request outstanding is refused ([`ObjectError::InvalidName`], v2 InvalidRequest).
     pub fn begin(
         &mut self,
         session: SessionId,
@@ -1341,12 +1358,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             // The recorded outcome answers only the request it recorded: another request on
             // a used sequence is refused, with nothing run and nothing written.
             if outcome.tag != tag {
-                return Err(ObjectError::InvalidName);
+                return Ok(Begun::Used {
+                    generation: outcome.generation,
+                });
             }
             return Ok(Begun::Duplicate(outcome));
         }
         if sequence < found.latest {
-            return Err(ObjectError::Stale);
+            let outcome = self.read_outcome(&session)?.ok_or(ObjectError::Corrupt)?;
+            return Ok(Begun::Used {
+                generation: outcome.generation,
+            });
         }
         if Some(sequence) != found.latest.checked_add(1) {
             return Err(ObjectError::InvalidName);
@@ -1460,6 +1482,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if self.poisoned || !self.writable {
             return Err(ObjectError::UnknownOutcome);
         }
+        // A client-facing answer from the volume: refused once failed closed (owner ruling
+        // 2026-12-08), like reads.
+        if self.cleanup_error.is_some() {
+            return Err(ObjectError::Corrupt);
+        }
         // Only the current and the previous boot's records are kept: anything older may have
         // been removed, so its answer is unknown even while its record waits for removal.
         if session.boot_epoch() > self.boot_epoch
@@ -1474,8 +1501,23 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
     }
 
-    /// One consistent read of the current generation; no commit runs while it does.
+    /// One consistent read of the current generation for a client; no commit runs while it
+    /// does. Refused once the coordinator failed closed ([`Coordinator::cleanup_error`]:
+    /// [`ObjectError::Corrupt`], owner ruling 2026-12-08: nothing of the volume is served to
+    /// clients) and while the writer is poisoned ([`ObjectError::UnknownOutcome`]: its state may
+    /// differ from what is durable until the volume is reopened).
     pub fn read<T>(
+        &mut self,
+        read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        self.check_readable()?;
+        read_objects(&mut self.volume, &self.names, read)
+    }
+
+    /// A read for administrative inspection only, never for a client: it answers on a
+    /// coordinator that failed closed (so an administrator can look at the inconsistent state),
+    /// not on a poisoned one.
+    pub fn read_for_inspection<T>(
         &mut self,
         read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
     ) -> Result<T, ObjectError> {
@@ -1483,6 +1525,28 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             return Err(ObjectError::UnknownOutcome);
         }
         read_objects(&mut self.volume, &self.names, read)
+    }
+
+    fn check_readable(&self) -> Result<(), ObjectError> {
+        if self.poisoned {
+            return Err(ObjectError::UnknownOutcome);
+        }
+        if self.cleanup_error.is_some() {
+            return Err(ObjectError::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Ended sessions whose end completed since the last call: their temporaries' abandonment
+    /// is durable and their outcome record removed (or they had none). The caller may forget
+    /// them, and acknowledge their end to the kernel (#550, #710).
+    pub fn take_released(&mut self) -> Vec<SessionId> {
+        core::mem::take(&mut self.released)
+    }
+
+    /// Ended sessions still waiting for their record's removal.
+    pub fn ended_waiting(&self) -> usize {
+        self.retired.len()
     }
 
     /// [`Coordinator::read`] on behalf of `session` (#545): the reads reach that session's
@@ -1493,9 +1557,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         session: SessionId,
         read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
     ) -> Result<T, ObjectError> {
-        if self.poisoned {
-            return Err(ObjectError::UnknownOutcome);
-        }
+        self.check_readable()?;
         if session.boot_epoch() != self.boot_epoch
             || self.retired.contains(&session)
             || !self.sessions.contains_key(&session)
@@ -1739,6 +1801,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     for session in &batch {
                         self.retiring.remove(session);
                         self.durable.remove(session);
+                        if self.retired.remove(session) {
+                            self.released.push(*session);
+                        }
                     }
                     return Housework::Done;
                 }

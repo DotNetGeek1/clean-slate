@@ -29,9 +29,9 @@ use clean_slate_store::slatefs::{
 use clean_slate_store::slatefs_service::{
     boot_plan, decode_v2_frame, detect, housekeeping_may_run, memory_budget, request_tag,
     service_format_request, Attested, BootPlan, BootRefusal, CapabilityScopes, DiskKind, NoAliases,
-    Notice, ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, ENDS_PER_STEP,
-    HOUSEKEEPING_EVERY, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES,
-    SERVICE_INCOMPATIBLE,
+    Notice, ServiceNames, SessionEnd, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE,
+    ENDS_PER_STEP, HOUSEKEEPING_EVERY, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES,
+    SERVICE_HELD_PAYLOAD_BYTES, SERVICE_INCOMPATIBLE,
 };
 use clean_slate_store::ObjectStore;
 use slatefs_testkit::{Disk, UUID};
@@ -39,6 +39,8 @@ use slatefs_testkit::{Disk, UUID};
 const DISK: Disk = Disk::new(512, 512, 2048);
 /// The capability the tests' clients hold: the `home` folder.
 const CAP: u64 = 0x5550_0001;
+/// A second capability reaching the same folder.
+const CAP2: u64 = 0x5550_0002;
 
 /// A provisioned volume: a user dataset with folders `home` (the capability's) and `outside`
 /// beside it, made by the formatter's side, never by the service.
@@ -96,7 +98,10 @@ fn start(fixture: &Fixture, handed_over: Option<u64>) -> Service {
 }
 
 fn start_on(device: FaultDevice, fixture: &Fixture, handed_over: Option<u64>) -> Service {
-    let scopes = Scopes(BTreeMap::from([(CAP, fixture.scope)]));
+    let scopes = Scopes(BTreeMap::from([
+        (CAP, fixture.scope),
+        (CAP2, fixture.scope),
+    ]));
     let mut service = SlateService::start(device, handed_over, scopes);
     let notices = service.take_notices();
     assert!(service.is_serving(), "{notices:?}");
@@ -259,10 +264,11 @@ fn r544_1_distinct_kernel_session_numbers_are_distinct_sessions() {
     assert_eq!(a.record().name, b"a");
     assert_eq!(b.record().name, b"b");
     // Negative control: a client on reused number 7 asking to create "c" as its sequence 1 is
-    // refused, and "c" is never made; the identical request gets session 7's answer.
+    // refused (the sequence is used), and "c" is never made; the identical request gets session
+    // 7's answer.
     let reused = create(&mut service, 7, 1, &fixture.home, b"c");
-    assert_eq!(reused.status(), V2Status::Invalid);
-    assert_eq!(reused.completion.generation, 0);
+    assert_eq!(reused.status(), V2Status::SequenceUsed);
+    assert_eq!(reused.completion.generation, a.completion.generation);
     let same = create(&mut service, 7, 1, &fixture.home, b"a");
     assert_eq!(same.bytes, a.bytes);
     assert_eq!(
@@ -281,7 +287,7 @@ fn r544_2_an_ended_session_is_never_presented_again() {
         create(&mut service, 7, 1, &fixture.home, b"a").status(),
         V2Status::Ok
     );
-    service.session_ended(7);
+    service.session_ended(40 + 7, 7);
     assert_eq!(service.stats().sessions_ended, 1);
     let counted = service.coordinator().unwrap().sessions_counted();
     for request in [
@@ -459,7 +465,7 @@ fn r545_3_the_idle_loop_does_not_spin_when_housekeeping_is_blocked() {
             cleanup_refused_for_space: true,
             ..CoordinatorFaults::default()
         });
-    service.session_ended(6);
+    service.session_ended(40 + 6, 6);
     assert!(service.coordinator().unwrap().orphans_waiting());
     // The session's record retires first; then cleanup is refused for space and waits.
     let mut steps = 0;
@@ -610,14 +616,15 @@ fn r545_2_one_step_per_request_and_abandon_what_cannot_finish() {
     let taken = create(&mut service, 7, 3, &fixture.home, b"f");
     assert_eq!(taken.status(), V2Status::Conflict);
     assert_ne!(taken.completion.generation, 0);
-    // The same sequence: the identical request gets the recorded failure, another is refused.
+    // The same sequence: the identical request gets the recorded failure, another is refused
+    // as using it.
     assert_eq!(
         create(&mut service, 7, 3, &fixture.home, b"f").bytes,
         taken.bytes
     );
     assert_eq!(
         create(&mut service, 7, 3, &fixture.home, b"g").status(),
-        V2Status::Invalid
+        V2Status::SequenceUsed
     );
     assert_eq!(
         create(&mut service, 7, 4, &fixture.home, b"g").status(),
@@ -874,7 +881,7 @@ fn exactly_once_across_a_same_boot_restart_with_a_requeued_mutation() {
     let made_again = create(&mut second, 7, 1, &fixture.home, b"doc");
     assert_eq!(
         made_again.status(),
-        V2Status::Stale,
+        V2Status::SequenceUsed,
         "older than the latest"
     );
     let listed = list(&mut second, 8, &fixture.home, V2_MAX_SLICE_BYTES as u64);
@@ -929,12 +936,12 @@ fn a_session_end_frees_its_admission_slot_and_abandons_its_temporaries() {
     );
     assert_eq!(admit(&mut service, 5000), V2Status::NoSpace);
     // A session with no record frees its slot at once.
-    service.session_ended(2);
+    service.session_ended(40 + 2, 2);
     assert_eq!(admit(&mut service, 5000), V2Status::NotFound);
     // Session 1 holds a record and a temporary: its end abandons the temporary, and its slot
     // frees once housekeeping retires the record.
     assert_eq!(admit(&mut service, 5001), V2Status::NoSpace);
-    service.session_ended(1);
+    service.session_ended(40 + 1, 1);
     assert!(service.coordinator().unwrap().orphans_waiting());
     while service.idle() {}
     assert!(!service.coordinator().unwrap().orphans_waiting());
@@ -1336,10 +1343,10 @@ fn p2_a_different_request_on_a_used_sequence_is_refused() {
     let other = create(&mut service, 7, 2, &fixture.home, b"next");
     assert_eq!(
         other.status(),
-        V2Status::Invalid,
+        V2Status::SequenceUsed,
         "a different request on sequence 2"
     );
-    assert_eq!(other.completion.generation, 0);
+    assert_ne!(other.completion.generation, 0, "the sequence is used");
     assert!(other.output.is_empty());
     assert_eq!(
         lookup(&mut service, 8, &fixture.home, b"next").status(),
@@ -1406,7 +1413,7 @@ fn p3_a_reopen_keeps_ended_sessions_retiring() {
         create(&mut service, 5, 1, &fixture.home, b"a").status(),
         V2Status::Ok
     );
-    service.session_ended(5);
+    service.session_ended(40 + 5, 5);
     let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
     fail_first_copy_flush(&fixture.device);
     assert_eq!(
@@ -1428,35 +1435,71 @@ fn p3_a_reopen_keeps_ended_sessions_retiring() {
 fn read_only_clients_take_no_admission_slots() {
     let fixture = provision();
     let mut service = start(&fixture, None);
+    // Each read-only client ends (as the kernel says when its process exits), which frees its
+    // holder binding at once: it was never admitted and holds no record.
     for session in 1..=MAX_SESSIONS as u64 + 10 {
         assert_eq!(
             lookup(&mut service, session, &fixture.home, b"none").status(),
             V2Status::NotFound,
             "{session}"
         );
+        service.session_ended(40 + session, session);
     }
     assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(service.holder_bindings(), 0);
+    assert_eq!(service.take_acknowledgeable().len(), MAX_SESSIONS + 10);
     assert_eq!(
         create(&mut service, 1, 1, &fixture.home, b"a").status(),
         V2Status::Ok
     );
 }
 
-/// Reads still answer on a volume whose coordinator failed closed; changes are refused.
+/// Owner ruling 2026-12-08: once the coordinator failed closed, every client request, reads
+/// included, answers `Corrupt`, for an admitted and a never-admitted session alike, byte for
+/// byte the same whether the object exists or not.
 #[test]
-fn reads_answer_on_a_failed_closed_volume() {
+fn every_client_request_answers_corrupt_on_a_failed_closed_volume() {
     let fixture = provision();
-    let named = plant_inconsistent_orphan(&fixture);
+    plant_inconsistent_orphan(&fixture);
     let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"a"));
     while service.idle() {}
     assert!(service.coordinator().unwrap().cleanup_error().is_some());
-    let looked = lookup(&mut service, 9, &fixture.home, b"named");
-    assert_eq!(looked.status(), V2Status::Ok);
-    assert_eq!(looked.record().id, named.id);
-    assert_eq!(
-        create(&mut service, 9, 1, &fixture.home, b"x").status(),
-        V2Status::Corrupt
-    );
+    let absent_folder = ObjectInfo {
+        id: fixture.home.id + 1000,
+        ..fixture.home.clone()
+    };
+    for session in [7, 9] {
+        let present = lookup(&mut service, session, &fixture.home, b"named");
+        let absent = lookup(&mut service, session, &fixture.home, b"absent");
+        assert_eq!(present.status(), V2Status::Corrupt, "session {session}");
+        assert_eq!(present.completion.generation, 0);
+        assert_eq!(present.bytes, absent.bytes);
+        let read = read_at(&mut service, session, file, 0, 16);
+        let unread = read_at(&mut service, session, (file.0 + 1000, file.1), 0, 16);
+        assert_eq!(read.status(), V2Status::Corrupt);
+        assert_eq!(read.bytes, unread.bytes);
+        let listed = list(
+            &mut service,
+            session,
+            &fixture.home,
+            V2_MAX_SLICE_BYTES as u64,
+        );
+        let unlisted = list(
+            &mut service,
+            session,
+            &absent_folder,
+            V2_MAX_SLICE_BYTES as u64,
+        );
+        assert_eq!(listed.status(), V2Status::Corrupt);
+        assert_eq!(listed.bytes, unlisted.bytes);
+        let committed = call(&mut service, session, V2Header::new(V2Op::Commit), &[]);
+        assert_eq!(committed.status(), V2Status::Corrupt);
+        assert_eq!(
+            create(&mut service, session, 2, &fixture.home, b"x").status(),
+            V2Status::Corrupt
+        );
+    }
 }
 
 /// The reviewer's P6: a SlateFS volume whose four selector sectors are zeroed but whose trees
@@ -1622,7 +1665,7 @@ fn ended_sessions_queued_ends_and_notices_stay_bounded() {
     let fixture = provision();
     let mut service = start(&fixture, None);
     for session in 1..=10_000 {
-        service.session_ended(session);
+        service.session_ended(40 + session, session);
     }
     assert_eq!(
         service.ended_sessions(),
@@ -1651,7 +1694,13 @@ fn ended_sessions_queued_ends_and_notices_stay_bounded() {
             .count(),
         1
     );
-    assert!(notices.contains(&Notice::Dropped(2)), "{notices:?}");
+    assert!(
+        notices.contains(&Notice::Dropped {
+            kind: "reopened",
+            count: 2
+        }),
+        "{notices:?}"
+    );
 
     let fixture = provision();
     plant_inconsistent_orphan(&fixture);
@@ -1659,7 +1708,7 @@ fn ended_sessions_queued_ends_and_notices_stay_bounded() {
     while service.idle() {}
     assert!(service.coordinator().unwrap().cleanup_error().is_some());
     for session in 1..=100 {
-        service.session_ended(session);
+        service.session_ended(40 + session, session);
     }
     assert_eq!(service.ended_sessions(), (0, 0));
     assert_eq!(service.stats().ends_dropped, 100);
@@ -1677,7 +1726,7 @@ fn session_ends_are_bounded_per_step() {
             create(&mut service, session, 1, &fixture.home, name.as_bytes()).status(),
             V2Status::Ok
         );
-        service.session_ended(session);
+        service.session_ended(40 + session, session);
     }
     assert_eq!(service.ended_sessions(), (10, 0));
     let file = handle(&create(&mut service, 20, 1, &fixture.home, b"f"));
@@ -1688,13 +1737,13 @@ fn session_ends_are_bounded_per_step() {
     );
     assert_eq!(
         service.ended_sessions(),
-        (10, 10),
+        (0, 10),
         "re-presented after the reopen"
     );
     assert!(service.idle());
     assert_eq!(service.ended_sessions().1, 10 - ENDS_PER_STEP);
     while service.idle() {}
-    assert_eq!(service.ended_sessions(), (10, 0));
+    assert_eq!(service.ended_sessions(), (0, 0));
     assert_eq!(service.coordinator().unwrap().retiring(), 0);
     assert_eq!(service.coordinator().unwrap().sessions_counted(), 1);
 }
@@ -1763,4 +1812,195 @@ fn the_request_tag_covers_the_whole_request() {
     ] {
         assert_ne!(other, tag);
     }
+}
+
+// --- Review round 2 -------------------------------------------------------------------------
+
+/// The reviewer's 3,000-session probe: sessions that write and end leave nothing behind once
+/// their records are retired.
+#[test]
+fn ended_sessions_are_forgotten_once_their_records_retire() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=3_000u64 {
+        let name = format!("p{session}");
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.home, name.as_bytes()).status(),
+            V2Status::Ok,
+            "{session}"
+        );
+        service.session_ended(40 + session, session);
+        if session % 100 == 0 {
+            while service.idle() {}
+        }
+    }
+    while service.idle() {}
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+}
+
+/// What the completion of a mutation tells its client: a non-zero generation means the
+/// sequence is used, without exception; 0 means nothing was recorded and it is free.
+#[test]
+fn a_mutations_status_and_generation_say_what_the_client_does_next() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    // Ok, recorded: the sequence is used.
+    let made = create(&mut service, 7, 1, &fixture.home, b"a");
+    assert_eq!(made.status(), V2Status::Ok);
+    assert_ne!(made.completion.generation, 0);
+    // A recorded failure of this request: used.
+    let taken = create(&mut service, 7, 2, &fixture.home, b"a");
+    assert_eq!(taken.status(), V2Status::Conflict);
+    assert_ne!(taken.completion.generation, 0);
+    // A different request on the latest sequence: SequenceUsed, with the recorded generation.
+    let other = create(&mut service, 7, 2, &fixture.home, b"b");
+    assert_eq!(other.status(), V2Status::SequenceUsed);
+    assert_eq!(other.completion.generation, taken.completion.generation);
+    // An older sequence, identical or not: SequenceUsed, non-zero.
+    for name in [&b"a"[..], b"c"] {
+        let older = create(&mut service, 7, 1, &fixture.home, name);
+        assert_eq!(older.status(), V2Status::SequenceUsed);
+        assert_ne!(older.completion.generation, 0);
+    }
+    // The identical request through another capability is a different request.
+    let header = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 2, &fixture.home)
+    };
+    let elsewhere = call_with(
+        &mut service,
+        Attested {
+            capability: CAP2,
+            ..attested(7)
+        },
+        header,
+        b"a",
+    );
+    assert_eq!(elsewhere.status(), V2Status::SequenceUsed);
+    // Refused before any record (a target out of scope): free, generation 0.
+    let refused = create(&mut service, 7, 3, &fixture.outside, b"x");
+    assert_eq!(refused.status(), V2Status::NotFound);
+    assert_eq!(refused.completion.generation, 0);
+    // A gap: free, generation 0.
+    let gap = create(&mut service, 7, 9, &fixture.home, b"x");
+    assert_eq!(gap.status(), V2Status::Invalid);
+    assert_eq!(gap.completion.generation, 0);
+    // Unknown: generation 0; the identical re-send finds out.
+    let file = handle(&create(&mut service, 7, 3, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    let unknown = write_at(&mut service, 7, 4, file, 0, b"x");
+    assert_eq!(unknown.status(), V2Status::UnknownOutcome);
+    assert_eq!(unknown.completion.generation, 0);
+    let resent = write_at(&mut service, 7, 4, file, 0, b"x");
+    assert_eq!(resent.status(), V2Status::Ok);
+    assert_ne!(resent.completion.generation, 0);
+}
+
+/// Holder bindings: made by the first request of any kind, kept across a reopen.
+#[test]
+fn a_holder_binding_is_made_by_any_request_and_survives_a_reopen() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    // A read binds session 9 to its holder.
+    assert_eq!(
+        lookup(&mut service, 9, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+    let stranger = |session| Attested {
+        holder: 999,
+        ..attested(session)
+    };
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, stranger(9), read, b"a").status(),
+        V2Status::Invalid
+    );
+    // A reopen keeps the bindings of session 7 (a writer) and 9.
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    assert!(service.take_notices().contains(&Notice::Reopened));
+    for session in [7, 9] {
+        assert_eq!(
+            call_with(&mut service, stranger(session), read, b"a").status(),
+            V2Status::Invalid,
+            "{session}"
+        );
+    }
+}
+
+/// #710's acknowledgement: an end is offered for acknowledgement only once the session's
+/// abandonment is durable and its outcome record retired, never while the record waits, and so
+/// across a reopen; an end the coordinator has nothing for is offered at once; an end dropped
+/// while failed closed is never offered.
+#[test]
+fn an_end_is_acknowledgeable_only_once_its_record_is_retired() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 5, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    service.session_ended(45, 5);
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![],
+        "record still waiting"
+    );
+    assert_eq!(service.ended_sessions(), (1, 0));
+    while service.idle() {}
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 45,
+            session: 5
+        }]
+    );
+    assert_eq!(service.ended_sessions(), (0, 0));
+    // Never admitted, no record: at once.
+    service.session_ended(46, 6);
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 46,
+            session: 6
+        }]
+    );
+    // Across a reopen: still not acknowledgeable until retired.
+    assert_eq!(
+        create(&mut service, 8, 1, &fixture.home, b"b").status(),
+        V2Status::Ok
+    );
+    service.session_ended(48, 8);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"f"));
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    assert_eq!(service.take_acknowledgeable(), vec![]);
+    while service.idle() {}
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 48,
+            session: 8
+        }]
+    );
+    // Failed closed: dropped, never offered (the kernel redelivers to the next instance).
+    let fixture = provision();
+    plant_inconsistent_orphan(&fixture);
+    let mut service = start(&fixture, None);
+    while service.idle() {}
+    service.session_ended(49, 9);
+    assert_eq!(service.take_acknowledgeable(), vec![]);
+    assert_eq!(service.stats().ends_dropped, 1);
 }

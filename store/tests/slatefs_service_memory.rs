@@ -19,7 +19,7 @@ use clean_slate_store::slatefs::{
 };
 use clean_slate_store::slatefs_service::{
     service_format_request, Attested, CapabilityScopes, ServiceNames, SlateService, V2Request,
-    ENDED_SESSION_BYTES, SERVICE_HEAP_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
+    SERVICE_HEAP_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
 };
 
 struct Counting;
@@ -274,13 +274,14 @@ fn host_measurement_of_peak_service_heap_for_a_representative_workload() {
     }
     let admitted = LIVE.load(Ordering::SeqCst) - before;
     for session in 0..admit_count as u64 {
-        service.session_ended(10_000 + session);
+        service.session_ended(10_000 + session, 10_000 + session);
     }
     while service.idle() {}
-    assert_eq!(service.ended_sessions(), (admit_count, 0));
-    let ended = LIVE.load(Ordering::SeqCst).saturating_sub(before);
+    // Never recorded: their ends complete at once and nothing of them is kept.
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(service.take_acknowledgeable().len(), admit_count);
+    let kept = LIVE.load(Ordering::SeqCst).saturating_sub(before);
     let per_session = admitted / admit_count;
-    let per_ended = ended / admit_count;
 
     let generation = service.coordinator().unwrap().volume().generation();
     let device = service.into_device().unwrap();
@@ -288,8 +289,7 @@ fn host_measurement_of_peak_service_heap_for_a_representative_workload() {
         "HOST MEASUREMENT (not the QEMU gate): peak service heap {peak} B of the {SERVICE_HEAP_BYTES} B \
          budget; {count} allocations; {} requests ({} reads, {} mutations, {pages} list pages); device {} \
          reads, {} writes, {} flushes; final generation {generation}; session tables {per_session} B per \
-         admitted session ({admitted} B for {admit_count}); {per_ended} B per ended session kept for the \
-         boot ({ended} B for {admit_count})",
+         admitted session ({admitted} B for {admit_count}); {kept} B still held after all of them ended",
         stats.requests, stats.reads, stats.mutations, device.reads, device.writes, device.flushes
     );
     assert!(peak < SERVICE_HEAP_BYTES, "peak {peak} B");
@@ -298,5 +298,5 @@ fn host_measurement_of_peak_service_heap_for_a_representative_workload() {
         per_session <= SESSION_TABLE_BYTES_PER_SESSION,
         "{per_session} B"
     );
-    assert!(per_ended <= ENDED_SESSION_BYTES, "{per_ended} B");
+    assert!(kept < admitted / 4, "{kept} B kept after the ends");
 }

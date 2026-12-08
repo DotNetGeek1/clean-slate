@@ -1972,13 +1972,20 @@ fn an_inconsistent_orphan_record_stops_the_coordinator_loudly_and_fails_closed()
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
     assert_eq!(coord.volume().generation(), generation, "nothing written");
     assert!(!coord.is_poisoned());
-    // Fail closed: no mutation; reads still answer.
+    // Fail closed: no mutation, and (owner ruling 2026-12-08, #550) no client read either;
+    // the administrative inspection still reads.
     let client = SessionId::new(coord.boot_epoch(), 5);
     assert_eq!(coord.admit(client), Err(ObjectError::Corrupt));
     assert_eq!(coord.run_once(), Err(ObjectError::Corrupt));
     assert_eq!(
         coord
             .read(|r| r.lookup(&scope(), A, b"named"))
+            .map(|i| i.id),
+        Err(ObjectError::Corrupt)
+    );
+    assert_eq!(
+        coord
+            .read_for_inspection(|r| r.lookup(&scope(), A, b"named"))
             .map(|i| i.id),
         Ok(named.id)
     );
