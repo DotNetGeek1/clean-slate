@@ -74,6 +74,7 @@ use super::scrub::{
     decode_directory_record, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
     DIRECTORY_DATASET_TAG, DIRECTORY_KEY_BYTES, DIRECTORY_VALUE_BYTES, RECORD_VERSION,
 };
+use super::space::PageSet;
 use super::tree::{BTree, TreeIdentity};
 use super::volume::{
     write_volume_record, Committed, FailureMark, RecoveryInspection, Transaction, TransactionParts,
@@ -2259,7 +2260,7 @@ fn check_sealed_namespace(
     // The security tree: the volume record, classes and tombstones are read; the other
     // tags section 4 defines belong to later issues and are only counted as known.
     let mut record_found = None;
-    let mut classes = BTreeSet::new();
+    let mut classes = PageSet::new();
     let mut fences = BTreeSet::new();
     let mut orphans: BTreeMap<(u64, u64), Orphan> = BTreeMap::new();
     // (dataset, extent ID) -> the key epoch that wrapped it (#546).
@@ -2432,7 +2433,7 @@ fn check_dataset(
             object: records.root_object,
         }),
     }
-    let mut named = BTreeSet::new();
+    let mut named = PageSet::new();
     for (parent, name, child, epoch) in &records.entries {
         let parent_is_folder = objects
             .get(parent)

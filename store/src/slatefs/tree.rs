@@ -26,7 +26,6 @@
 //! tree already at [`MAX_TREE_HEIGHT`].
 
 use alloc::boxed::Box;
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ops::Bound;
@@ -37,6 +36,7 @@ use super::node::{
     decode_node, encode_node, record_cost, ChildEntry, Node, NodeBody, NodeExpectation, Record,
     TreeId, MAX_LEVEL, NODE_CAPACITY,
 };
+use super::space::PageSet;
 use super::{Corruption, SlateError};
 
 /// The shortest key.
@@ -423,7 +423,7 @@ impl BTree {
             height: usize::from(root.header.level) + 1,
             ..TreeStats::default()
         };
-        let mut seen = BTreeSet::new();
+        let mut seen = PageSet::new();
         walk(store, self.identity, &visit, root, &mut seen, &mut stats)?;
         Ok(stats)
     }
@@ -444,7 +444,7 @@ impl BTree {
     pub(crate) fn leaves(&self, store: &mut dyn PageStore) -> Result<Vec<LeafPath>, SlateError> {
         let mut leaves = Vec::new();
         let mut path = Vec::with_capacity(MAX_TREE_HEIGHT);
-        let mut seen = BTreeSet::new();
+        let mut seen = PageSet::new();
         collect_leaves(
             store,
             self.identity,
@@ -462,7 +462,7 @@ fn collect_leaves(
     identity: TreeIdentity,
     visit: &Visit,
     path: &mut Vec<(u64, usize)>,
-    seen: &mut BTreeSet<u64>,
+    seen: &mut PageSet,
     leaves: &mut Vec<LeafPath>,
 ) -> Result<(), SlateError> {
     if !seen.insert(visit.at.page) {
@@ -495,7 +495,7 @@ fn walk(
     identity: TreeIdentity,
     visit: &Visit,
     node: Node,
-    seen: &mut BTreeSet<u64>,
+    seen: &mut PageSet,
     stats: &mut TreeStats,
 ) -> Result<(), SlateError> {
     if !seen.insert(visit.at.page) {
