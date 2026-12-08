@@ -1696,7 +1696,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         let take = self.queue.len().min(self.options.max_group);
         let mut members: Vec<Pending> = self.queue.drain(..take).collect();
-        let mut failed: BTreeMap<usize, ObjectError> = BTreeMap::new();
+        // A member's recorded failure, by its index in `members`: at most `max_group` (at most
+        // `MAX_GROUP_OPERATIONS`, checked by `check_writer`) slots. `members` only ever shrinks
+        // from the end, so a slot past its length is never read again.
+        let mut failed: Vec<Option<ObjectError>> = alloc::vec![None; members.len()];
         let mut completions = Vec::new();
         let bound = 2 * members.len() + 2;
         for _ in 0..bound {
@@ -1735,8 +1738,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         for member in members.drain(index..).rev() {
                             self.queue.push_front(member);
                         }
-                    } else {
-                        failed.insert(index, error);
+                    } else if let Some(slot) = failed.get_mut(index) {
+                        *slot = Some(error);
                     }
                 }
                 Attempt::Refused(error) if members.len() > 1 => {
@@ -1744,12 +1747,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     for member in members.drain(keep..).rev() {
                         self.queue.push_front(member);
                     }
-                    failed.retain(|index, _| *index < keep);
+                    failed.truncate(keep);
                     let _ = error;
                 }
                 Attempt::Refused(error) | Attempt::NotOpened(error) => {
                     for (index, member) in members.iter().enumerate() {
-                        let error = failed.get(&index).copied().unwrap_or(error);
+                        let error = failed.get(index).copied().flatten().unwrap_or(error);
                         self.finish(member);
                         completions.push(completion(member, Disposition::Refused(error)));
                     }
@@ -1843,7 +1846,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut size = RETIRE_BATCH;
         while !self.retiring.is_empty() {
             let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
-            match self.attempt(&[], &BTreeMap::new(), &batch) {
+            match self.attempt(&[], &[], &batch) {
                 Attempt::Committed { .. } => {
                     for session in &batch {
                         self.retiring.remove(session);
@@ -1949,7 +1952,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     fn attempt(
         &mut self,
         members: &[Pending],
-        failed: &BTreeMap<usize, ObjectError>,
+        failed: &[Option<ObjectError>],
         retiring: &[SessionId],
     ) -> Attempt {
         let names: &dyn NameCheck = &self.names;
@@ -1972,7 +1975,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 };
                 writer.set_temporary_limit(limit);
                 for (index, member) in members.iter().enumerate() {
-                    if let Some(error) = failed.get(&index) {
+                    if let Some(error) = failed.get(index).and_then(Option::as_ref) {
                         results.push(Err(*error));
                         continue;
                     }
