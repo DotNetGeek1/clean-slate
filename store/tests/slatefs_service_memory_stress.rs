@@ -9,23 +9,32 @@
 //!    evictions.
 //! 2. **`MAX_SESSIONS` admitted, each with a durable outcome record**: 1,024 sessions each run
 //!    a create through the service; the coordinator counts 1,024, an inquiry finds every
-//!    record on the volume, and a 1,025th session is refused (`NoSpace`).
+//!    record on the volume, the coordinator's own bound refuses one more, and so does the
+//!    service's holder cap (`NoSpace`).
 //! 3. **A retirement backlog**: two earlier boots of 1,024 recorded sessions each, so the
 //!    measured boot opens with 1,024 records of boot E − 2 waiting for retirement and 1,024 of
 //!    E − 1 kept; then this boot's 1,024 sessions are ended with no housekeeping between, so
-//!    2,048 records wait (`retiring`), 1,024 of them ended sessions of this boot.
+//!    2,048 records wait (`retiring`), 1,024 of them ended sessions of this boot. In the
+//!    combined run 64 of those sessions hold `MAX_TEMPORARIES` temporaries each when they end,
+//!    so abandonment and orphan cleanup run under the full cache and both backlogs.
 //! 4. **A transaction at the budgets**: 64 operations (`MAX_GROUP_OPERATIONS`) queued at once
 //!    holding exactly the service's 64 KiB write payload (`held_payload`), committed as one
 //!    transaction of 64 payload pages allocated and 64 freed (`MAX_PAYLOAD_PAGES`); a control
-//!    whose writes straddle two pages is cut by the planner at 32 operations (64 pages); and a
+//!    whose writes straddle two pages is cut by the planner at 32 operations (64 pages); a
 //!    group whose operations carry 8 mutations each is cut by the metadata budget
-//!    (`MAX_METADATA_PAGES`). The service itself never queues more than one operation (it
-//!    runs `begin`, `stage`, `commit` and `run` per request), so the groups are built under it,
-//!    on the service's own coordinator (`coordinator_mut`, test hooks), with the service's
+//!    (`MAX_METADATA_PAGES`); and the joint group, 64 one-page writes with as many extra
+//!    truncates as still fit one transaction (found by bisection, one more cuts it), at both
+//!    budgets at once. The service itself never queues more than one operation (it runs
+//!    `begin`, `stage`, `commit` and `run` per request), so the groups are built under it, on
+//!    the service's own coordinator (`coordinator_mut`, test hooks), with the service's
 //!    coordinator options (`service_options`).
 //! 5. **Churn**: thousands of sessions, 64 at a time, each admitted with a recorded outcome,
-//!    ended, retired and acknowledged; live memory afterwards is within a stated margin of the
-//!    figure before, and the heap's high-water mark does not creep.
+//!    ended, retired and acknowledged. Both figures are taken with the cache full and compared
+//!    on heap block bytes less the cache's page frames, within a stated margin; free blocks do
+//!    not grow past a stated bound, and churn's own high-water mark does not creep.
+//!
+//! Every run must leave `HEADROOM_FLOOR_BYTES` of the heap above its high-water mark, and in
+//! the combined run each group's transient must stay within `GROUP_TRANSIENT_BOUND_BYTES`.
 //!
 //! **The allocator.** During a measurement every allocation on the test's thread is served by
 //! the storage service's own heap, `clean_slate_store::heap::FreeListHeap` (the first-fit
@@ -60,13 +69,13 @@ use clean_slate_service_fixtures::{OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVI
 use clean_slate_store::heap::{FreeListHeap, HEAP_ALIGN};
 use clean_slate_store::slatefs::{
     commit_objects, format, Begun, Coordinator, DatasetClass, Disposition, MountOptions, Mutation,
-    ObjectKind, RequestTag, Scope, SessionId, Volume, MAX_GROUP_OPERATIONS, MAX_PAYLOAD_PAGES,
-    MAX_SESSIONS, PAGE_SIZE,
+    ObjectError, ObjectKind, RequestTag, Scope, SessionId, Volume, DIRTY_PLAN_BYTES,
+    MAX_GROUP_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS, MAX_TEMPORARIES, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
-    ServiceNames, SlateService, V2Request, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES,
-    SERVICE_HELD_PAYLOAD_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
+    ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, SERVICE_CACHE_BYTES,
+    SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -75,12 +84,17 @@ use clean_slate_store::slatefs_service::{
 /// `FreeListHeap`'s block header: one alignment unit before each allocation, holding the
 /// block's size (header included). Private in `heap.rs`; equal to `HEAP_ALIGN` there.
 const HEADER: usize = HEAP_ALIGN;
+/// The heap's region: the service's whole heap.
+const HEAP_REGION_BYTES: usize = SERVICE_HEAP_BYTES;
+/// The least of the heap every run must leave untouched above its high-water mark (a floor
+/// proposed for the owner: the combined run leaves about 2.2 MB).
+const HEADROOM_FLOOR_BYTES: usize = 1024 * 1024;
 
 #[repr(C, align(16))]
-struct Region(UnsafeCell<[u8; SERVICE_HEAP_BYTES]>);
+struct Region(UnsafeCell<[u8; HEAP_REGION_BYTES]>);
 // SAFETY: the region is touched only through `HEAP`, under `LOCK`.
 unsafe impl Sync for Region {}
-static REGION: Region = Region(UnsafeCell::new([0; SERVICE_HEAP_BYTES]));
+static REGION: Region = Region(UnsafeCell::new([0; HEAP_REGION_BYTES]));
 
 struct HeapCell(UnsafeCell<FreeListHeap>);
 // SAFETY: used only under `LOCK`.
@@ -98,6 +112,8 @@ static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static BLOCKS_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The highest byte above the region's start any block reached.
 static HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
+/// The same, for blocks allocated since the last `start_phase`.
+static PHASE_HIGH_WATER: AtomicUsize = AtomicUsize::new(0);
 static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 /// Requests the heap could not satisfy (served by the system allocator instead), and the
 /// size of the first.
@@ -132,7 +148,7 @@ fn region_start() -> usize {
 
 fn in_region(pointer: *mut u8) -> bool {
     let at = pointer as usize;
-    at >= region_start() && at < region_start() + SERVICE_HEAP_BYTES
+    at >= region_start() && at < region_start() + HEAP_REGION_BYTES
 }
 
 /// The size `FreeListHeap` keeps in the header before `pointer`.
@@ -164,10 +180,9 @@ unsafe impl GlobalAlloc for ServiceHeap {
             let size = unsafe { block_size(pointer) };
             let blocks = BLOCKS.fetch_add(size, Ordering::Relaxed) + size;
             BLOCKS_PEAK.fetch_max(blocks, Ordering::Relaxed);
-            HIGH_WATER.fetch_max(
-                pointer as usize - HEADER + size - region_start(),
-                Ordering::Relaxed,
-            );
+            let end = pointer as usize - HEADER + size - region_start();
+            HIGH_WATER.fetch_max(end, Ordering::Relaxed);
+            PHASE_HIGH_WATER.fetch_max(end, Ordering::Relaxed);
             let live = REQUESTED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             REQUESTED_PEAK.fetch_max(live, Ordering::Relaxed);
             PHASE_PEAK.fetch_max(live, Ordering::Relaxed);
@@ -240,7 +255,7 @@ fn reset_heap() {
     unsafe {
         let heap = &mut *HEAP.0.get();
         *heap = FreeListHeap::empty();
-        heap.init(REGION.0.get().cast::<u8>(), SERVICE_HEAP_BYTES);
+        heap.init(REGION.0.get().cast::<u8>(), HEAP_REGION_BYTES);
     }
     for counter in [
         &REQUESTED,
@@ -248,6 +263,7 @@ fn reset_heap() {
         &PHASE_PEAK,
         &BLOCKS_PEAK,
         &HIGH_WATER,
+        &PHASE_HIGH_WATER,
         &ALLOCATIONS,
         &FAILURES,
         &FIRST_FAILURE,
@@ -257,8 +273,10 @@ fn reset_heap() {
     unlock();
 }
 
+/// Restarts the phase peak (at the bytes live now) and the phase high-water mark (at 0).
 fn start_phase() {
     PHASE_PEAK.store(REQUESTED.load(Ordering::Relaxed), Ordering::Relaxed);
+    PHASE_HIGH_WATER.store(0, Ordering::Relaxed);
 }
 
 fn phase_peak() -> usize {
@@ -352,11 +370,23 @@ const GROUP_WRITE_BYTES: usize = SERVICE_HELD_PAYLOAD_BYTES / GROUP;
 const METADATA_MUTATIONS: usize = 8;
 /// Sessions per churn batch.
 const CHURN_BATCH: usize = 64;
-/// How far live memory after churn may be from the figure before it: a few allocator-sized
-/// slack blocks, never per session (64 KiB is under one session per 16 cycles at the bound).
-const CHURN_MARGIN_BYTES: usize = 16 * 1024;
-/// How far the heap's high-water mark may rise from the first quarter of churn to its end.
-const CREEP_MARGIN_BYTES: usize = 16 * 1024;
+/// How far heap block bytes outside the cache's page frames may rise over a churn, both
+/// figures taken with the cache full: 4,096 cycles leaking one smallest block (32 B) each
+/// would add 131,072 B.
+const CHURN_BLOCK_MARGIN_BYTES: usize = 4 * 1024;
+/// How many more free blocks the heap may hold after a churn than before it.
+const CHURN_FREE_BLOCK_MARGIN: usize = 16;
+/// How far churn's own high-water mark may rise from its first quarter to its end.
+const CREEP_MARGIN_BYTES: usize = 4 * 1024;
+/// The most a group may add to live memory while it is staged and run, the cache full
+/// before it: the dirty plan, the held payload and an allowance for the group's operations,
+/// decoded nodes, scratch and completions (`memory_budget` counts those in its remainder).
+const GROUP_TRANSIENT_BOUND_BYTES: usize =
+    DIRTY_PLAN_BYTES + SERVICE_HELD_PAYLOAD_BYTES + GROUP_ALLOWANCE_BYTES;
+/// Set from the measurement: the joint group's transient is 1,485,447 B, 109,191 B above the
+/// dirty plan and the held payload, so 128 KiB leaves 21,881 B, under one more copy of the
+/// held payload (65,536 B), which therefore fails.
+const GROUP_ALLOWANCE_BYTES: usize = 128 * 1024;
 
 const STRESS_ENV: &str = "SLATEFS_SERVICE_STRESS";
 
@@ -637,7 +667,8 @@ fn admit_all(rig: &mut Rig, first: u64, count: usize) {
 }
 
 /// Proof of condition 2: the coordinator counts `MAX_SESSIONS`, every one has its record on
-/// the volume, and one more session is refused.
+/// the volume, the coordinator's own bound refuses one more, and so does the service's
+/// holder cap.
 fn prove_sessions(rig: &mut Rig, first: u64) {
     let coordinator = rig.service.coordinator_mut().unwrap();
     assert_eq!(coordinator.sessions_counted(), MAX_SESSIONS);
@@ -648,6 +679,12 @@ fn prove_sessions(rig: &mut Rig, first: u64) {
             .unwrap_or_else(|error| panic!("session {n}'s record: {error:?}"));
         assert!(outcome.failure().is_none());
     }
+    // The coordinator's own bound (a refused admission changes nothing).
+    assert_eq!(
+        coordinator.admit(SessionId::new(epoch, first + 2 * MAX_SESSIONS as u64)),
+        Err(ObjectError::NoSpace)
+    );
+    // The service's holder cap, which refuses before the coordinator is asked.
     assert_eq!(rig.service.holder_bindings(), MAX_SESSIONS);
     assert_eq!(
         rig.create(first + MAX_SESSIONS as u64, "x"),
@@ -666,14 +703,33 @@ struct GroupRun {
     /// Live before the group was staged, and the peak until its completions were dropped.
     before: usize,
     peak: usize,
-    /// The cache's resident page bytes before the group.
+    /// The cache's resident page bytes before the group and after its run.
     cache_before: usize,
+    cache_after: usize,
+    /// For a group of one generation: the pages that generation newly holds, from the
+    /// allocator's counters (used pages gained plus the pages it retired).
+    new_pages: Option<u64>,
 }
 
 impl GroupRun {
     fn transient(&self) -> usize {
         self.peak - self.before
     }
+}
+
+/// The joint group: at the payload budget and as near the metadata budget as one more
+/// mutation allows.
+#[derive(Clone, Copy, Debug, Default)]
+struct Joint {
+    /// The measured group, with `extra` truncates besides its 64 writes.
+    group: GroupRun,
+    extra: usize,
+    /// The least number of extra truncates found to cut the group, and the members of the
+    /// first generation then.
+    cut_at: usize,
+    cut_first: usize,
+    /// Groups run to find the boundary.
+    attempts: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -684,6 +740,8 @@ struct Groups {
     straddling: GroupRun,
     /// 64 operations of 8 mutations (the metadata budget).
     metadata: GroupRun,
+    /// Both budgets at once.
+    joint: Joint,
 }
 
 /// Queues one operation per session of `sessions` (each at `sequence`), then runs them on
@@ -698,6 +756,7 @@ fn run_group(
     let before = heap_now().requested;
     start_phase();
     let coordinator = rig.service.coordinator_mut().unwrap();
+    let counters = coordinator.volume().allocator().counters();
     let epoch = coordinator.boot_epoch();
     for (i, session) in sessions.iter().enumerate() {
         let session = SessionId::new(epoch, *session);
@@ -714,6 +773,7 @@ fn run_group(
     }
     assert_eq!(coordinator.queued(), GROUP, "MAX_GROUP_OPERATIONS queued");
     let held = coordinator.held_payload();
+    let generation = coordinator.volume().generation();
     let done = coordinator.run().unwrap();
     assert_eq!(done.len(), GROUP);
     assert_eq!(coordinator.held_payload(), 0);
@@ -738,6 +798,14 @@ fn run_group(
     }
     drop(done);
     generations[..used].sort_unstable();
+    let after = coordinator.volume().allocator().counters();
+    // One generation published by this run and nothing else: what it newly holds is the
+    // used pages it gained plus R(N + 1), the pages it retired.
+    let new_pages = (used == 1 && coordinator.volume().generation() == generation + 1).then(|| {
+        (after.used + after.retired)
+            .checked_sub(counters.used)
+            .unwrap()
+    });
     GroupRun {
         generations: used,
         first: generations[0].1,
@@ -745,17 +813,51 @@ fn run_group(
         before,
         peak: phase_peak(),
         cache_before,
+        cache_after: rig.coordinator().volume().cache_stats().resident_bytes,
+        new_pages,
     }
 }
 
-/// Condition 4: three groups of `MAX_GROUP_OPERATIONS` from `sessions` (each recorded at
-/// sequence `latest`). With `refill`, that session lists home before each group, so every
-/// group starts with the cache full and its transient is not the cache filling.
+/// The joint group's mutations for member `i` with `extra` truncates spread over the
+/// members: one 1 KiB in-page overwrite of target `i` and up to seven extending truncates.
+fn joint_mutations(fixture: &Fixture, i: usize, extra: usize, sequence: u64) -> Vec<Mutation> {
+    let scope = fixture.scope;
+    let target = fixture.targets[i];
+    let population = &fixture.population;
+    let stride = population.len() / (GROUP * METADATA_MUTATIONS);
+    let truncates = extra / GROUP + usize::from(i < extra % GROUP);
+    let mut mutations = Vec::with_capacity(1 + truncates);
+    mutations.push(Mutation::Write {
+        scope,
+        file: target.id,
+        epoch: target.epoch,
+        offset: 2048,
+        data: vec![0xD4; GROUP_WRITE_BYTES],
+        expected_revision: None,
+    });
+    for j in 1..=truncates {
+        // Even indices; the targets are odd ones.
+        let file = population[(i * METADATA_MUTATIONS + j) * stride / 2 * 2];
+        mutations.push(Mutation::Truncate {
+            scope,
+            file: file.id,
+            epoch: file.epoch,
+            length: 1 + sequence,
+            expected_revision: None,
+        });
+    }
+    mutations
+}
+
+/// Condition 4: the groups of `MAX_GROUP_OPERATIONS` from `sessions`, at sequences from
+/// `*sequence` on (advanced past the last used). With `refill`, that session lists home
+/// before each measured group, so it starts with the cache full and its transient is not
+/// the cache filling.
 fn groups(
     rig: &mut Rig,
     fixture: &Fixture,
     sessions: &[u64],
-    latest: u64,
+    sequence: &mut u64,
     refill: Option<u64>,
 ) -> Groups {
     let fill = |rig: &mut Rig| {
@@ -764,13 +866,18 @@ fn groups(
             prove_cache_full(rig);
         }
     };
+    let mut next = || {
+        let used = *sequence;
+        *sequence += 1;
+        used
+    };
     let scope = fixture.scope;
     let targets = &fixture.targets;
     let population = &fixture.population;
     // 64 in-page overwrites of 1 KiB, one per target: 64 payload pages allocated and 64 freed
     // (MAX_PAYLOAD_PAGES each way), 64 KiB held.
     fill(rig);
-    let one_page = run_group(rig, sessions, latest + 1, &mut |i| {
+    let one_page = run_group(rig, sessions, next(), &mut |i| {
         vec![Mutation::Write {
             scope,
             file: targets[i].id,
@@ -783,7 +890,7 @@ fn groups(
     // The control: each 1 KiB write straddles pages 0 and 1, so two payload pages each; the
     // planner refuses the 33rd member (66 pages) and the group takes two transactions.
     fill(rig);
-    let straddling = run_group(rig, sessions, latest + 2, &mut |i| {
+    let straddling = run_group(rig, sessions, next(), &mut |i| {
         vec![Mutation::Write {
             scope,
             file: targets[i].id,
@@ -797,7 +904,8 @@ fn groups(
     // spread over the namespace (a directory record each), so the metadata budget binds.
     let stride = population.len() / (GROUP * METADATA_MUTATIONS);
     fill(rig);
-    let metadata = run_group(rig, sessions, latest + 3, &mut |i| {
+    let at = next();
+    let metadata = run_group(rig, sessions, at, &mut |i| {
         let mut mutations = Vec::with_capacity(METADATA_MUTATIONS);
         mutations.push(Mutation::Write {
             scope,
@@ -814,22 +922,71 @@ fn groups(
                 scope,
                 file: file.id,
                 epoch: file.epoch,
-                length: 1 + latest,
+                length: 1 + at,
                 expected_revision: None,
             });
         }
         mutations
     });
+    // Both budgets: 64 one-page writes (64 payload pages each way) and as many extra
+    // truncates as still fit one transaction. The boundary is found by bisection between 0
+    // (the one-page group: one generation) and 7 a member (the metadata group: cut); every
+    // try is a real group, so it counts in the peak.
+    let mut joint = Joint::default();
+    let (mut fits, mut cut) = (0, GROUP * (METADATA_MUTATIONS - 1));
+    joint.cut_first = metadata.first;
+    while cut - fits > 1 {
+        let extra = (fits + cut) / 2;
+        let at = next();
+        let tried = run_group(rig, sessions, at, &mut |i| {
+            joint_mutations(fixture, i, extra, at)
+        });
+        joint.attempts += 1;
+        if tried.generations == 1 {
+            fits = extra;
+        } else {
+            cut = extra;
+            joint.cut_first = tried.first;
+        }
+    }
+    // The measured joint group, from a full cache. The volume moved on during the search,
+    // so a cut here steps down one truncate at a time.
+    loop {
+        fill(rig);
+        let at = next();
+        let group = run_group(rig, sessions, at, &mut |i| {
+            joint_mutations(fixture, i, fits, at)
+        });
+        joint.attempts += 1;
+        if group.generations == 1 {
+            joint.group = group;
+            break;
+        }
+        cut = fits;
+        joint.cut_first = group.first;
+        fits = fits
+            .checked_sub(1)
+            .expect("not even the one-page shape fits");
+    }
+    joint.extra = fits;
+    joint.cut_at = cut;
     Groups {
         one_page,
         straddling,
         metadata,
+        joint,
     }
 }
 
 /// Proves the groups reached the budgets.
 fn prove_groups(groups: &Groups) {
-    for group in [&groups.one_page, &groups.straddling, &groups.metadata] {
+    let joint = &groups.joint;
+    for group in [
+        &groups.one_page,
+        &groups.straddling,
+        &groups.metadata,
+        &joint.group,
+    ] {
         assert_eq!(group.held, SERVICE_HELD_PAYLOAD_BYTES, "{groups:?}");
     }
     // One transaction of all 64 members, a payload page each way per member.
@@ -853,6 +1010,40 @@ fn prove_groups(groups: &Groups) {
         groups.metadata.generations > 1 && groups.metadata.first < GROUP,
         "{groups:?}"
     );
+    // The joint group: one transaction of 64 members at 64 payload pages, and one truncate
+    // more cut it (the metadata budget, as the payload is the same).
+    assert_eq!(
+        (joint.group.generations, joint.group.first),
+        (1, GROUP),
+        "{groups:?}"
+    );
+    assert_eq!(joint.cut_at, joint.extra + 1, "{groups:?}");
+    assert!(joint.cut_first < GROUP, "{groups:?}");
+    let new_pages = joint.group.new_pages.expect("one generation");
+    assert!(new_pages > MAX_PAYLOAD_PAGES, "{groups:?}");
+}
+
+/// `count` temporaries for each of `sessions` (at sequences from `*sequence` on), then one
+/// more for each, refused at the limit.
+fn temporaries(rig: &mut Rig, sessions: &[u64], sequence: &mut u64, count: usize) {
+    for at in 0..=count {
+        for session in sessions {
+            let header = V2Header {
+                sequence: *sequence,
+                object_id: rig.home.id,
+                epoch: rig.home.epoch,
+                ..V2Header::new(V2Op::CreateTemporary)
+            };
+            let status = rig.serve(*session, header, &[]).0;
+            let expected = if at < count {
+                V2Status::Ok
+            } else {
+                V2Status::NoSpace
+            };
+            assert_eq!(status, expected, "temporary {at} of session {session}");
+        }
+        *sequence += 1;
+    }
 }
 
 /// Ends `count` sessions from `first`.
@@ -868,27 +1059,54 @@ fn settle(rig: &mut Rig) -> usize {
     rig.service.take_acknowledgeable().len()
 }
 
+/// Bytes in heap blocks of one cached page (its 4 KiB frame and the heap's header).
+const CACHE_PAGE_BLOCK_BYTES: usize = PAGE_SIZE + HEADER;
+
+/// Heap block bytes other than the cache's page frames.
+fn blocks_less_cache(blocks: usize, cache: usize) -> usize {
+    blocks
+        .checked_sub(cache / PAGE_SIZE * CACHE_PAGE_BLOCK_BYTES)
+        .unwrap()
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Churn {
     cycles: usize,
-    /// Live before and after, and the cache's resident bytes then.
+    /// The heap before churn and after it (the cache listed full again), and the cache's
+    /// resident bytes then; `cache_churned` is the cache's figure when churn stopped.
     before: HeapNow,
     after: HeapNow,
     cache_before: usize,
+    cache_churned: usize,
     cache_after: usize,
-    /// The high-water mark after the first quarter and at the end.
+    /// The churn's own high-water mark (blocks allocated during churn only) after the first
+    /// quarter and at the end.
     quarter_high_water: usize,
     end_high_water: usize,
     peak: usize,
+    allocations: usize,
+}
+
+impl Churn {
+    /// Heap block bytes outside the cache's page frames, before and after.
+    fn blocks_less_cache(&self) -> (usize, usize) {
+        (
+            blocks_less_cache(self.before.blocks, self.cache_before),
+            blocks_less_cache(self.after.blocks, self.cache_after),
+        )
+    }
 }
 
 /// Condition 5: `cycles` sessions, `CHURN_BATCH` at a time, from `first`: each recorded (a
-/// truncate of `file` to its length), ended, retired and acknowledged.
-fn churn(rig: &mut Rig, first: u64, cycles: usize, file: File) -> Churn {
+/// truncate of `file` to its length), ended, retired and acknowledged. `reader` lists home
+/// before (the caller) and after, so both figures are taken with the cache full.
+fn churn(rig: &mut Rig, first: u64, cycles: usize, file: File, reader: u64) -> Churn {
+    prove_cache_full(rig);
     let mut result = Churn {
         cycles,
         before: heap_now(),
         cache_before: rig.coordinator().volume().cache_stats().resident_bytes,
+        allocations: ALLOCATIONS.load(Ordering::Relaxed),
         ..Churn::default()
     };
     // Sessions that only read (the lister) keep their holder binding.
@@ -913,25 +1131,39 @@ fn churn(rig: &mut Rig, first: u64, cycles: usize, file: File) -> Churn {
         assert_eq!(rig.coordinator().sessions_counted(), 0);
         assert_eq!(rig.service.holder_bindings(), readers);
         if batch + 1 == batches / 4 {
-            result.quarter_high_water = HIGH_WATER.load(Ordering::Relaxed);
+            result.quarter_high_water = PHASE_HIGH_WATER.load(Ordering::Relaxed);
         }
     }
-    result.end_high_water = HIGH_WATER.load(Ordering::Relaxed);
+    result.end_high_water = PHASE_HIGH_WATER.load(Ordering::Relaxed);
+    result.peak = phase_peak();
+    result.allocations = ALLOCATIONS.load(Ordering::Relaxed) - result.allocations;
+    result.cache_churned = rig.coordinator().volume().cache_stats().resident_bytes;
+    rig.list_home(reader);
+    prove_cache_full(rig);
     result.after = heap_now();
     result.cache_after = rig.coordinator().volume().cache_stats().resident_bytes;
-    result.peak = phase_peak();
     result
 }
 
 // ---------------------------------------------------------------------------------------
 // The measurements.
 
-/// A named point in a run: requested bytes live, and the cache's resident page bytes.
+/// A named point in a run.
 #[derive(Clone, Copy, Debug)]
 struct Checkpoint {
     name: &'static str,
+    /// Requested bytes live, bytes in heap blocks, the cache's resident page bytes and the
+    /// allocations made so far in the run.
     live: usize,
+    blocks: usize,
     cache: usize,
+    allocations: usize,
+}
+
+impl Checkpoint {
+    fn live_less_cache(&self) -> usize {
+        self.live.checked_sub(self.cache).unwrap()
+    }
 }
 
 /// One measured run.
@@ -950,8 +1182,29 @@ struct Run {
     seconds: f64,
 }
 
+impl Run {
+    /// The checkpoint named `name` (the first of that name).
+    fn at(&self, name: &str) -> &Checkpoint {
+        self.checkpoints
+            .iter()
+            .find(|point| point.name == name)
+            .unwrap_or_else(|| panic!("{}: no checkpoint {name}", self.name))
+    }
+
+    fn headroom(&self) -> usize {
+        HEAP_REGION_BYTES.saturating_sub(self.high_water)
+    }
+}
+
+/// `later - earlier`, which must not be negative.
+fn grew(earlier: usize, later: usize, what: &str) -> usize {
+    later
+        .checked_sub(earlier)
+        .unwrap_or_else(|| panic!("{what}: {later} B is below {earlier} B"))
+}
+
 fn measure(name: &'static str, body: impl FnOnce(&mut Vec<Checkpoint>)) -> Run {
-    let mut checkpoints = Vec::with_capacity(16);
+    let mut checkpoints = Vec::with_capacity(24);
     reset_heap();
     let started = Instant::now();
     on_service_heap(|| body(&mut checkpoints));
@@ -971,10 +1224,13 @@ fn measure(name: &'static str, body: impl FnOnce(&mut Vec<Checkpoint>)) -> Run {
 
 fn checkpoint(checkpoints: &mut Vec<Checkpoint>, name: &'static str, rig: &Rig) {
     assert!(checkpoints.len() < checkpoints.capacity());
+    let now = heap_now();
     checkpoints.push(Checkpoint {
         name,
-        live: REQUESTED.load(Ordering::Relaxed),
+        live: now.requested,
+        blocks: now.blocks,
         cache: rig.coordinator().volume().cache_stats().resident_bytes,
+        allocations: ALLOCATIONS.load(Ordering::Relaxed),
     });
 }
 
@@ -1008,6 +1264,13 @@ fn prove_ended_backlog(rig: &Rig) {
     assert_eq!(rig.coordinator().retiring(), 2 * MAX_SESSIONS);
 }
 
+/// Collects a failed check instead of stopping at the first, so one run reports them all.
+fn check(failed: &mut Vec<String>, holds: bool, what: impl FnOnce() -> String) {
+    if !holds {
+        failed.push(what());
+    }
+}
+
 #[test]
 fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     let size = Size::from_env();
@@ -1026,8 +1289,9 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     let mut runs = Vec::with_capacity(8);
     let mut groups_alone = Groups::default();
     let mut groups_combined = Groups::default();
-    let mut churn_alone = None;
+    let mut churn_alone = Churn::default();
     let mut churn_combined = Churn::default();
+    let mut listed = [0usize; 2];
 
     // The service started and nothing else: the floor every figure below includes.
     let device = fixture.plain.clone();
@@ -1042,7 +1306,8 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     runs.push(measure("1 full cache", |cp| {
         let mut rig = Rig::start(device, scopes, home);
         checkpoint(cp, "started", &rig);
-        assert_eq!(rig.list_home(SESSIONS), POPULATION);
+        listed[0] = rig.list_home(SESSIONS);
+        assert_eq!(listed[0], POPULATION);
         prove_cache_full(&rig);
         checkpoint(cp, "cache full", &rig);
         drop(rig.into_device());
@@ -1081,7 +1346,8 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             assert_eq!(rig.create(*session, "c"), V2Status::Ok);
         }
         checkpoint(cp, "64 sessions", &rig);
-        groups_alone = groups(&mut rig, &fixture, &group_sessions, 1, None);
+        let mut sequence = 2;
+        groups_alone = groups(&mut rig, &fixture, &group_sessions, &mut sequence, None);
         prove_groups(&groups_alone);
         checkpoint(cp, "groups run", &rig);
         drop(rig.into_device());
@@ -1092,10 +1358,9 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         let mut rig = Rig::start(device, scopes, home);
         // The cache is filled first, so that its own growth is not read as churn's.
         rig.list_home(CHURN - 1);
-        prove_cache_full(&rig);
         checkpoint(cp, "cache full", &rig);
-        churn_alone = Some(churn(&mut rig, CHURN, size.churn_cycles, churn_file));
-        checkpoint(cp, "churned", &rig);
+        churn_alone = churn(&mut rig, CHURN, size.churn_cycles, churn_file, CHURN - 1);
+        checkpoint(cp, "churned, cache full again", &rig);
         drop(rig.into_device());
     }));
 
@@ -1105,7 +1370,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         let mut rig = Rig::start(device, scopes, home);
         prove_backlog_at_open(&mut rig);
         checkpoint(cp, "opened with the backlog", &rig);
-        rig.list_home(SESSIONS);
+        listed[1] = rig.list_home(SESSIONS);
         prove_cache_full(&rig);
         checkpoint(cp, "cache full", &rig);
         admit_all(&mut rig, SESSIONS, MAX_SESSIONS);
@@ -1113,35 +1378,46 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         assert_eq!(rig.coordinator().retiring(), MAX_SESSIONS);
         checkpoint(cp, "1,024 recorded", &rig);
         // Writes invalidate cached pages: listed again, the cache is full before each group.
-        groups_combined = groups(&mut rig, &fixture, &group_sessions, 1, Some(SESSIONS));
+        let mut sequence = 2;
+        groups_combined = groups(
+            &mut rig,
+            &fixture,
+            &group_sessions,
+            &mut sequence,
+            Some(SESSIONS),
+        );
         prove_groups(&groups_combined);
         checkpoint(cp, "groups run", &rig);
+        // The group's 64 sessions each make temporaries up to the limit, so their ends
+        // abandon them and orphan cleanup runs, under the full cache and both backlogs.
+        temporaries(&mut rig, &group_sessions, &mut sequence, MAX_TEMPORARIES);
+        checkpoint(cp, "64 sessions at the temporary limit", &rig);
         rig.list_home(SESSIONS);
         prove_cache_full(&rig);
-        checkpoint(cp, "cache full again", &rig);
+        checkpoint(cp, "cache full before the ends", &rig);
         end_all(&mut rig, SESSIONS, MAX_SESSIONS);
         prove_ended_backlog(&rig);
+        assert!(rig.coordinator().orphans_waiting());
         checkpoint(cp, "1,024 ended, 2,048 waiting", &rig);
         assert_eq!(settle(&mut rig), MAX_SESSIONS);
         assert_eq!(rig.coordinator().retiring(), 0);
-        checkpoint(cp, "retired, acknowledged", &rig);
+        assert!(!rig.coordinator().housekeeping_pending());
+        checkpoint(cp, "retired, cleaned, acknowledged", &rig);
         // A different reader: the ended sessions are not presented again.
         rig.list_home(CHURN - 1);
-        prove_cache_full(&rig);
-        checkpoint(cp, "cache full again", &rig);
-        churn_combined = churn(&mut rig, CHURN, size.churn_cycles, churn_file);
-        checkpoint(cp, "churned", &rig);
+        checkpoint(cp, "cache full before churn", &rig);
+        churn_combined = churn(&mut rig, CHURN, size.churn_cycles, churn_file, CHURN - 1);
+        checkpoint(cp, "churned, cache full again", &rig);
         drop(rig.into_device());
     }));
 
     // The report, outside the measurement.
     let budget = memory_budget(SERVICE_CACHE_BYTES, SERVICE_HELD_PAYLOAD_BYTES).unwrap();
-    let predicted = budget.heap - budget.remainder;
     eprintln!(
         "HOST STRESS (#719; not the QEMU gate), every figure MEASURED on the service's FreeListHeap \
-         over {SERVICE_HEAP_BYTES} B: {} churn cycles{}; setup {setup_seconds:.1} s. memory_budget \
-         ESTIMATE: fixed parts {predicted} B (cache {}, dirty plan {}, held payload {}, cache index {}, \
-         ipc {}, session tables {}), remainder {} B",
+         over {HEAP_REGION_BYTES} B: {} churn cycles{}; setup {setup_seconds:.1} s; listed {listed:?}. \
+         memory_budget's split (not a prediction of the peak): cache {}, dirty plan {}, held payload {}, \
+         cache index {}, ipc {}, session tables {}, remainder {} B",
         size.churn_cycles,
         if size.full { " (full)" } else { "" },
         budget.cache,
@@ -1154,16 +1430,15 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     );
     for run in &runs {
         eprintln!(
-            "  {:<13} requested peak {:>9} B ({:+} B against the fixed parts), blocks peak {:>9} B, \
-             high-water {:>9} B ({:.1}% of the heap, {} B to spare); {} allocations, {} the heap \
-             could not serve (first {} B); after the drop {} B in {} free block(s); {:.1} s",
+            "  {:<13} requested peak {:>9} B, blocks peak {:>9} B, high-water {:>9} B ({:.1}% of the \
+             heap, {} B to spare); {} allocations, {} the heap could not serve (first {} B); after \
+             the drop {} B in {} free block(s); {:.1} s",
             run.name,
             run.requested_peak,
-            run.requested_peak as isize - predicted as isize,
             run.blocks_peak,
             run.high_water,
-            run.high_water as f64 * 100.0 / SERVICE_HEAP_BYTES as f64,
-            SERVICE_HEAP_BYTES as isize - run.high_water as isize,
+            run.high_water as f64 * 100.0 / HEAP_REGION_BYTES as f64,
+            run.headroom(),
             run.allocations,
             run.failures,
             run.first_failure,
@@ -1171,14 +1446,19 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             run.left.free_blocks,
             run.seconds,
         );
+        let mut allocations = 0;
         for point in &run.checkpoints {
             eprintln!(
-                "      {:<44} {:>9} B live, cache {:>9} B, live less cache pages {:>9} B",
+                "      {:<40} {:>9} B live, {:>9} B blocks, cache {:>9} B, live less cache {:>9} B, \
+                 {:>10} allocations since the last point",
                 point.name,
                 point.live,
+                point.blocks,
                 point.cache,
-                point.live - point.cache
+                point.live_less_cache(),
+                point.allocations - allocations,
             );
+            allocations = point.allocations;
         }
     }
     for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
@@ -1186,98 +1466,174 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             ("one-page", &groups.one_page),
             ("straddling", &groups.straddling),
             ("8 mutations", &groups.metadata),
+            ("joint", &groups.joint.group),
         ] {
             eprintln!(
                 "  group {label}, {kind}: {} generation(s), {} members in the first; held {} B; \
-                 transient {} B over {} B, cache {} B before",
+                 transient {} B over {} B; cache {} -> {} B; pages newly held {:?}",
                 group.generations,
                 group.first,
                 group.held,
                 group.transient(),
                 group.before,
                 group.cache_before,
+                group.cache_after,
+                group.new_pages,
             );
         }
+        let joint = &groups.joint;
+        eprintln!(
+            "  group {label}, joint: {} extra truncates fit one transaction, {} cut it ({} members \
+             in the first); {} groups run to find it",
+            joint.extra, joint.cut_at, joint.cut_first, joint.attempts
+        );
     }
-    for (label, churn) in [
-        ("alone", churn_alone.as_ref()),
-        ("all five", Some(&churn_combined)),
-    ] {
-        if let Some(churn) = churn {
-            eprintln!(
-                "  churn {label}: {} cycles; live {} -> {} B ({:+} B), blocks {} -> {} B, free blocks \
-                 {} -> {}, cache {} -> {} B; high-water {} B after a quarter, {} B at the end; peak {} B",
-                churn.cycles,
-                churn.before.requested,
-                churn.after.requested,
-                churn.after.requested as isize - churn.before.requested as isize,
-                churn.before.blocks,
-                churn.after.blocks,
-                churn.before.free_blocks,
-                churn.after.free_blocks,
-                churn.cache_before,
-                churn.cache_after,
-                churn.quarter_high_water,
-                churn.end_high_water,
-                churn.peak,
-            );
-        }
+    for (label, churn) in [("alone", &churn_alone), ("all five", &churn_combined)] {
+        let (before, after) = churn.blocks_less_cache();
+        eprintln!(
+            "  churn {label}: {} cycles; blocks less cache pages {before} -> {after} B ({:+} B); \
+             live {} -> {} B; free blocks {} -> {}; cache {} -> {} (churned) -> {} B; churn \
+             high-water {} B after a quarter, {} B at the end; peak {} B; {} allocations ({} a cycle)",
+            churn.cycles,
+            after as isize - before as isize,
+            churn.before.requested,
+            churn.after.requested,
+            churn.before.free_blocks,
+            churn.after.free_blocks,
+            churn.cache_before,
+            churn.cache_churned,
+            churn.cache_after,
+            churn.quarter_high_water,
+            churn.end_high_water,
+            churn.peak,
+            churn.allocations,
+            churn.allocations / churn.cycles,
+        );
     }
     let combined = runs.last().unwrap();
+    // Per-item figures against their bounds, from one run each.
+    let cache_run = &runs[1];
+    let cache_index = grew(
+        cache_run.at("started").live_less_cache(),
+        cache_run.at("cache full").live_less_cache(),
+        "the cache's index",
+    );
+    let index_entries = (SERVICE_CACHE_BYTES - cache_run.at("started").cache) / PAGE_SIZE;
+    let sessions = grew(
+        combined.at("cache full").live_less_cache(),
+        combined.at("1,024 recorded").live_less_cache(),
+        "the session tables",
+    );
+    let waiting = grew(
+        combined
+            .at("retired, cleaned, acknowledged")
+            .live_less_cache(),
+        combined.at("1,024 ended, 2,048 waiting").live_less_cache(),
+        "the backlog",
+    );
+    eprintln!(
+        "  cache index: {cache_index} B for {index_entries} more entries, {} B each (bound \
+         {CACHE_INDEX_BYTES_PER_PAGE}); 1,024 recorded sessions: {sessions} B, {} B each (bound \
+         {SESSION_TABLE_BYTES_PER_SESSION}); freed when 2,048 waiting records were retired and 1,024 \
+         ends acknowledged: {waiting} B",
+        cache_index / index_entries,
+        sessions / MAX_SESSIONS,
+    );
     eprintln!(
         "HOST STRESS SUMMARY: all five at once, peak {} B requested, {} B in heap blocks, heap \
-         high-water {} B of {SERVICE_HEAP_BYTES} B ({} B to spare); memory_budget's fixed parts {predicted} B; \
-         {} allocations; {} the heap could not serve",
+         high-water {} B of {HEAP_REGION_BYTES} B ({} B to spare); {} allocations; {} the heap could \
+         not serve",
         combined.requested_peak,
         combined.blocks_peak,
         combined.high_water,
-        SERVICE_HEAP_BYTES - combined.high_water.min(SERVICE_HEAP_BYTES),
+        combined.headroom(),
         combined.allocations,
         combined.failures,
     );
 
-    for run in &runs {
-        assert_eq!(
-            run.failures, 0,
-            "{}: the service heap could not serve an allocation",
-            run.name
+    let mut failed = Vec::new();
+    for churn in [&churn_alone, &churn_combined] {
+        check(&mut failed, churn.cycles >= 4_096, || {
+            format!("{} churn cycles", churn.cycles)
+        });
+        let (before, after) = churn.blocks_less_cache();
+        check(
+            &mut failed,
+            after <= before + CHURN_BLOCK_MARGIN_BYTES,
+            || format!("churn did not return its blocks: {before} -> {after} B: {churn:?}"),
         );
-        assert!(run.high_water < SERVICE_HEAP_BYTES, "{run:?}");
-        assert!(run.requested_peak < SERVICE_HEAP_BYTES, "{run:?}");
-        // Everything returned, and the heap is one free block again.
-        assert_eq!(
-            run.left.blocks, 0,
-            "{}: blocks left after the drop",
-            run.name
+        check(
+            &mut failed,
+            churn.after.free_blocks <= churn.before.free_blocks + CHURN_FREE_BLOCK_MARGIN,
+            || format!("free blocks grew during churn: {churn:?}"),
         );
-        assert_eq!(
-            run.left.free_blocks, 1,
-            "{}: the heap did not coalesce",
-            run.name
+        check(
+            &mut failed,
+            churn.cache_churned <= churn.cache_before && churn.cache_after == churn.cache_before,
+            || format!("the cache: {churn:?}"),
         );
-    }
-    // The session tables at `MAX_SESSIONS`, recorded, against their bound (the cache full and
-    // its pages taken out on both sides).
-    let points = &combined.checkpoints;
-    let sessions =
-        (points[2].live - points[2].cache).saturating_sub(points[1].live - points[1].cache);
-    eprintln!(
-        "  1,024 recorded sessions: {sessions} B, {} B each (bound {SESSION_TABLE_BYTES_PER_SESSION})",
-        sessions / MAX_SESSIONS
-    );
-    assert!(
-        sessions / MAX_SESSIONS <= SESSION_TABLE_BYTES_PER_SESSION,
-        "{sessions} B for the session tables"
-    );
-    for churn in churn_alone.iter().chain([&churn_combined]) {
-        assert!(churn.cycles >= 4_096);
-        assert!(
-            churn.after.requested <= churn.before.requested + CHURN_MARGIN_BYTES,
-            "memory not returned after churn: {churn:?}"
-        );
-        assert!(
+        check(
+            &mut failed,
             churn.end_high_water <= churn.quarter_high_water + CREEP_MARGIN_BYTES,
-            "the heap's high-water mark crept during churn: {churn:?}"
+            || format!("churn's high-water mark crept: {churn:?}"),
         );
     }
+    // Bounded where the cache was full before each group (the combined run); alone, a group's
+    // transient is mostly the cache filling from its reads.
+    for (label, groups) in [("all five", &groups_combined)] {
+        for group in [
+            &groups.one_page,
+            &groups.straddling,
+            &groups.metadata,
+            &groups.joint.group,
+        ] {
+            check(
+                &mut failed,
+                group.transient() <= GROUP_TRANSIENT_BOUND_BYTES,
+                || {
+                    format!(
+                        "group {label}: transient {} B over the bound {GROUP_TRANSIENT_BOUND_BYTES} \
+                         B: {group:?}",
+                        group.transient()
+                    )
+                },
+            );
+        }
+    }
+    check(
+        &mut failed,
+        cache_index / index_entries <= CACHE_INDEX_BYTES_PER_PAGE,
+        || format!("cache index {cache_index} B for {index_entries} entries"),
+    );
+    check(
+        &mut failed,
+        sessions / MAX_SESSIONS <= SESSION_TABLE_BYTES_PER_SESSION,
+        || format!("{sessions} B for the session tables"),
+    );
+    for run in &runs {
+        check(&mut failed, run.failures == 0, || {
+            format!(
+                "{}: the service heap could not serve {} allocations (first {} B)",
+                run.name, run.failures, run.first_failure
+            )
+        });
+        check(&mut failed, run.headroom() >= HEADROOM_FLOOR_BYTES, || {
+            format!(
+                "{}: {} B of the heap left above the high-water, under the floor \
+                 {HEADROOM_FLOOR_BYTES} B",
+                run.name,
+                run.headroom()
+            )
+        });
+        check(&mut failed, run.requested_peak < SERVICE_HEAP_BYTES, || {
+            format!("{}: peak {} B", run.name, run.requested_peak)
+        });
+        // Everything returned, and the heap is one free block again.
+        check(
+            &mut failed,
+            run.left.blocks == 0 && run.left.free_blocks == 1,
+            || format!("{}: left {:?} after the drop", run.name, run.left),
+        );
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
