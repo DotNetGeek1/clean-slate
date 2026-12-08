@@ -10,24 +10,79 @@
 //!
 //! [`read_model`] reads a mounted volume back into a [`Model`] without the commit code's
 //! bookkeeping; a crash test compares it with the model of the generation that mounted.
+//!
+//! **Encrypted mode (#546).** A test binary whose crate name ends in `_encrypted` (one that
+//! `include!`s a plain test file) runs on encrypted volumes: [`Disk::format_request`] sets
+//! feature bit 0, and [`mount`] attaches fixture keys ([`attach_fixture_keys`]) to every
+//! encrypted volume it mounts. The raw opaque workload ([`apply`]) writes unencrypted extents
+//! and is for plain volumes only.
 
 #![allow(dead_code)]
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Bound;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clean_slate_block::fault_device::{FaultConfig, FaultDevice, SplitMix64 as Rng};
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry};
 use clean_slate_store::slatefs::{
-    crc32c, format, selector_page, BTree, Committed, Features, FormatRequest, Overwrite, PageRef,
-    PageStore, SlateError, Transaction, TreeId, TreeIdentity, Volume, VolumeRecord,
-    DATA_EXTENT_TAG, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, DIRECTORY_VALUE_BYTES,
-    EXTENT_VALUE_BYTES, PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, VOLUME_RECORD_KEY,
+    crc32c, fixture_keys, format, selector_page, BTree, Committed, ExtentKeys, Features,
+    FormatRequest, MountError, MountOptions, Overwrite, PageRef, PageStore, SlateError,
+    Transaction, TreeId, TreeIdentity, Volume, VolumeRecord, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
+    DIRECTORY_DATASET_TAG, DIRECTORY_VALUE_BYTES, EXTENT_VALUE_BYTES, INCOMPAT_ENCRYPTED_EXTENTS,
+    PAGE_REF_BYTES, PAGE_SIZE, RECORD_VERSION, VOLUME_RECORD_KEY,
 };
 
 /// The volume UUID every testkit volume carries.
 pub const UUID: [u8; 16] = *b"slatefs-testkit!";
+
+/// Whether this test binary runs on encrypted volumes (see the module notes).
+pub fn encrypted_mode() -> bool {
+    env!("CARGO_CRATE_NAME").ends_with("_encrypted")
+}
+
+/// The feature words this binary formats with: bit 0 in encrypted mode.
+pub fn mode_features() -> Features {
+    Features {
+        incompatible: if encrypted_mode() {
+            INCOMPAT_ENCRYPTED_EXTENTS
+        } else {
+            0
+        },
+        ..Features::default()
+    }
+}
+
+/// A fresh entropy seed for every set of fixture keys this process makes, so no two mounts'
+/// fixture entropy repeats a nonce.
+fn next_seed() -> u64 {
+    static SEED: AtomicU64 = AtomicU64::new(0x546_0000);
+    SEED.fetch_add(0x1_0000_0001, Ordering::Relaxed)
+}
+
+/// Fixture keys holding the fixture secrets of `epochs`, with fresh fixture entropy.
+pub fn keys_for(epochs: &[u32]) -> ExtentKeys {
+    fixture_keys(epochs, next_seed())
+}
+
+/// Attaches fixture keys for the volume record's current key epoch and the next one (a
+/// rotation under way) to `volume` if it is encrypted; nothing otherwise.
+pub fn attach_fixture_keys<D: BlockDevice>(volume: &mut Volume<D>) {
+    if volume.selector().features.encrypted_extents() {
+        let epoch = volume.volume_record().key_epoch;
+        volume
+            .attach_keys(keys_for(&[epoch, epoch + 1]))
+            .expect("the fixture provider hands out the current epoch");
+    }
+}
+
+/// [`Volume::mount`], then [`attach_fixture_keys`].
+pub fn mount<D: BlockDevice>(device: D, options: MountOptions) -> Result<Volume<D>, MountError<D>> {
+    let mut volume = Volume::mount(device, options)?;
+    attach_fixture_keys(&mut volume);
+    Ok(volume)
+}
 /// Security-tree tag of the testkit's opaque records (a change record's tag).
 pub const OPAQUE_SECURITY_TAG: u8 = 0x07;
 
@@ -94,7 +149,7 @@ impl Disk {
             sector_size: self.sector,
             page_count: self.pages,
             volume_uuid: UUID,
-            features: Features::default(),
+            features: mode_features(),
             unicode_version: clean_slate_names::UNICODE_VERSION,
             overwrite: Overwrite::BlankOnly,
         }

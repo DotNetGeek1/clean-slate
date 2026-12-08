@@ -66,6 +66,15 @@
 //! large to free in one transaction and for temporaries, [`ObjectWriter::create_temporary`],
 //! [`ObjectWriter::link`] and batched cleanup ([`reclaim_orphans`]).
 //!
+//! Encrypted extents (FS2, #546, `keys.rs`): on a volume with [`INCOMPAT_ENCRYPTED_EXTENTS`]
+//! every extent is sealed under its own key by [`crypto`], with a key record (security tag
+//! 0x03) written and removed in the same transaction as the extent; [`Volume::attach_keys`]
+//! takes the [`ExtentKeys`] (a key provider and an entropy source) and, like
+//! [`Volume::finish_epoch_retirement`], asks the provider to destroy every epoch below the
+//! current one. Behind `test-hooks` only: key rotation (`rotate_key_epoch_step`), and
+//! `rollback.rs`, which holds synthetic grant records (tag 0x09) and the test-only import of an
+//! older data state (`ObjectWriter::import_older_state`).
+//!
 //! Every integer is encoded field by field in little-endian order (big-endian only for
 //! ordered key parts); nothing relies on Rust struct layout. Corrupt input returns
 //! [`SlateError::Corrupt`] and never panics.
@@ -90,10 +99,13 @@ mod deferred;
 mod extents;
 mod free_tree;
 mod geometry;
+mod keys;
 mod node;
 mod objects;
 mod orphans;
 mod planner;
+#[cfg(feature = "test-hooks")]
+mod rollback;
 mod scrub;
 mod selector;
 mod space;
@@ -139,6 +151,14 @@ pub use geometry::{
     selector_page, PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE,
     SELECTOR_COPIES, SELECTOR_PAGES, SELECTOR_SLOTS,
 };
+#[cfg(feature = "test-fixtures")]
+pub use keys::{fixture_keys, fixture_secret, FixtureEntropy};
+pub use keys::{key_record_key, ExtentKeys, KEY_RECORD_KEY_BYTES, SECURITY_KEY_TAG};
+#[cfg(feature = "test-hooks")]
+pub use keys::{
+    rotate_key_epoch, rotate_key_epoch_step, Rotation, RotationStep, MAX_ROTATION_BATCH,
+    ROTATION_SCAN_LIMIT,
+};
 pub use node::{
     decode_node, encode_node, ChildEntry, FreeRange, Node, NodeBody, NodeExpectation, NodeHeader,
     NodeType, Record, TreeId, DEFERRED_FREE_NEXT_OFFSET, MAX_LEVEL, NODE_CRC_OFFSET,
@@ -147,13 +167,13 @@ pub use node::{
 #[cfg(feature = "test-hooks")]
 pub use objects::ObjectFaults;
 pub use objects::{
-    check_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
-    NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
-    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
-    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
-    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
-    TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+    check_volume_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
+    NamespaceFinding, NamespaceReport, NotChecked, ObjectError, ObjectInfo, ObjectKind,
+    ObjectReader, ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES,
+    CLASS_VALUE_BYTES, LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH,
+    MAX_LIST_ENTRIES, MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES,
+    OBJECT_VALUE_FIXED_BYTES, SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
+    TOMBSTONE_KEY_BYTES, TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
 pub use orphans::{
     check_orphan_records, decode_orphan_record, reclaim_orphans, temporary_key, unlinked_key,
@@ -168,6 +188,10 @@ pub use planner::{
     TransactionCounters, CANDIDATE_PAGES, DIRTY_PLAN_BYTES, DIRTY_PLAN_PAGES,
     EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
     MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+};
+#[cfg(feature = "test-hooks")]
+pub use rollback::{
+    grant_key, SyntheticGrant, GRANT_KEY_BYTES, GRANT_VALUE_BYTES, SECURITY_GRANT_TAG,
 };
 pub use scrub::{
     scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
@@ -282,6 +306,14 @@ pub enum SlateError {
     /// epoch, the change-feed cursor) or change one fixed at format (the Unicode version)
     /// (#542; see `VolumeRecord::rewinds`): refused before anything is written.
     HighWaterRewound,
+    /// Extent encryption failed (#546): an authentication failure, a key provider that does
+    /// not hand out (or destroyed) an epoch, or an entropy source that failed. Carries no key
+    /// bytes.
+    Crypto(crypto::CryptoError),
+    /// A transaction would change the volume record's key epoch (#546). Only a key rotation
+    /// moves it, by exactly one, through the engine's own path; the public setter and a raw
+    /// write of the record are refused, nothing written.
+    KeyEpochChange,
 }
 
 /// Why the volume geometry or a request against it was refused.

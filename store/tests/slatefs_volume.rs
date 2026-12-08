@@ -347,15 +347,17 @@ fn format_checks_the_authorised_target_before_writing() {
         },
         SlateError::Geometry(GeometryError::VolumeExceedsDevice),
     );
+    // An incompatible bit this engine does not know (encrypted extents, bit 0, formats since
+    // #546: `slatefs_encryption.rs`).
     refuse(
         clean_slate_store::slatefs::FormatRequest {
             features: Features {
-                incompatible: INCOMPAT_ENCRYPTED_EXTENTS,
+                incompatible: 1 << 9,
                 ..Features::default()
             },
             ..base
         },
-        SlateError::UnsupportedFeatures(INCOMPAT_ENCRYPTED_EXTENTS),
+        SlateError::UnsupportedFeatures(1 << 9),
     );
     refuse(
         clean_slate_store::slatefs::FormatRequest {
@@ -1053,16 +1055,17 @@ fn mount_refuses_unknown_incompatible_features_only_on_the_newest_selector() {
             unknown
         })
     );
-    // A known incompatible feature this engine cannot mount yet (encrypted extents), on
-    // both copies of the newest.
+    // A known incompatible feature (encrypted extents, which this engine mounts since #546),
+    // on both copies of the newest: the mount takes it as the volume's feature words. No
+    // known incompatible feature is unmountable any more, so there is no refusal to show.
     let (mut device, _) = worked(&disk);
     let mut newest = read_sector(&mut device, 0, &disk);
     let word = u64::from_le_bytes(newest[72..80].try_into().unwrap()) | INCOMPAT_ENCRYPTED_EXTENTS;
     newest[72..80].copy_from_slice(&word.to_le_bytes());
     write_both_copies(&mut device, &disk, 0, &newest);
     assert_eq!(
-        mount(&device).map(|_| ()),
-        Err(SlateError::UnsupportedFeatures(INCOMPAT_ENCRYPTED_EXTENTS))
+        mount(&device).map(|volume| volume.selector().features.encrypted_extents()),
+        Ok(true)
     );
 }
 

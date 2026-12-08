@@ -1105,9 +1105,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// the next `run` or `run_once`; nothing of them was written); every later mutation,
     /// admission and housekeeping call is [`ObjectError::Corrupt`]; reads and inquiries still
     /// answer. Nothing of the failed batch was written. No repair tool exists yet: an
-    /// administrator can inspect the volume (`RecoveryInspection`, `check_orphan_records`,
-    /// `check_namespace`), and a restart or a new boot detects the same record again and stops
-    /// again. A repair path under administrative authority is a requirement on #550 and #553.
+    /// administrator can mount the volume read-only and run `check_volume_namespace` and
+    /// `check_orphan_records`, or open it with `RecoveryInspection` and run its
+    /// `check_namespace` (the same scrub, read-only, also for a volume normal mount refuses);
+    /// a restart or a new boot detects the same record again and stops again. A repair path under administrative authority is a requirement on #550 and #553.
     pub const fn cleanup_error(&self) -> Option<ObjectError> {
         self.cleanup_error
     }
@@ -2002,7 +2003,7 @@ fn decode_current(value: &[u8], generation: u64) -> Result<Outcome, ObjectError>
 }
 
 /// Checks every outcome record of the current generation (host and administrative, beside
-/// `check_namespace`, which does not see the selector's feature words): a 0x05 record on a
+/// `check_volume_namespace`, which does not decode outcome records): a 0x05 record on a
 /// volume without [`INCOMPAT_OUTCOME_RECORDS`] is [`ObjectError::Unsupported`]; a record that
 /// does not decode, or whose generation is above the volume's, is refused as the decoder
 /// refuses it. Returns how many records there are.

@@ -868,15 +868,12 @@ fn feature_flag_decode_rules() {
     assert_eq!(Features::default().mount_mode(), Ok(MountMode::ReadWrite));
     assert!(!Features::default().encrypted_extents());
 
-    // Encrypted extents are a known feature (the selector decodes) that this engine
-    // cannot mount until FS2 implements them, so the mount refuses.
+    // Encrypted extents are a known feature (the selector decodes) that this engine mounts
+    // since FS2 implemented them (#546): no known incompatible feature is unmountable.
     let encrypted = decode_patched(|_| {}, 1).unwrap();
     assert!(encrypted.features.encrypted_extents());
-    assert_eq!(
-        encrypted.features.mount_mode(),
-        Err(SlateError::UnsupportedFeatures(1))
-    );
-    assert_eq!(UNMOUNTABLE_INCOMPATIBLE, 1);
+    assert_eq!(encrypted.features.mount_mode(), Ok(MountMode::ReadWrite));
+    assert_eq!(UNMOUNTABLE_INCOMPATIBLE, 0);
 
     // An unknown incompatible bit: decoding stops right after the integrity checks and
     // reports the generation, so a mount can tell this is the newest selector and refuse

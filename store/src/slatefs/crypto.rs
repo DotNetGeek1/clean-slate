@@ -3,8 +3,8 @@
 //! The contract is `docs/SLATEFS-CORE.md` section 5, the security-tree key record (tag
 //! 0x03) of section 4, and the "FS2 extent encryption" entry of its amendment log. This
 //! module is self-contained: it knows nothing of trees, pages on disk or the commit
-//! protocol, and nothing calls it yet (encrypted volumes are still refused at mount until
-//! #546).
+//! protocol; the engine calls it from `keys.rs` (#546) for every extent of a volume with
+//! feature bit 0.
 //!
 //! Every 4 KiB extent has its own random 256-bit key. The page is sealed with
 //! XChaCha20-Poly1305 (RustCrypto `chacha20poly1305`): the ciphertext stays exactly

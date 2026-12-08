@@ -151,10 +151,11 @@ pub const INCOMPAT_ORPHAN_RECORDS: u64 = 1 << 2;
 /// other incompatible bit is refused at decode.
 pub const KNOWN_INCOMPATIBLE: u64 =
     INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
-/// Known incompatible features the engine cannot mount yet. Encrypted extents are defined
-/// by the format but implemented in FS2 (#546), which removes the bit from this set; until
-/// then [`Features::mount_mode`] refuses an encrypted volume rather than misread it.
-pub const UNMOUNTABLE_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS;
+/// Known incompatible features the engine cannot mount yet. Empty since #546 implemented
+/// encrypted extents (bit 0): every known incompatible feature mounts. A feature the format
+/// defines before the engine implements it goes here, so [`Features::mount_mode`] refuses it
+/// rather than misread it.
+pub const UNMOUNTABLE_INCOMPATIBLE: u64 = 0;
 /// Every read-only-compatible feature this reader understands (none in format v1).
 pub const KNOWN_READ_ONLY_COMPATIBLE: u64 = 0;
 /// Every compatible feature this reader understands (none in format v1).
