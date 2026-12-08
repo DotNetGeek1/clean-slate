@@ -115,6 +115,10 @@ env:
   # aes and polyval for TLS, #650 and #658; chacha20/poly1305 for SlateFS, #536). A RUSTFLAGS
   # variable replaces the config's lists, so they are repeated here.
   RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg polyval_force_soft"
+  # Store test binaries (store/tests/NAME.rs) too slow for the check job's debug step: the
+  # store-release job runs them optimised and the check job's store line leaves them out, both
+  # from this one list. Add a binary here, space-separated, and nowhere else.
+  RELEASE_STORE_TESTS: "slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_service_full_volume"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
@@ -400,9 +404,11 @@ jobs:
           cargo test -p clean-slate-network
           cargo test -p clean-slate-network --features alloc
           cargo test -p clean-slate-network --features alloc,tls
-          # Every store integration test, the SlateFS suites included (slatefs_tree,
-          # slatefs_crash_matrix, slatefs_objects for #542, and the rest).
-          cargo test -p clean-slate-store
+          # Every store test target, the SlateFS suites included (slatefs_tree,
+          # slatefs_crash_matrix, slatefs_objects for #542, and the rest), except the binaries
+          # in RELEASE_STORE_TESTS (top of this file), which the store-release job runs optimised.
+          cargo test -p clean-slate-store --lib $(for file in store/tests/*.rs; do name=$(basename "$file" .rs); case " $RELEASE_STORE_TESTS " in *" $name "*) ;; *) echo "--test $name" ;; esac; done)
+          cargo test -p clean-slate-store --doc
           cargo test -p clean-slate-store-crypto
           cargo test -p clean-slate-raster
           cargo test -p clean-slate-ui
@@ -448,6 +454,33 @@ jobs:
           cargo test -p clean-slate-rootfs
           # The default kernel build here; every kernel feature set runs in the kernel-host job.
           cargo test -p clean-slate-kernel
+
+  # The store test binaries in RELEASE_STORE_TESTS (top of this file), optimised, with debug
+  # assertions and overflow checks on as in the check job's debug run. The first were #717's
+  # full-volume tests (64 MiB volumes filled to the reserve, 48 session ends, four crash
+  # matrices): in debug they needed about 22 minutes of the check job (the plain binary alone
+  # 468 s) and pushed it past its timeout; optimised they run about six times faster. The check
+  # job's store line leaves the same binaries out, so each test runs once.
+  store-release:
+    name: store-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@1.89.0
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: store-release
+
+      - name: Store tests too slow for debug (release)
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS: "true"
+          CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
+        run: |
+          test -n "$RELEASE_STORE_TESTS"
+          cargo test -p clean-slate-store --release $(for name in $RELEASE_STORE_TESTS; do echo "--test $name"; done)
 
   # The kernel UEFI clippy lines, split across three runners. The lines stay literal in this file:
   # `cargo test -p xtask` (ci_coverage) and `cargo xtask kernel-host-tests` read them from here.
