@@ -1,15 +1,20 @@
-//! SlateFS FS2 (#545): orphan records (security tag 0x08), large unlinks reclaimed in batches,
-//! `create_temporary` and `link`, and mount-time and session-end cleanup of temporaries.
-//! `docs/SLATEFS-CORE.md` section 4 (the two paragraphs on orphans and `create-temporary`) is
-//! the contract; #667's share for orphans is that cleanup never makes a fenced incarnation
-//! reachable and never drops its tombstone.
-//!
-//! The acceptance list of the issue, each with a negative control where one is practical: a
-//! crash at any point before `link` leaves no visible file and the orphan is reclaimed on the
-//! next mount; a crash during batch cleanup resumes from the cursor (a cursor that runs ahead
-//! of the work fails it); a stale handle to an unlinked file is refused (cleanup that drops the
-//! tombstone fails it); an unlink without its orphan record is never reclaimed and the scrub
-//! says so. The crash cases of the final `link` transaction are in `slatefs_crash_matrix.rs`.
+// SlateFS FS2 (#545): orphan records (security tag 0x08), large unlinks reclaimed in batches,
+// `create_temporary` and `link`, and mount-time and session-end cleanup of temporaries.
+// `docs/SLATEFS-CORE.md` section 4 (the two paragraphs on orphans and `create-temporary`) is
+// the contract; #667's share for orphans is that cleanup never makes a fenced incarnation
+// reachable and never drops its tombstone.
+//
+// The acceptance list of the issue, each with a negative control where one is practical: a
+// crash at any point before `link` leaves no visible file and the orphan is reclaimed on the
+// next mount; a crash during batch cleanup resumes from the cursor (a cursor that runs ahead
+// of the work fails it); a stale handle to an unlinked file is refused (cleanup that drops the
+// tombstone fails it); an unlink without its orphan record is never reclaimed and the scrub
+// says so. The crash cases of the final `link` transaction are in `slatefs_crash_matrix.rs`.
+//
+// Plain and encrypted (#546): `slatefs_orphans_encrypted.rs` `include!`s this file and runs
+// every test on encrypted volumes, feature bit 0 added to the features each test formats with
+// (`slatefs_testkit`'s encrypted mode; hence `//`, not `//!`, above). Key removal only after the
+// fence is asserted in `slatefs_encryption.rs`.
 
 mod slatefs_testkit;
 
@@ -19,7 +24,7 @@ use clean_slate_block::fault_device::{
 use clean_slate_block::BlockDevice;
 use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
-    check_namespace, check_orphan_records, commit_objects, crc32c, decode_orphan_record,
+    check_orphan_records, check_volume_namespace, commit_objects, crc32c, decode_orphan_record,
     encode_extent, extent_key, format, read_objects, reclaim_orphans, temporary_key, unlinked_key,
     BTree, Begun, Committed, Completion, Coordinator, CoordinatorFaults, CoordinatorOptions,
     DatasetClass, Disposition, Extent, Features, MountOptions, Mutation, NameCheck,
@@ -71,7 +76,7 @@ fn formatted_with(disk: &Disk, incompatible: u64, config: FaultConfig) -> FaultD
     let device = disk.device(config);
     let mut request = disk.format_request();
     request.features = Features {
-        incompatible,
+        incompatible: incompatible | slatefs_testkit::mode_features().incompatible,
         ..Features::default()
     };
     // A clone shares the device's image: format writes through it.
@@ -95,7 +100,13 @@ impl Fs {
     }
 
     fn on(device: FaultDevice) -> Self {
-        let volume = Volume::mount(device, MountOptions::default()).unwrap();
+        let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
+        // The mode this binary runs in (plain, or encrypted with keys attached, #546).
+        assert_eq!(
+            volume.selector().features.encrypted_extents(),
+            slatefs_testkit::encrypted_mode()
+        );
+        assert_eq!(volume.has_keys(), slatefs_testkit::encrypted_mode());
         let mut fs = Self {
             volume,
             faults: ObjectFaults::default(),
@@ -174,13 +185,7 @@ impl Fs {
     }
 
     fn findings(&mut self) -> Vec<NamespaceFinding> {
-        let directory = self.volume.directory().unwrap();
-        let security = self.volume.security().unwrap();
-        let generation = self.volume.generation();
-        let mut reader = self.volume.reader().unwrap();
-        check_namespace(&mut reader, directory, security, generation)
-            .unwrap()
-            .findings
+        check_volume_namespace(&mut self.volume).unwrap().findings
     }
 
     fn check(&mut self) -> Result<(), String> {
@@ -965,21 +970,18 @@ fn an_orphan_record_on_a_volume_without_the_feature_is_refused() {
         ..record
     };
     fs.security_put(&record.key(), Some(&record.encode()));
+    // Since #546 the mount itself refuses it (one probe of the tag's range), read-write and
+    // read-only, so no reader of the records is reached. (Before, each reader refused it as
+    // incompatible; those checks stay, behind the mount's.)
     let device = clear_newest_features(fs, INCOMPAT_ORPHAN_RECORDS);
-    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
-    assert_eq!(
-        check_orphan_records(&mut volume).err(),
-        Some(ObjectError::Unsupported)
-    );
-    assert_eq!(
-        reclaim_orphans(&mut volume, &Nfc, u64::MAX).err(),
-        Some(ObjectError::Unsupported)
-    );
-    let refused = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default());
-    assert_eq!(
-        refused.err().map(|e| e.error),
-        Some(ObjectError::Unsupported)
-    );
+    for options in [MountOptions::default(), MountOptions { read_only: true }] {
+        assert_eq!(
+            Volume::mount(device.clone(), options)
+                .map(|_| ())
+                .map_err(|failure| failure.error),
+            Err(SlateError::UnsupportedFeatures(INCOMPAT_ORPHAN_RECORDS))
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1046,7 +1048,7 @@ fn a_crash_at_any_point_before_link_leaves_no_visible_file_and_the_next_mount_re
             cases += 1;
             let image = device.crash_image(&plan);
             let mut fs = Fs {
-                volume: Volume::mount(
+                volume: slatefs_testkit::mount(
                     CRASH_DISK.device_from_image(&image),
                     MountOptions::default(),
                 )
@@ -1127,7 +1129,7 @@ fn cleanup_crashes(faults: ObjectFaults) -> Result<(usize, usize), String> {
             cases += 1;
             let image = device.crash_image(&plan);
             let mut fs = Fs {
-                volume: Volume::mount(
+                volume: slatefs_testkit::mount(
                     CRASH_DISK.device_from_image(&image),
                     MountOptions::default(),
                 )
@@ -1205,7 +1207,7 @@ fn coordinator_device() -> FaultDevice {
 }
 
 fn boot(device: FaultDevice, options: CoordinatorOptions) -> Coord {
-    let volume = Volume::mount(device, MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
     Coordinator::start_boot(volume, Nfc, options).unwrap()
 }
 
@@ -1425,7 +1427,7 @@ fn an_ended_session_reaches_nothing_through_read_as_or_a_restart() {
     // A same-boot restart forgets the end (the kernel contract), and the session can be
     // admitted again: its temporary is fenced, so it can neither read nor link it.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord =
         Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
     assert_eq!(coord.admit(writer), Ok(2));
@@ -1466,7 +1468,7 @@ fn temporaries_survive_a_same_boot_restart_and_are_reclaimed_on_the_next_boot() 
     let writer = SessionId::new(epoch, 2);
     // A same-boot service restart: the session is still live and keeps its temporary.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord =
         Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
     assert!(!coord.orphans_waiting());
@@ -1487,7 +1489,7 @@ fn temporaries_survive_a_same_boot_restart_and_are_reclaimed_on_the_next_boot() 
     // A new boot: every earlier boot's temporary is abandoned; cleanup runs only on idle
     // calls, never in a commit with a request.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
     assert!(coord.orphans_waiting());
     let client = SessionId::new(coord.boot_epoch(), 9);
@@ -1759,7 +1761,7 @@ fn a_session_holds_at_most_its_limit_of_temporaries_across_a_restart() {
     );
     // Counted from the records: a same-boot restart keeps the limit.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord = Coordinator::resume(volume, names, options, epoch).unwrap();
     coord.admit(writer).unwrap();
     assert_eq!(
@@ -1965,7 +1967,7 @@ fn an_inconsistent_orphan_record_stops_the_coordinator_loudly_and_fails_closed()
     // The next open finds the planted record (#550's open-time pass): failed closed at once,
     // before the boot-epoch commit, so nothing is written.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let generation = volume.generation();
     let mut coord = Coordinator::start_boot(volume, names, CoordinatorOptions::default()).unwrap();
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
@@ -2070,7 +2072,8 @@ fn a_crash_during_a_session_end_leaves_the_temporary_live_or_fenced_never_betwee
             cases += 1;
             let image = device.crash_image(&plan);
             let volume =
-                Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+                slatefs_testkit::mount(DISK.device_from_image(&image), MountOptions::default())
+                    .unwrap();
             let mut coord =
                 Coordinator::resume(volume, Nfc, CoordinatorOptions::default(), 1).unwrap();
             let writer = SessionId::new(1, 2);
@@ -2199,7 +2202,7 @@ fn n2_a_session_with_more_temporaries_than_the_cap_ends_and_strands_no_one() {
     }
     // 17 temporaries; a same-boot restart lowers the cap to 16.
     let (volume, names) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord =
         Coordinator::resume(volume, names, CoordinatorOptions::default(), epoch).unwrap();
     coord.admit(writer).unwrap();
@@ -2603,7 +2606,7 @@ fn r1_no_caller_but_the_owning_admitted_session_reaches_a_live_temporary() {
     }
     assert_eq!(volume.generation(), generation, "nothing written");
     // The owner still reads it.
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let mut coord = Coordinator::resume(volume, Nfc, CoordinatorOptions::default(), epoch).unwrap();
     let owner = SessionId::new(epoch, 2);
     coord.admit(owner).unwrap();
@@ -2669,7 +2672,7 @@ fn plant_extent_value(fs: &mut Fs, file: u64, index: u64, value: &[u8]) {
 
 /// Boots `device` and makes up to `calls` idle `run_once` calls; returns the coordinator.
 fn idle_calls(device: FaultDevice, calls: usize) -> Coord {
-    let volume = Volume::mount(device, MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
     let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
     for _ in 0..calls {
         if coord.cleanup_error().is_some() || coord.is_poisoned() {
@@ -2787,7 +2790,7 @@ fn retention_under_a_device_failure_waits_and_never_fails_a_client() {
     // Boot 1 holds outcome records; on boot 3 they are retired (#544's retention).
     let (coord, _) = coordinator_with_temporary(coordinator_device());
     let (volume, _) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
     let (volume, _) = coord.into_parts();
     let failing = std::rc::Rc::new(std::cell::Cell::new(false));
@@ -2846,7 +2849,7 @@ fn retention_under_a_device_failure_waits_and_never_fails_a_client() {
 fn s1_a_cleanup_refused_for_space_waits_and_never_fails_closed() {
     let (coord, temp) = coordinator_with_temporary(coordinator_device());
     let (volume, _) = coord.into_parts();
-    let volume = Volume::mount(volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(volume.into_device(), MountOptions::default()).unwrap();
     let faults = CoordinatorFaults {
         cleanup_refused_for_space: true,
         ..CoordinatorFaults::default()
@@ -2927,7 +2930,7 @@ fn s2_on_a_full_volume_housekeeping_proceeds_or_waits_and_a_remove_still_commits
         at / 1024
     );
     // The coordinator on the full volume: many idle calls, never failed closed.
-    let volume = Volume::mount(fs.volume.into_device(), MountOptions::default()).unwrap();
+    let volume = slatefs_testkit::mount(fs.volume.into_device(), MountOptions::default()).unwrap();
     let mut coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
     let (mut committed, mut blocked) = (0, 0);
     for _ in 0..20 {

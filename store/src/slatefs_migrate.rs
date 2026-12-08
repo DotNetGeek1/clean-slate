@@ -69,10 +69,10 @@ use sha2::{Digest, Sha256};
 use crate::home_migration::migrate_home_tables;
 use crate::service::resolve_folder_directory;
 use crate::slatefs::{
-    check_namespace, commit_objects, read_objects, BTree, DatasetClass, NameCheck, ObjectError,
-    ObjectInfo, ObjectKind, ObjectWriter, PageRef, Scope, SlateError, TreeId, TreeIdentity, Volume,
-    DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_NAME_BYTES,
-    PAGE_REF_BYTES,
+    check_volume_namespace, commit_objects, read_objects, BTree, DatasetClass, NameCheck,
+    ObjectError, ObjectInfo, ObjectKind, ObjectWriter, PageRef, Scope, SlateError, TreeId,
+    TreeIdentity, Volume, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_IO_BYTES, MAX_LIST_ENTRIES,
+    MAX_NAME_BYTES, PAGE_REF_BYTES,
 };
 use crate::{ObjectKind as V4Kind, ObjectStore, StoreError, ROOT_FOLDER_ID, TREE_ID_BASE};
 
@@ -227,6 +227,9 @@ pub enum MigrationError {
     Conflicts(Vec<Conflict>),
     /// The target is not an empty, freshly formatted volume. Nothing was written.
     TargetNotEmpty,
+    /// The target is encrypted (feature bit 0, #546) and has no keys attached, so no file's
+    /// bytes could be written or verified. Nothing was written.
+    TargetKeysMissing,
     /// The target refused a write: it holds a partial import (its high-water already
     /// raised) and must be formatted again before another attempt. The source is untouched.
     Target(ObjectError),
@@ -997,6 +1000,9 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
     if !empty {
         return Err(MigrationError::TargetNotEmpty);
     }
+    if target.selector().features.encrypted_extents() && !target.has_keys() {
+        return Err(MigrationError::TargetKeysMissing);
+    }
     if high_water > 0 {
         target
             .commit(|tx| {
@@ -1599,20 +1605,11 @@ pub fn verify<T: BlockDevice>(
         Ok(Err(failure)) => return Err(failure),
         Err(_) => return Err(fail(0, 0, "target read")),
     }
-    let generation = volume.generation();
-    let directory = volume
-        .directory()
-        .map_err(|_| fail(0, 0, "target directory"))?;
-    let security = volume
-        .security()
-        .map_err(|_| fail(0, 0, "target security"))?;
-    {
-        let mut pages = volume.reader().map_err(|_| fail(0, 0, "target read"))?;
-        let report = check_namespace(&mut pages, directory, security, generation)
-            .map_err(|_| fail(0, 0, "structural scrub"))?;
-        if !report.is_clean() {
-            return Err(fail(0, 0, "structural scrub findings"));
-        }
+    // The volume-aware scrub (#546): on an encrypted target it also pairs every extent with
+    // its key record and opens the pages its tail check reads.
+    let report = check_volume_namespace(volume).map_err(|_| fail(0, 0, "structural scrub"))?;
+    if !report.is_clean() {
+        return Err(fail(0, 0, "structural scrub findings"));
     }
     let scrub = volume
         .scrub()

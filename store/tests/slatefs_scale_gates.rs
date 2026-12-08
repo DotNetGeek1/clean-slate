@@ -53,14 +53,15 @@ use clean_slate_block::fault_device::SplitMix64 as Rng;
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
 use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
-    check_namespace, commit_objects, extent_key, format, free_tree_identity, read_deferred_list,
-    read_free_tree, read_objects, BTree, Begun, CacheStats, Committed, Coordinator,
-    CoordinatorOptions, DatasetClass, Disposition, Features, MountOptions, Mutation, NameCheck,
-    ObjectError, ObjectKind, ObjectWriter, PageRef, PlanSummary, Scope, SessionId, Volume,
-    DEFAULT_CACHE_BYTES, DIRECTORY_DATASET_TAG, DIRTY_PLAN_BYTES, FIRST_TREE_PAGE,
+    check_volume_namespace, commit_objects, extent_key, format, free_tree_identity,
+    read_deferred_list, read_free_tree, read_objects, BTree, Begun, CacheStats, Committed,
+    Coordinator, CoordinatorOptions, DatasetClass, Disposition, Features, MountOptions, Mutation,
+    NameCheck, ObjectError, ObjectKind, ObjectWriter, PageRef, PlanSummary, Scope, SessionId,
+    Volume, DEFAULT_CACHE_BYTES, DIRECTORY_DATASET_TAG, DIRTY_PLAN_BYTES, FIRST_TREE_PAGE,
     INCOMPAT_OUTCOME_RECORDS, MAX_GROUP_OPERATIONS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
     MAX_PAYLOAD_PAGES, PAGE_REF_BYTES, PAGE_SIZE, STATUS_OK, VOLUME_RECORD_KEY,
 };
+use clean_slate_store::slatefs::{PageStore, SlateError};
 use slatefs_testkit::{check_scrub, data_identity, Disk};
 
 // ---------------------------------------------------------------------------------------
@@ -751,11 +752,7 @@ fn run_size(size: Size, seed: u64) -> Result<Report, String> {
         })?;
     }
     {
-        let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
-        let security = volume.security().map_err(|e| format!("{e:?}"))?;
-        let generation = volume.generation();
-        let mut reader = volume.reader().map_err(|e| format!("{e:?}"))?;
-        let namespace = check_namespace(&mut reader, directory, security, generation)
+        let namespace = check_volume_namespace(&mut volume)
             .map_err(|error| format!("namespace scrub: {error:?}"))?;
         ensure(namespace.is_clean(), || {
             format!("namespace findings: {:?}", namespace.findings)
@@ -778,6 +775,7 @@ fn run_size(size: Size, seed: u64) -> Result<Report, String> {
     report.mount_writes = counts.writes;
     report.mount_misses = volume.cache_stats().misses;
     let roots = volume.roots();
+    let roots_features = volume.selector().features.incompatible;
     let directory = volume.directory().map_err(|e| format!("{e:?}"))?;
     let security = volume.security().map_err(|e| format!("{e:?}"))?;
     {
@@ -800,11 +798,36 @@ fn run_size(size: Size, seed: u64) -> Result<Report, String> {
         let directory_stats = directory
             .verify(&mut reader)
             .map_err(|error| format!("directory: {error:?}"))?;
-        let security_stats = security
+        security
             .verify(&mut reader)
             .map_err(|error| format!("security: {error:?}"))?;
-        let mut validated =
-            free.nodes + list.nodes.len() + directory_stats.nodes + security_stats.height;
+        // The security tree's leftmost path (the volume record), and the pages mount's probes of
+        // the gated tags read (#546: a key, outcome or orphan record on a volume without its
+        // feature bit refuses the mount), counted once each.
+        let mut security_pages = Recording {
+            inner: &mut reader,
+            pages: std::collections::BTreeSet::new(),
+        };
+        security
+            .get(&mut security_pages, &[0x01])
+            .map_err(|error| format!("security: {error:?}"))?;
+        let features = roots_features;
+        for (tag, bit) in [(0x03u8, 1u64), (0x05, 1 << 1), (0x08, 1 << 2)] {
+            if features & bit != 0 {
+                continue;
+            }
+            let (start, end) = ([tag], [tag + 1]);
+            security
+                .range(
+                    &mut security_pages,
+                    Bound::Included(&start[..]),
+                    Bound::Excluded(&end[..]),
+                )
+                .and_then(|mut cursor| cursor.next(&mut security_pages))
+                .map_err(|error| format!("security probe: {error:?}"))?;
+        }
+        let security_read = security_pages.pages.len();
+        let mut validated = free.nodes + list.nodes.len() + directory_stats.nodes + security_read;
         let mut datasets = directory
             .range(&mut reader, Bound::Unbounded, Bound::Unbounded)
             .map_err(|e| format!("{e:?}"))?;
@@ -1161,4 +1184,21 @@ fn benchmark_thresholds_are_reported_apart_from_correctness() {
          judges the engine):\n  {}",
         slow.join("\n  ")
     );
+}
+
+/// Records the pages a read touches (the mount model above).
+struct Recording<'a> {
+    inner: &'a mut dyn PageStore,
+    pages: std::collections::BTreeSet<u64>,
+}
+
+impl PageStore for Recording<'_> {
+    fn read_page(&mut self, page: u64, buffer: &mut [u8]) -> Result<(), SlateError> {
+        self.pages.insert(page);
+        self.inner.read_page(page, buffer)
+    }
+
+    fn write_page(&mut self, _page: u64, _buffer: &[u8]) -> Result<(), SlateError> {
+        Err(SlateError::Unsupported)
+    }
 }

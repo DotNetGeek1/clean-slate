@@ -19,10 +19,10 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_store::slatefs::{
-    check_namespace, check_outcome_records, commit_objects, format, outcome_key, Begun, Completion,
-    Coordinator, CoordinatorFaults, CoordinatorOptions, DatasetClass, Disposition, Features,
-    MountMode, MountOptions, Mutation, NameCheck, ObjectError, ObjectFaults, ObjectKind, Outcome,
-    ResultObject, Scope, SessionId, Volume, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE,
+    check_outcome_records, check_volume_namespace, commit_objects, format, outcome_key, Begun,
+    Completion, Coordinator, CoordinatorFaults, CoordinatorOptions, DatasetClass, Disposition,
+    Features, MountMode, MountOptions, Mutation, NameCheck, ObjectError, ObjectFaults, ObjectKind,
+    Outcome, ResultObject, Scope, SessionId, Volume, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE,
     MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS, OBJECT_ID_BASE, OUTCOME_KEY_BYTES,
     RETIRE_BATCH, SECURITY_OUTCOME_TAG, STATUS_OK, UNMOUNTABLE_INCOMPATIBLE,
 };
@@ -679,11 +679,7 @@ fn the_namespace_and_page_scrubs_stay_clean_with_outcome_records() {
     let (_, _, coord) = grouped(CoordinatorOptions::default(), 8);
     let (mut volume, _) = coord.into_parts();
     check_scrub(&mut volume).unwrap();
-    let directory = volume.directory().unwrap();
-    let security = volume.security().unwrap();
-    let generation = volume.generation();
-    let mut reader = volume.reader().unwrap();
-    let report = check_namespace(&mut reader, directory, security, generation).unwrap();
+    let report = check_volume_namespace(&mut volume).unwrap();
     assert!(report.is_clean(), "{report:?}");
 }
 
@@ -708,11 +704,7 @@ fn plant(volume: &mut Volume<FaultDevice>, key: &[u8], value: &[u8]) {
 
 fn clean_namespace(volume: &mut Volume<FaultDevice>) {
     check_scrub(volume).unwrap();
-    let directory = volume.directory().unwrap();
-    let security = volume.security().unwrap();
-    let generation = volume.generation();
-    let mut reader = volume.reader().unwrap();
-    let report = check_namespace(&mut reader, directory, security, generation).unwrap();
+    let report = check_volume_namespace(&mut *volume).unwrap();
     assert!(report.is_clean(), "{report:?}");
 }
 

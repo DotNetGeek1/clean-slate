@@ -66,6 +66,7 @@ use super::codec::{read_array, read_u64, read_u8, INCOMPAT_ORPHAN_RECORDS};
 use super::coordinator::{SessionId, SESSION_ID_BYTES};
 use super::extents::{decode_extent, extent_key, extents_in, Extent};
 use super::geometry::PageStore;
+use super::keys::key_record_key;
 use super::objects::{
     check_name, child_key, commit_objects, decode_child, decode_object, encode_child, object_key,
     read_objects, tombstone_key, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
@@ -489,15 +490,28 @@ impl ObjectWriter<'_> {
 
     /// Deletes `extents` of the hidden object `object` and releases their pages; a release the
     /// allocator refuses (a page free already, or freed twice: an extent naming a page another
-    /// holds) is the orphan state's inconsistency.
+    /// holds) is the orphan state's inconsistency. On an encrypted volume each extent's key
+    /// record goes in the same transaction (#546). Cleanup reaches it only for an orphan whose
+    /// record is already in the base generation's security tree (`reclaim_inner` checks), so its
+    /// fence, written in the same commit as the record, is durable: keys go only after the fence
+    /// (section 5), whatever a caller groups in one transaction. A missing key record is the orphan
+    /// state's inconsistency too.
     fn drop_orphan_extents(
         &mut self,
         data: &mut BTree,
         object: u64,
         extents: &[Extent],
     ) -> Result<(), ObjectError> {
+        let dataset = data.identity().owner();
         for extent in extents {
             self.delete(data, &extent_key(object, extent.index))?;
+            if self.encrypted {
+                let key = key_record_key(dataset, extent.id);
+                if !matches!(sorted(self.security.get(self.store, &key))?, Some(Some(_))) {
+                    return Err(self.inconsistent());
+                }
+                self.delete_security(&key)?;
+            }
             if let Err(error) = self.space.free_payload_page(extent.page) {
                 return Err(self.engine(error));
             }
@@ -922,6 +936,21 @@ impl ObjectWriter<'_> {
         let freed = self.space.counters()?.freed_payload;
         let mut budget = MAX_PAYLOAD_PAGES.saturating_sub(freed).min(max_pages);
         for orphan in &work {
+            // Only an orphan whose record is already in S(N) is freed (#546): its fence was
+            // written in the same commit as the record, so it is durable. A record this
+            // transaction wrote (an unlink or an abandonment grouped with cleanup by any caller)
+            // waits for a later batch, so keys and pages never go in the commit that fences.
+            if !self.faults.frees_with_abandonment() {
+                let base = self.base_security;
+                match sorted(base.get(&mut *self.store, &orphan.key()))? {
+                    Some(Some(_)) => {}
+                    Some(None) => {
+                        batch.more = true;
+                        continue;
+                    }
+                    None => return Err(self.inconsistent()),
+                }
+            }
             let (dataset, mut data) = self.reader().data(orphan.dataset)?;
             let room = usize::try_from(budget).map_err(|_| ObjectError::TooLarge)?;
             let extents =
@@ -1017,7 +1046,7 @@ pub(super) fn has_eligible_orphans<D: BlockDevice>(
 }
 
 /// Every orphan record of the current generation, decoded (host and administrative, beside
-/// `check_namespace`, which does not see the selector's feature words): a 0x08 record on a
+/// `check_volume_namespace`, which checks them against the namespace): a 0x08 record on a
 /// volume without the orphan feature is [`ObjectError::Unsupported`]; a record that does not
 /// decode is refused as the decoder refuses it. Reads every orphan record.
 pub fn check_orphan_records<D: BlockDevice>(

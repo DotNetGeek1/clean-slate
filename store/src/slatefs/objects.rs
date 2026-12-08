@@ -9,7 +9,7 @@
 //! object tombstones (tag 0x04, keyed by dataset, ID and epoch: generation, last parent,
 //! flags). Every leaf value starts with schema version 1; a reader refuses any other version,
 //! an unknown kind, class, tombstone flag or nonzero reserved policy flag, and (in
-//! [`check_namespace`]) any record tag it does not know, as incompatible
+//! [`check_volume_namespace`]) any record tag it does not know, as incompatible
 //! ([`ObjectError::Unsupported`]), never guessing at it.
 //!
 //! **Identity.** Object ID = [`OBJECT_ID_BASE`] + epoch, with the epoch taken strictly above
@@ -56,11 +56,15 @@ use core::ops::Bound;
 use clean_slate_block::BlockDevice;
 
 use super::codec::{
-    read_array, read_u16, read_u64, read_u8, PageRef, INCOMPAT_ORPHAN_RECORDS, PAGE_REF_BYTES,
+    read_array, read_u16, read_u64, read_u8, PageRef, INCOMPAT_ENCRYPTED_EXTENTS,
+    INCOMPAT_ORPHAN_RECORDS, PAGE_REF_BYTES,
 };
 use super::coordinator::SessionId;
 use super::extents::{check_extents, decode_extent, pages_for, Extent};
 use super::geometry::PageStore;
+use super::keys::{
+    decode_key_record, decode_key_record_key, ExtentKeys, Sealing, SECURITY_KEY_TAG,
+};
 use super::node::TreeId;
 use super::orphans::{
     below_cursor, decode_orphan_record, Orphan, OrphanKind, MAX_TEMPORARIES, SECURITY_ORPHAN_TAG,
@@ -72,8 +76,8 @@ use super::scrub::{
 };
 use super::tree::{BTree, TreeIdentity};
 use super::volume::{
-    write_volume_record, Committed, FailureMark, Transaction, TransactionParts, Volume,
-    VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
+    write_volume_record, Committed, FailureMark, RecoveryInspection, Transaction, TransactionParts,
+    Volume, VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 use super::{Corruption, SlateError};
 
@@ -734,7 +738,7 @@ fn structurally_valid(name: &[u8]) -> bool {
         && !name.iter().any(|byte| *byte == 0 || *byte == b'/')
 }
 
-fn data_identity(dataset: u64) -> Result<TreeIdentity, ObjectError> {
+pub(super) fn data_identity(dataset: u64) -> Result<TreeIdentity, ObjectError> {
     TreeIdentity::new(TreeId::DatasetData, dataset).map_err(|_| ObjectError::NotFound)
 }
 
@@ -773,6 +777,9 @@ pub struct ObjectReader<'r> {
     /// Whether the volume carries `INCOMPAT_ORPHAN_RECORDS`; an orphan record found without
     /// it is refused as incompatible.
     pub(super) orphan_records: bool,
+    /// How this volume's extents are opened (#546): plaintext, or ciphertext with key records
+    /// and the attached provider.
+    pub(super) sealing: Sealing<'r>,
 }
 
 impl<'r> ObjectReader<'r> {
@@ -792,7 +799,11 @@ impl<'r> ObjectReader<'r> {
         generation: u64,
         incompatible: u64,
         names: &'r dyn NameCheck,
+        sealing: Sealing<'r>,
     ) -> Result<Self, ObjectError> {
+        if sealing.encrypted != (incompatible & INCOMPAT_ENCRYPTED_EXTENTS != 0) {
+            return Err(ObjectError::Corrupt);
+        }
         if directory.identity().tree() != TreeId::DatasetDirectory
             || security.identity().tree() != TreeId::Security
         {
@@ -812,6 +823,7 @@ impl<'r> ObjectReader<'r> {
             faults: no_faults(),
             session: None,
             orphan_records: incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
+            sealing,
         })
     }
 
@@ -1258,6 +1270,17 @@ pub struct ObjectWriter<'w> {
     /// Set when an orphan operation found the orphan state inconsistent (#545 review): the
     /// coordinator fails closed on it, and only on it (a device error is retried).
     pub(super) inconsistent: bool,
+    /// Whether the volume carries `INCOMPAT_ENCRYPTED_EXTENTS` (#546).
+    pub(super) encrypted: bool,
+    /// The volume UUID, which every extent AAD binds (#546).
+    pub(super) volume_uuid: [u8; 16],
+    /// The volume's attached keys (#546), if any.
+    pub(super) keys: Option<&'w mut ExtentKeys>,
+    /// The key epoch new extents are sealed under (#546): the volume record's, or the next one
+    /// while a rotation is under way.
+    pub(super) seal_epoch: u32,
+    /// S(N), the base generation's security tree (#546).
+    pub(super) base_security: BTree,
 }
 
 impl<'w> ObjectWriter<'w> {
@@ -1277,8 +1300,13 @@ impl<'w> ObjectWriter<'w> {
             generation,
             record,
             failed,
+            volume_uuid,
+            keys,
+            seal_epoch,
+            base_security,
             ..
         } = parts;
+        let encrypted = parts_features.encrypted_extents();
         // Checks the trees and the Unicode version, as a reader does.
         ObjectReader::new(
             &mut *store,
@@ -1287,6 +1315,11 @@ impl<'w> ObjectWriter<'w> {
             0,
             parts_features.incompatible,
             names,
+            Sealing {
+                encrypted,
+                volume_uuid,
+                provider: None,
+            },
         )?;
         Ok(Self {
             store,
@@ -1307,6 +1340,11 @@ impl<'w> ObjectWriter<'w> {
             temporary_limit: MAX_TEMPORARIES,
             orphans_written: 0,
             inconsistent: false,
+            encrypted,
+            volume_uuid,
+            keys,
+            seal_epoch,
+            base_security,
         })
     }
 
@@ -1388,6 +1426,11 @@ impl<'w> ObjectWriter<'w> {
             faults: self.faults,
             session: self.session,
             orphan_records: self.orphan_records,
+            sealing: Sealing {
+                encrypted: self.encrypted,
+                volume_uuid: self.volume_uuid,
+                provider: self.keys.as_deref().map(ExtentKeys::provider),
+            },
         }
     }
 
@@ -1952,9 +1995,10 @@ pub fn read_objects<D: BlockDevice, T>(
     let security = volume.security()?;
     let generation = volume.generation();
     let features = volume.selector().features.incompatible;
-    let mut pages = volume.reader()?;
-    let mut reader =
-        ObjectReader::new(&mut pages, directory, security, generation, features, names)?;
+    let (mut pages, sealing) = volume.sealed_reader()?;
+    let mut reader = ObjectReader::new(
+        &mut pages, directory, security, generation, features, names, sealing,
+    )?;
     read(&mut reader)
 }
 
@@ -1962,7 +2006,7 @@ pub fn read_objects<D: BlockDevice, T>(
 // Structural scrub.
 // ---------------------------------------------------------------------------------------
 
-/// A disagreement [`check_namespace`] found between objects, child entries and parent IDs.
+/// A disagreement [`check_volume_namespace`] found between objects, child entries and parent IDs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NamespaceFinding {
     /// A child entry under a parent that is not a folder of the dataset, or naming an object
@@ -2051,9 +2095,25 @@ pub enum NamespaceFinding {
         object: u64,
         index: u64,
     },
+    /// An extent of an encrypted volume with no key record (#546): it can never be opened.
+    MissingKey {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
+    /// A key record no extent of its dataset names (#546): a key that should have been
+    /// removed with its extent.
+    StrayKey { dataset: u64, extent: u64 },
+    /// A key record wrapped under an epoch other than the volume record's current one or the
+    /// next (a rotation under way) (#546).
+    KeyEpochOutOfRange {
+        dataset: u64,
+        extent: u64,
+        epoch: u32,
+    },
 }
 
-/// What [`check_namespace`] found.
+/// What [`check_volume_namespace`] found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NamespaceReport {
     pub datasets: u64,
@@ -2061,11 +2121,28 @@ pub struct NamespaceReport {
     pub entries: u64,
     pub tombstones: u64,
     pub findings: Vec<NamespaceFinding>,
+    /// Checks the scrub could not make (#546): on an encrypted volume without keys (an
+    /// administrative inspection), the tail check of a file's partial last page needs the page
+    /// opened. Listed, never counted as clean.
+    pub not_checked: Vec<NotChecked>,
+}
+
+/// A check the structural scrub could not make, and why (#546).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotChecked {
+    /// The tail of the file's partial last page (logical page `index`) needs the page opened,
+    /// and no keys are attached.
+    TailNeedsKeys {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
 }
 
 impl NamespaceReport {
+    /// No finding, and every check made.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.findings.is_empty() && self.not_checked.is_empty()
     }
 }
 
@@ -2079,18 +2156,51 @@ struct DatasetRecords {
     extents: Vec<(u64, Extent)>,
 }
 
-/// The structural scrub (host and administrative use): reads every directory, data and
-/// security record of one generation and checks that objects, child entries and parent IDs
-/// agree, that every object reaches its dataset's root folder within [`MAX_FOLDER_DEPTH`],
-/// that no live incarnation is fenced, and that class records match datasets. It reads the
-/// whole namespace into memory. A record tag, version or flag it does not know is refused as
-/// incompatible ([`ObjectError::Unsupported`]); other unreadable records are
-/// [`ObjectError::Corrupt`]. Disagreements are reported, not returned as errors.
-pub fn check_namespace(
+/// The structural scrub (host and administrative use) of a mounted volume's current
+/// generation: reads every directory, data and security record and checks that objects, child
+/// entries and parent IDs agree, that every object reaches its dataset's root folder within
+/// [`MAX_FOLDER_DEPTH`], that no live incarnation is fenced, and that class records match
+/// datasets. It reads the whole namespace into memory. A record tag, version or flag it does
+/// not know is refused as incompatible ([`ObjectError::Unsupported`]); other unreadable records
+/// are [`ObjectError::Corrupt`]. Disagreements are reported, not returned as errors.
+///
+/// It takes the volume, not its trees (#546 review: a scrub given only trees could not tell an
+/// encrypted volume whose key records are all gone from a clean plain one), so it knows the
+/// feature words and the keys: on a volume with feature bit 0 every extent must have exactly
+/// one key record and every key record an extent ([`NamespaceFinding::MissingKey`],
+/// [`NamespaceFinding::StrayKey`]), each key record's epoch must be the volume record's current
+/// key epoch or the next one (a rotation in progress, [`NamespaceFinding::KeyEpochOutOfRange`]),
+/// and the tail check of a file's last page opens the page first, so it needs the attached keys
+/// (without them it is refused with [`ObjectError::Unsupported`]). On a volume without the bit
+/// a key record is refused as incompatible.
+pub fn check_volume_namespace<D: BlockDevice>(
+    volume: &mut Volume<D>,
+) -> Result<NamespaceReport, ObjectError> {
+    let directory = volume.directory()?;
+    let security = volume.security()?;
+    let generation = volume.generation();
+    let (mut pages, sealing) = volume.sealed_reader()?;
+    check_sealed_namespace(&mut pages, directory, security, generation, &sealing)
+}
+
+impl<D: BlockDevice> RecoveryInspection<D> {
+    /// The structural scrub of the inspected generation (#546 re-review): administrative
+    /// recovery's view of a volume that normal mount refuses, read-only. It is
+    /// [`check_volume_namespace`] with the sealing mode taken from the inspection's selector and
+    /// no keys, so on an encrypted volume the checks that need a page opened (the tail check of
+    /// a partial last page) are listed in [`NamespaceReport::not_checked`], never reported clean
+    /// and never failing the scrub; key pairing and key epochs need no key and are checked.
+    pub fn check_namespace(&mut self) -> Result<NamespaceReport, ObjectError> {
+        check_volume_namespace(self.inspected())
+    }
+}
+
+fn check_sealed_namespace(
     store: &mut dyn PageStore,
     directory: BTree,
     security: BTree,
     generation: u64,
+    sealing: &Sealing<'_>,
 ) -> Result<NamespaceReport, ObjectError> {
     let mut report = NamespaceReport::default();
     let mut datasets: BTreeMap<u64, DatasetRecords> = BTreeMap::new();
@@ -2152,9 +2262,19 @@ pub fn check_namespace(
     let mut classes = BTreeSet::new();
     let mut fences = BTreeSet::new();
     let mut orphans: BTreeMap<(u64, u64), Orphan> = BTreeMap::new();
+    // (dataset, extent ID) -> the key epoch that wrapped it (#546).
+    let mut keyed: BTreeMap<(u64, u64), u32> = BTreeMap::new();
     let mut cursor = security.range(store, Bound::Unbounded, Bound::Unbounded)?;
     while let Some(record) = cursor.next(store)? {
         match record.key.first().copied() {
+            Some(SECURITY_KEY_TAG) => {
+                if !sealing.encrypted {
+                    return Err(ObjectError::Unsupported);
+                }
+                let at = decode_key_record_key(&record.key).ok_or(ObjectError::Corrupt)?;
+                let key_record = decode_key_record(&record.value)?;
+                keyed.insert(at, key_record.wrapped.epoch);
+            }
             Some(VOLUME_RECORD_TAG) => {
                 if record.key != VOLUME_RECORD_KEY {
                     return Err(ObjectError::Corrupt);
@@ -2230,6 +2350,8 @@ pub fn check_namespace(
     }
     // Extent ID -> its first (dataset, object, index): extent IDs are volume-wide (#543).
     let mut extent_owners = BTreeMap::new();
+    // (dataset, extent ID) of key records already matched to an extent (#546).
+    let mut matched = BTreeSet::new();
     for (&dataset, records) in &datasets {
         if !classes.contains(&dataset) {
             report
@@ -2246,13 +2368,50 @@ pub fn check_namespace(
         );
         check_extents(
             store,
+            sealing,
+            &security,
             dataset,
             &records.objects,
             &records.extents,
             generation,
             &mut extent_owners,
             &mut report.findings,
+            &mut report.not_checked,
         )?;
+        if sealing.encrypted {
+            for (object, extent) in &records.extents {
+                match keyed.remove(&(dataset, extent.id)) {
+                    // A second extent of one ID (already `DuplicateExtentId`) matched its key.
+                    None if matched.contains(&(dataset, extent.id)) => {}
+                    None => report.findings.push(NamespaceFinding::MissingKey {
+                        dataset,
+                        object: *object,
+                        index: extent.index,
+                    }),
+                    // The current epoch, or the next one while a rotation is under way.
+                    Some(epoch)
+                        if epoch != volume.key_epoch
+                            && Some(epoch) != volume.key_epoch.checked_add(1) =>
+                    {
+                        report.findings.push(NamespaceFinding::KeyEpochOutOfRange {
+                            dataset,
+                            extent: extent.id,
+                            epoch,
+                        })
+                    }
+                    Some(_) => {}
+                }
+                matched.insert((dataset, extent.id));
+            }
+        }
+    }
+    // Key records no extent of their dataset names (#546). A duplicate extent ID already
+    // reported above leaves its record matched once.
+    for (dataset, extent) in keyed.keys() {
+        report.findings.push(NamespaceFinding::StrayKey {
+            dataset: *dataset,
+            extent: *extent,
+        });
     }
     Ok(report)
 }
