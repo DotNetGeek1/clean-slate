@@ -1777,6 +1777,24 @@ fn validation_allows_one_graphics_port_and_one_input_seat() {
     );
 }
 
+/// #709, #710: one row holds the object service role: the kernel keeps one boot epoch and
+/// one set of session ends, for one storage service.
+#[test]
+fn validation_allows_one_object_service_role() {
+    let mut second = STORAGE_SERVICE_SPEC;
+    second.id = ServiceId(0x5110);
+    second.grants = &[Grant::ObjectServiceRole];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 1 })
+    );
+    second.grants = &[Grant::BlockDevice, Grant::ObjectServiceRole];
+    assert_eq!(
+        validate_manifest(&[STORAGE_SERVICE_SPEC, second]),
+        Err(ManifestError::DuplicateExclusiveGrant { row: 1 })
+    );
+}
+
 #[test]
 fn validation_allows_one_audit_reader_and_one_audit_store() {
     let storage = STORAGE_SERVICE_SPEC;
