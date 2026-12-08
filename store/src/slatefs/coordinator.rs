@@ -149,7 +149,7 @@
 //! `UnknownOutcome`.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -789,11 +789,62 @@ impl<D> fmt::Debug for OpenError<D> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Session {
     /// The latest recorded sequence (0: none yet).
     latest: u64,
     outstanding: Option<OperationId>,
+}
+
+/// The admitted sessions, sorted by ID with no duplicates, found by binary search (#711): a
+/// sorted `Vec` rather than a `BTreeMap`. Inserting and removing move the entries after the
+/// slot, which stays cheap because the set holds at most `max_sessions`, at most
+/// [`MAX_SESSIONS`], the count `admit` enforces before it inserts.
+#[derive(Debug, Default)]
+struct Sessions(Vec<(SessionId, Session)>);
+
+impl Sessions {
+    /// The slot of `session`, or where it would go.
+    fn at(&self, session: &SessionId) -> Result<usize, usize> {
+        self.0.binary_search_by(|(id, _)| id.cmp(session))
+    }
+
+    fn get(&self, session: &SessionId) -> Option<&Session> {
+        self.at(session).ok().map(|at| &self.0[at].1)
+    }
+
+    fn get_mut(&mut self, session: &SessionId) -> Option<&mut Session> {
+        self.at(session).ok().map(|at| &mut self.0[at].1)
+    }
+
+    fn contains_key(&self, session: &SessionId) -> bool {
+        self.at(session).is_ok()
+    }
+
+    /// Adds `session`, or replaces its value if present (as `BTreeMap::insert` does).
+    fn insert(&mut self, session: SessionId, value: Session) {
+        match self.at(&session) {
+            Ok(at) => self.0[at].1 = value,
+            Err(at) => self.0.insert(at, (session, value)),
+        }
+    }
+
+    /// Removes `session`. Memory is given back as sessions go (once a quarter of the
+    /// capacity is in use, it shrinks to twice the length), as a map's nodes would be: ended
+    /// sessions keep nothing.
+    fn remove(&mut self, session: &SessionId) {
+        if let Ok(at) = self.at(session) {
+            self.0.remove(at);
+            if self.0.len() <= self.0.capacity() / 4 {
+                self.0.shrink_to(self.0.len() * 2);
+            }
+        }
+    }
+
+    /// The sessions in ID order.
+    fn keys(&self) -> impl Iterator<Item = &SessionId> {
+        self.0.iter().map(|(id, _)| id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -856,7 +907,7 @@ pub struct Coordinator<D, N> {
     boot_epoch: u64,
     writable: bool,
     options: CoordinatorOptions,
-    sessions: BTreeMap<SessionId, Session>,
+    sessions: Sessions,
     /// Sessions with an outcome record in the current generation.
     durable: BTreeSet<SessionId>,
     /// Ended sessions whose records the next commit removes.
@@ -1082,7 +1133,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             boot_epoch,
             writable,
             options,
-            sessions: BTreeMap::new(),
+            sessions: Sessions::default(),
             durable,
             retiring,
             retired: BTreeSet::new(),
@@ -2221,5 +2272,164 @@ fn completion(member: &Pending, disposition: Disposition) -> Completion {
         session: member.session,
         sequence: member.sequence,
         disposition,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The sorted session vector (#711) against `BTreeMap`, the map it replaces.
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A small deterministic generator (xorshift64), so the random runs repeat.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn value(latest: u64) -> Session {
+        Session {
+            latest,
+            outstanding: (latest % 3 == 0).then_some(OperationId(latest)),
+        }
+    }
+
+    fn same(sessions: &Sessions, model: &BTreeMap<SessionId, Session>) {
+        assert_eq!(sessions.0.len(), model.len());
+        assert!(
+            sessions.keys().eq(model.keys()),
+            "same IDs in the same order"
+        );
+        for (id, session) in model {
+            assert_eq!(sessions.get(id), Some(session));
+            assert!(sessions.contains_key(id));
+        }
+    }
+
+    #[test]
+    fn sessions_stay_sorted_without_duplicates() {
+        let mut sessions = Sessions::default();
+        for number in [5, 1, 9, 1, 3, 9, 7] {
+            sessions.insert(SessionId::new(2, number), value(number));
+        }
+        let numbers: Vec<u64> = sessions
+            .keys()
+            .map(|id| u64::from_be_bytes(id.bytes()[8..].try_into().unwrap()))
+            .collect();
+        assert_eq!(numbers, [1, 3, 5, 7, 9]);
+        // An earlier boot epoch sorts first, as the big-endian ID bytes order it.
+        sessions.insert(SessionId::new(1, 100), value(100));
+        assert_eq!(sessions.keys().next(), Some(&SessionId::new(1, 100)));
+    }
+
+    #[test]
+    fn inserting_a_present_session_replaces_its_value() {
+        let mut sessions = Sessions::default();
+        let id = SessionId::new(1, 4);
+        sessions.insert(id, value(1));
+        sessions.insert(id, value(6));
+        assert_eq!(sessions.0.len(), 1);
+        assert_eq!(sessions.get(&id), Some(&value(6)));
+        sessions.get_mut(&id).unwrap().latest = 8;
+        assert_eq!(sessions.get(&id).map(|found| found.latest), Some(8));
+    }
+
+    #[test]
+    fn removal_takes_only_the_named_session() {
+        let mut sessions = Sessions::default();
+        for number in 0..8 {
+            sessions.insert(SessionId::new(1, number), value(number));
+        }
+        sessions.remove(&SessionId::new(1, 3));
+        sessions.remove(&SessionId::new(1, 3));
+        sessions.remove(&SessionId::new(2, 3));
+        assert_eq!(sessions.0.len(), 7);
+        assert!(!sessions.contains_key(&SessionId::new(1, 3)));
+        assert!(sessions.get(&SessionId::new(1, 3)).is_none());
+        assert!(sessions.get_mut(&SessionId::new(1, 3)).is_none());
+        for number in (0..8).filter(|number| *number != 3) {
+            assert!(sessions.contains_key(&SessionId::new(1, number)));
+        }
+    }
+
+    #[test]
+    fn sessions_hold_the_bound() {
+        // MAX_SESSIONS entries, inserted in descending order (every insert at the front).
+        let mut sessions = Sessions::default();
+        let mut model = BTreeMap::new();
+        for number in (0..MAX_SESSIONS as u64).rev() {
+            let id = SessionId::new(3, number * 7);
+            sessions.insert(id, value(number));
+            model.insert(id, value(number));
+        }
+        same(&sessions, &model);
+        for number in (0..MAX_SESSIONS as u64).step_by(2) {
+            let id = SessionId::new(3, number * 7);
+            sessions.remove(&id);
+            model.remove(&id);
+        }
+        same(&sessions, &model);
+    }
+
+    #[test]
+    fn removing_sessions_gives_their_memory_back() {
+        let mut sessions = Sessions::default();
+        for number in 0..MAX_SESSIONS as u64 {
+            sessions.insert(SessionId::new(1, number), value(number));
+        }
+        for number in 0..MAX_SESSIONS as u64 - 10 {
+            sessions.remove(&SessionId::new(1, number));
+            assert!(sessions.0.capacity() < 4 * (sessions.0.len() + 1));
+        }
+        for number in MAX_SESSIONS as u64 - 10..MAX_SESSIONS as u64 {
+            sessions.remove(&SessionId::new(1, number));
+        }
+        assert_eq!(
+            sessions.0.capacity(),
+            0,
+            "nothing kept once every session has gone"
+        );
+    }
+
+    #[test]
+    fn sessions_match_a_btree_map_on_random_operations() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut sessions = Sessions::default();
+            let mut model: BTreeMap<SessionId, Session> = BTreeMap::new();
+            for _ in 0..4_000 {
+                let roll = rng.next();
+                // A small ID space, so inserts hit present IDs and removals hit absent ones.
+                let id = SessionId::new(roll % 3, (roll >> 8) % 300);
+                let latest = rng.next() % 1_000;
+                match roll >> 60 {
+                    0..=7 => {
+                        sessions.insert(id, value(latest));
+                        model.insert(id, value(latest));
+                    }
+                    8..=12 => {
+                        sessions.remove(&id);
+                        model.remove(&id);
+                    }
+                    _ => {
+                        if let Some(found) = sessions.get_mut(&id) {
+                            found.latest = latest;
+                        }
+                        if let Some(found) = model.get_mut(&id) {
+                            found.latest = latest;
+                        }
+                    }
+                }
+                assert_eq!(sessions.contains_key(&id), model.contains_key(&id));
+                assert_eq!(sessions.get(&id), model.get(&id));
+            }
+            same(&sessions, &model);
+        }
     }
 }
