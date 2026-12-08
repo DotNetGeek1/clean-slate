@@ -17,6 +17,7 @@ use clean_slate_block::fault_device::{
     sampled_plans, CrashStep, FaultConfig, FaultDevice, OpRef, PowerLoss, SplitMix64 as Rng,
 };
 use clean_slate_block::BlockDevice;
+use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
     check_namespace, check_orphan_records, commit_objects, crc32c, decode_orphan_record,
     encode_extent, extent_key, format, read_objects, reclaim_orphans, temporary_key, unlinked_key,
@@ -1222,7 +1223,10 @@ fn drain(coord: &mut Coord) -> usize {
 }
 
 fn request(coord: &mut Coord, session: SessionId, sequence: u64, mutation: Mutation) -> Completion {
-    let Begun::Operation(operation) = coord.begin(session, sequence).unwrap() else {
+    let Begun::Operation(operation) = coord
+        .begin(session, sequence, RequestTag::default())
+        .unwrap()
+    else {
         panic!("duplicate");
     };
     coord.stage(operation, mutation).unwrap();
@@ -1357,7 +1361,7 @@ fn the_coordinator_links_a_temporary_exactly_once_and_only_for_its_session() {
     let linked = request(&mut coord, writer, 3, link);
     assert_eq!(ok_object(&linked).id, temp.id);
     // The same sequence again returns the recorded outcome and runs nothing.
-    match coord.begin(writer, 3).unwrap() {
+    match coord.begin(writer, 3, RequestTag::default()).unwrap() {
         Begun::Duplicate(outcome) => assert_eq!(Disposition::Durable(outcome), linked.disposition),
         other => panic!("{other:?}"),
     }
@@ -1639,7 +1643,7 @@ fn held_payload_has_one_hard_cap_at_stage_and_comes_back_on_every_exit() {
         expected_revision: None,
     };
     let begin = |coord: &mut Coord, session: SessionId, sequence: u64| match coord
-        .begin(session, sequence)
+        .begin(session, sequence, RequestTag::default())
         .unwrap()
     {
         Begun::Operation(operation) => operation,
@@ -1716,7 +1720,10 @@ fn held_payload_has_one_hard_cap_at_stage_and_comes_back_on_every_exit() {
         DEFAULT_HELD_PAYLOAD - 2 * MAX_IO_BYTES
     );
     // A duplicate stages nothing.
-    assert!(matches!(coord.begin(refused, 1), Ok(Begun::Duplicate(_))));
+    assert!(matches!(
+        coord.begin(refused, 1, RequestTag::default()),
+        Ok(Begun::Duplicate(_))
+    ));
     // Everything else dropped: back to zero.
     for (_, op) in &begun[2..16] {
         coord.abandon(*op).unwrap();
@@ -2171,7 +2178,10 @@ fn n2_a_session_with_more_temporaries_than_the_cap_ends_and_strands_no_one() {
         folder: A,
     };
     for sequence in 3..5 {
-        let Begun::Operation(op) = coord.begin(writer, sequence).unwrap() else {
+        let Begun::Operation(op) = coord
+            .begin(writer, sequence, RequestTag::default())
+            .unwrap()
+        else {
             panic!("duplicate");
         };
         for _ in 0..8 {
@@ -2188,7 +2198,7 @@ fn n2_a_session_with_more_temporaries_than_the_cap_ends_and_strands_no_one() {
     coord.admit(writer).unwrap();
     let other = SessionId::new(epoch, 3);
     coord.admit(other).unwrap();
-    let Begun::Operation(op) = coord.begin(other, 1).unwrap() else {
+    let Begun::Operation(op) = coord.begin(other, 1, RequestTag::default()).unwrap() else {
         panic!("duplicate");
     };
     coord
@@ -2268,7 +2278,7 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
     let begun = SessionId::new(epoch, 11);
     coord.admit(queued).unwrap();
     coord.admit(begun).unwrap();
-    let Begun::Operation(op_q) = coord.begin(queued, 1).unwrap() else {
+    let Begun::Operation(op_q) = coord.begin(queued, 1, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord
@@ -2285,7 +2295,7 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
         )
         .unwrap();
     coord.commit(op_q).unwrap();
-    let Begun::Operation(op_b) = coord.begin(begun, 1).unwrap() else {
+    let Begun::Operation(op_b) = coord.begin(begun, 1, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord
@@ -2303,7 +2313,7 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
         .unwrap();
     // Run the queued request first, then go idle and fail closed.
     assert_eq!(status(&coord.run().unwrap()[0]), STATUS_OK);
-    let Begun::Operation(op_q2) = coord.begin(queued, 2).unwrap() else {
+    let Begun::Operation(op_q2) = coord.begin(queued, 2, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord
@@ -2685,7 +2695,7 @@ fn r2_a_failure_that_never_clears_suspends_housekeeping_and_clients_carry_on() {
     let queued = SessionId::new(coord.boot_epoch(), 10);
     coord.admit(begun).unwrap();
     coord.admit(queued).unwrap();
-    let Begun::Operation(begun_op) = coord.begin(begun, 1).unwrap() else {
+    let Begun::Operation(begun_op) = coord.begin(begun, 1, RequestTag::default()).unwrap() else {
         panic!()
     };
     let create = |name: &str| Mutation::Create {
@@ -2719,7 +2729,7 @@ fn r2_a_failure_that_never_clears_suspends_housekeeping_and_clients_carry_on() {
     // The device recovers: both client requests commit.
     failing.set(false);
     coord.commit(begun_op).unwrap();
-    let Begun::Operation(queued_op) = coord.begin(queued, 1).unwrap() else {
+    let Begun::Operation(queued_op) = coord.begin(queued, 1, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord.stage(queued_op, create("queued")).unwrap();
@@ -2777,7 +2787,7 @@ fn retention_under_a_device_failure_waits_and_never_fails_a_client() {
     failing.set(false);
     let client = SessionId::new(3, 9);
     coord.admit(client).unwrap();
-    let Begun::Operation(op) = coord.begin(client, 1).unwrap() else {
+    let Begun::Operation(op) = coord.begin(client, 1, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord

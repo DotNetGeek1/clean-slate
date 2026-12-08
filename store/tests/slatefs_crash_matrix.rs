@@ -49,6 +49,7 @@ use clean_slate_block::fault_device::{
     SplitMix64 as Rng,
 };
 use clean_slate_block::{BlockDevice, BlockIoError, BlockTransportError};
+use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
     crc32c, Begun, Committed, Coordinator, CoordinatorFaults, CoordinatorOptions, Corruption,
     DatasetClass, Disposition, MountOptions, Mutation, ObjectError, ObjectKind,
@@ -1532,7 +1533,8 @@ fn group_run(disk: Disk, config: FaultConfig, faults: CoordinatorFaults) -> Grou
     }
     for group in rounds {
         for request in &group {
-            let Ok(Begun::Operation(operation)) = coord.begin(request.session, request.sequence)
+            let Ok(Begun::Operation(operation)) =
+                coord.begin(request.session, request.sequence, RequestTag::default())
             else {
                 return run;
             };

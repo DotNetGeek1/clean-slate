@@ -107,13 +107,15 @@
 //! session is not admitted again.
 //!
 //! **Outcome records** (security tag 0x05, key the tag and the session ID; the layout is
-//! [`Outcome::encode`]). Each session has one, holding its latest request's sequence, its
-//! status (0 or a v2 status code), up to [`MAX_RESULT_BYTES`] of result and the generation
-//! that published it, written in the same transaction as the request's mutations. One
-//! outstanding mutating request per session; its sequence must be the latest plus one (the
-//! first is 1): the latest again returns the recorded outcome without running anything, an
-//! older one is [`ObjectError::Stale`] and a gap is refused ([`ObjectError::InvalidName`],
-//! v2 InvalidRequest). An outcome record only moves forward: a commit refuses a record whose
+//! [`Outcome::encode`]). Each session has one, holding its latest request's sequence, the
+//! caller's [`RequestTag`] for that request, its status (0 or a v2 status code), up to
+//! [`MAX_RESULT_BYTES`] of result and the generation that published it, written in the same
+//! transaction as the request's mutations. One outstanding mutating request per session; its
+//! sequence must be the latest plus one (the first is 1): the latest again with the same tag
+//! returns the recorded outcome without running anything, with another tag it is refused
+//! ([`ObjectError::InvalidName`]: a recorded outcome answers only the request it recorded, #550
+//! owner ruling 2026-12-08), an older one is [`ObjectError::Stale`] and a gap is refused
+//! ([`ObjectError::InvalidName`], v2 InvalidRequest). An outcome record only moves forward: a commit refuses a record whose
 //! sequence or generation is not above the one it replaces ([`Outcome::rewinds`],
 //! `SlateError::HighWaterRewound`). A record is removed only when the session ends
 //! ([`Coordinator::end_session`], once the kernel attests it cannot replay) or when its boot is
@@ -175,9 +177,11 @@ pub const SESSION_ID_BYTES: usize = 16;
 pub const OUTCOME_KEY_BYTES: usize = 1 + SESSION_ID_BYTES;
 /// The most result bytes an outcome record holds (section 4).
 pub const MAX_RESULT_BYTES: usize = 128;
-/// Bytes in an outcome value besides the result: version u8, sequence u64, status u64, result
-/// length u16, generation u64.
-pub const OUTCOME_VALUE_FIXED_BYTES: usize = 1 + 8 + 8 + 2 + 8;
+/// Bytes in an outcome value besides the result: version u8, sequence u64, request tag u64,
+/// status u64, result length u16, generation u64.
+pub const OUTCOME_VALUE_FIXED_BYTES: usize = 1 + 8 + 8 + 8 + 2 + 8;
+// The largest outcome value fits a tree record.
+const _: () = assert!(OUTCOME_VALUE_FIXED_BYTES + MAX_RESULT_BYTES <= super::tree::MAX_VALUE_BYTES);
 /// The status of a request that succeeded (v2 status 0, OK).
 pub const STATUS_OK: u16 = 0;
 /// The highest v2 status code (11, StaleCursor); an outcome record with a higher one is
@@ -232,6 +236,13 @@ impl SessionId {
     }
 }
 
+/// What the caller (the storage service) says a request is, opaque to the engine: recorded
+/// with the request's outcome and compared when the same sequence comes again
+/// ([`Coordinator::begin`]), so a recorded outcome is returned only for the request it
+/// answered. The engine never computes or interprets it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RequestTag(pub u64);
+
 /// The outcome record key of `session`: the tag, then the session ID.
 pub fn outcome_key(session: &SessionId) -> [u8; OUTCOME_KEY_BYTES] {
     let mut key = [0u8; OUTCOME_KEY_BYTES];
@@ -245,6 +256,8 @@ pub fn outcome_key(session: &SessionId) -> [u8; OUTCOME_KEY_BYTES] {
 pub struct Outcome {
     /// The request's sequence (at least 1).
     pub sequence: u64,
+    /// The caller's tag for the request ([`RequestTag`]): fixed for the record's sequence.
+    pub tag: RequestTag,
     /// [`STATUS_OK`], or the v2 status code of its failure.
     pub status: u16,
     /// At most [`MAX_RESULT_BYTES`]: for a success, the last mutation's result
@@ -255,8 +268,8 @@ pub struct Outcome {
 }
 
 impl Outcome {
-    /// The record value, field by field: version u8 (1), sequence u64, status u64, result
-    /// length u16, the result bytes, generation u64 (integers little-endian; section 4's
+    /// The record value, field by field: version u8 (1), sequence u64, request tag u64,
+    /// status u64, result length u16, the result bytes, generation u64 (integers little-endian; section 4's
     /// order, u64 where section 4 states no width). Refuses a sequence or generation of 0, a
     /// status above 11 and a result longer than [`MAX_RESULT_BYTES`].
     pub fn encode(&self) -> Result<Vec<u8>, SlateError> {
@@ -272,6 +285,7 @@ impl Outcome {
         let mut out = Vec::with_capacity(OUTCOME_VALUE_FIXED_BYTES + self.result.len());
         out.push(RECORD_VERSION);
         out.extend_from_slice(&self.sequence.to_le_bytes());
+        out.extend_from_slice(&self.tag.0.to_le_bytes());
         out.extend_from_slice(&u64::from(self.status).to_le_bytes());
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&self.result);
@@ -295,17 +309,18 @@ impl Outcome {
             Ok(u64::from_le_bytes(out))
         };
         let sequence = u64_at(1)?;
-        let status = u64_at(9)?;
-        let len_bytes = value.get(17..19).ok_or(ObjectError::Corrupt)?;
+        let tag = RequestTag(u64_at(9)?);
+        let status = u64_at(17)?;
+        let len_bytes = value.get(25..27).ok_or(ObjectError::Corrupt)?;
         let len = usize::from(u16::from_le_bytes([len_bytes[0], len_bytes[1]]));
         if len > MAX_RESULT_BYTES || value.len() != OUTCOME_VALUE_FIXED_BYTES + len {
             return Err(ObjectError::Corrupt);
         }
         let result = value
-            .get(19..19 + len)
+            .get(27..27 + len)
             .ok_or(ObjectError::Corrupt)?
             .to_vec();
-        let generation = u64_at(19 + len)?;
+        let generation = u64_at(27 + len)?;
         if sequence == 0 || generation == 0 {
             return Err(ObjectError::Corrupt);
         }
@@ -315,6 +330,7 @@ impl Outcome {
             .ok_or(ObjectError::Unsupported)?;
         Ok(Self {
             sequence,
+            tag,
             status,
             result,
             generation,
@@ -323,8 +339,9 @@ impl Outcome {
 
     /// Whether `self` may not replace `earlier` in a session's record: every field is
     /// classified. The sequence and the generation are monotonic, strictly (each replacement
-    /// is a later request in a later commit); the status and the result belong to the request
-    /// and are free.
+    /// is a later request in a later commit); the tag, the status and the result belong to the
+    /// request and are free across sequences. Within one sequence nothing is free: a record is
+    /// never replaced by one of the same sequence, so the tag is fixed for its sequence.
     pub const fn rewinds(&self, earlier: &Outcome) -> bool {
         self.sequence <= earlier.sequence || self.generation <= earlier.generation
     }
@@ -776,6 +793,7 @@ struct Pending {
     operation: OperationId,
     session: SessionId,
     sequence: u64,
+    tag: RequestTag,
     mutations: Vec<Mutation>,
 }
 
@@ -1057,6 +1075,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.queue.len()
     }
 
+    /// Whether this coordinator admitted `session` and it has not ended: [`Coordinator::read_as`]
+    /// answers for it.
+    pub fn is_admitted(&self, session: &SessionId) -> bool {
+        self.sessions.contains_key(session) && !self.retired.contains(session)
+    }
+
     /// Sessions counted against the bound: with an outcome record, or admitted.
     pub fn sessions_counted(&self) -> usize {
         self.durable
@@ -1288,12 +1312,19 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
     }
 
-    /// The engine API's `begin()`: starts `session`'s request `sequence`. The latest sequence
-    /// again returns its recorded outcome ([`Begun::Duplicate`]) and runs nothing; an older
-    /// one is [`ObjectError::Stale`]; a gap, a sequence of 0, a session not admitted or one
-    /// with a request outstanding is refused ([`ObjectError::InvalidName`], v2
+    /// The engine API's `begin()`: starts `session`'s request `sequence`, which the caller
+    /// tags (`tag`, recorded with its outcome). The latest sequence again with the recorded
+    /// tag returns its recorded outcome ([`Begun::Duplicate`]) and runs nothing; with another
+    /// tag it is refused ([`ObjectError::InvalidName`]), nothing run and nothing written; an
+    /// older one is [`ObjectError::Stale`]; a gap, a sequence of 0, a session not admitted or
+    /// one with a request outstanding is refused ([`ObjectError::InvalidName`], v2
     /// InvalidRequest).
-    pub fn begin(&mut self, session: SessionId, sequence: u64) -> Result<Begun, ObjectError> {
+    pub fn begin(
+        &mut self,
+        session: SessionId,
+        sequence: u64,
+        tag: RequestTag,
+    ) -> Result<Begun, ObjectError> {
         self.check_live()?;
         let found = *self
             .sessions
@@ -1307,6 +1338,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 .read_outcome(&session)?
                 .filter(|outcome| outcome.sequence == sequence)
                 .ok_or(ObjectError::Corrupt)?;
+            // The recorded outcome answers only the request it recorded: another request on
+            // a used sequence is refused, with nothing run and nothing written.
+            if outcome.tag != tag {
+                return Err(ObjectError::InvalidName);
+            }
             return Ok(Begun::Duplicate(outcome));
         }
         if sequence < found.latest {
@@ -1326,6 +1362,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 operation,
                 session,
                 sequence,
+                tag,
                 mutations: Vec::new(),
             },
         );
@@ -1568,7 +1605,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     // suspended housekeeping is tried again on the next idle call.
                     self.housekeeping_failures = 0;
                     for (member, result) in members.iter().zip(results) {
-                        let outcome = outcome_of(member.sequence, result, generation);
+                        let outcome = outcome_of(member.sequence, member.tag, result, generation);
                         if recorded {
                             self.durable.insert(member.session);
                         }
@@ -1874,7 +1911,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             let parts = tx.parts();
             if !faults.skips_records() {
                 for (member, result) in members.iter().zip(&results) {
-                    let outcome = outcome_of(member.sequence, result.clone(), parts.generation);
+                    let outcome = outcome_of(
+                        member.sequence,
+                        member.tag,
+                        result.clone(),
+                        parts.generation,
+                    );
                     let key = outcome_key(&member.session);
                     if let Some(old) = parts.security.get(parts.store, &key)? {
                         let old = Outcome::decode(&old).map_err(|_| {
@@ -2022,16 +2064,23 @@ fn run_operation(
     Ok(last)
 }
 
-fn outcome_of(sequence: u64, result: Result<Vec<u8>, ObjectError>, generation: u64) -> Outcome {
+fn outcome_of(
+    sequence: u64,
+    tag: RequestTag,
+    result: Result<Vec<u8>, ObjectError>,
+    generation: u64,
+) -> Outcome {
     match result {
         Ok(result) => Outcome {
             sequence,
+            tag,
             status: STATUS_OK,
             result,
             generation,
         },
         Err(error) => Outcome {
             sequence,
+            tag,
             status: error.status(),
             result: Vec::new(),
             generation,
