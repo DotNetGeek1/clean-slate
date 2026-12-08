@@ -1046,7 +1046,7 @@ pub(super) fn has_eligible_orphans<D: BlockDevice>(
 }
 
 /// Every orphan record of the current generation, decoded (host and administrative, beside
-/// `check_volume_namespace`, which does not see the selector's feature words): a 0x08 record on a
+/// `check_volume_namespace`, which checks them against the namespace): a 0x08 record on a
 /// volume without the orphan feature is [`ObjectError::Unsupported`]; a record that does not
 /// decode is refused as the decoder refuses it. Reads every orphan record.
 pub fn check_orphan_records<D: BlockDevice>(

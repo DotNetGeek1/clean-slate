@@ -76,8 +76,8 @@ use super::scrub::{
 };
 use super::tree::{BTree, TreeIdentity};
 use super::volume::{
-    write_volume_record, Committed, FailureMark, Transaction, TransactionParts, Volume,
-    VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
+    write_volume_record, Committed, FailureMark, RecoveryInspection, Transaction, TransactionParts,
+    Volume, VolumeRecord, VOLUME_RECORD_KEY, VOLUME_RECORD_TAG,
 };
 use super::{Corruption, SlateError};
 
@@ -2121,11 +2121,28 @@ pub struct NamespaceReport {
     pub entries: u64,
     pub tombstones: u64,
     pub findings: Vec<NamespaceFinding>,
+    /// Checks the scrub could not make (#546): on an encrypted volume without keys (an
+    /// administrative inspection), the tail check of a file's partial last page needs the page
+    /// opened. Listed, never counted as clean.
+    pub not_checked: Vec<NotChecked>,
+}
+
+/// A check the structural scrub could not make, and why (#546).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotChecked {
+    /// The tail of the file's partial last page (logical page `index`) needs the page opened,
+    /// and no keys are attached.
+    TailNeedsKeys {
+        dataset: u64,
+        object: u64,
+        index: u64,
+    },
 }
 
 impl NamespaceReport {
+    /// No finding, and every check made.
     pub fn is_clean(&self) -> bool {
-        self.findings.is_empty()
+        self.findings.is_empty() && self.not_checked.is_empty()
     }
 }
 
@@ -2164,6 +2181,18 @@ pub fn check_volume_namespace<D: BlockDevice>(
     let generation = volume.generation();
     let (mut pages, sealing) = volume.sealed_reader()?;
     check_sealed_namespace(&mut pages, directory, security, generation, &sealing)
+}
+
+impl<D: BlockDevice> RecoveryInspection<D> {
+    /// The structural scrub of the inspected generation (#546 re-review): administrative
+    /// recovery's view of a volume that normal mount refuses, read-only. It is
+    /// [`check_volume_namespace`] with the sealing mode taken from the inspection's selector and
+    /// no keys, so on an encrypted volume the checks that need a page opened (the tail check of
+    /// a partial last page) are listed in [`NamespaceReport::not_checked`], never reported clean
+    /// and never failing the scrub; key pairing and key epochs need no key and are checked.
+    pub fn check_namespace(&mut self) -> Result<NamespaceReport, ObjectError> {
+        check_volume_namespace(self.inspected())
+    }
 }
 
 fn check_sealed_namespace(
@@ -2347,6 +2376,7 @@ fn check_sealed_namespace(
             generation,
             &mut extent_owners,
             &mut report.findings,
+            &mut report.not_checked,
         )?;
         if sealing.encrypted {
             for (object, extent) in &records.extents {

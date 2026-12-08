@@ -50,7 +50,8 @@ use super::crypto::{ExtentPlace, KeyRecord};
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
 use super::keys::{identity, key_record_key, open_page, ExtentKeys, PlainPage, Sealing};
 use super::objects::{
-    NamespaceFinding, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Scope,
+    NamespaceFinding, NotChecked, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter,
+    Scope,
 };
 use super::planner::MAX_PAYLOAD_PAGES;
 use super::scrub::{DATA_EXTENT_TAG, EXTENT_KEY_BYTES, EXTENT_VALUE_BYTES, RECORD_VERSION};
@@ -375,6 +376,7 @@ pub(super) fn check_extents(
     generation: u64,
     owners: &mut BTreeMap<u64, (u64, u64, u64)>,
     findings: &mut Vec<NamespaceFinding>,
+    not_checked: &mut Vec<NotChecked>,
 ) -> Result<(), ObjectError> {
     let mut page = PlainPage::new();
     for (object, extent) in extents {
@@ -411,6 +413,16 @@ pub(super) fn check_extents(
                     .get(store, &key_record_key(dataset, extent.id))?
                     .is_none()
             {
+                continue;
+            }
+            // Without keys (an administrative inspection) the page cannot be opened: the check is
+            // listed as not made, never reported clean and never failing the scrub.
+            if sealing.encrypted && sealing.provider.is_none() {
+                not_checked.push(NotChecked::TailNeedsKeys {
+                    dataset,
+                    object: *object,
+                    index: extent.index,
+                });
                 continue;
             }
             load_plain(

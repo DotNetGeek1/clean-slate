@@ -1848,3 +1848,220 @@ fn m3_client_writes_between_steps_leave_no_key_under_the_old_epoch() {
     }
     fs.contents(&a_file).unwrap();
 }
+
+// ---------------------------------------------------------------------------------------
+// Re-review follow-ups (#546): each test written before its fix.
+// ---------------------------------------------------------------------------------------
+
+/// The image of `device` with the volume record's key epoch set to `epoch` by a raw disk write
+/// (the security root leaf rewritten and both copies of the newest selector resealed), as
+/// raw write access could; the engine itself refuses any such change (M2).
+fn bumped_key_epoch(device: &FaultDevice, epoch: u32) -> Vec<u8> {
+    use clean_slate_store::slatefs::{
+        decode_node, encode_node, selector_page, NodeBody, NodeExpectation, Selector, TreeId,
+        VolumeRecord, VOLUME_RECORD_KEY,
+    };
+    let mut image = device.durable_image();
+    let sector = |image: &Vec<u8>, slot: u64, copy: u64| {
+        let at = (selector_page(slot, copy).unwrap() * PAGE) as usize;
+        image[at..at + 512].to_vec()
+    };
+    let newest = (0..2u64)
+        .filter_map(|slot| Selector::decode_copy(&sector(&image, slot, 0), slot as u8, 0).ok())
+        .max_by_key(|selector| selector.generation)
+        .unwrap();
+    let root = newest.security_root;
+    let at = (root.page * PAGE) as usize;
+    let node = decode_node(
+        &image[at..at + PAGE_SIZE],
+        root,
+        &NodeExpectation {
+            tree: TreeId::Security,
+            owner: 0,
+            level: None,
+        },
+    )
+    .unwrap();
+    let NodeBody::Leaf(mut records) = node.body else {
+        panic!("the security root is not a leaf");
+    };
+    for record in &mut records {
+        if record.key == VOLUME_RECORD_KEY {
+            let mut volume = VolumeRecord::decode(&record.value).unwrap();
+            volume.key_epoch = epoch;
+            record.value = volume.encode().to_vec();
+        }
+    }
+    let (bytes, new_root) = encode_node(
+        TreeId::Security,
+        0,
+        root.page,
+        root.generation,
+        0,
+        &NodeBody::Leaf(records),
+    )
+    .unwrap();
+    image[at..at + PAGE_SIZE].copy_from_slice(&bytes);
+    let resealed = Selector {
+        security_root: new_root,
+        ..newest
+    };
+    for copy in 0..2u8 {
+        let at =
+            (selector_page(u64::from(newest.slot()), u64::from(copy)).unwrap() * PAGE) as usize;
+        let encoded = resealed.encode_copy(copy).unwrap();
+        image[at..at + encoded.len()].copy_from_slice(&encoded);
+    }
+    image
+}
+
+/// N2: after an interrupted rotation (keys under e and e + 1, the record still at e) a raw
+/// bump of the record to e + 1 must not make the next attach destroy e: a bounded probe of the
+/// key records finds one under an epoch below the current one, and the attach is refused with
+/// nothing retired and nothing attached.
+#[test]
+fn n2_attach_refuses_to_retire_an_epoch_key_records_still_use() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, &pattern(50, 10 * PAGE_SIZE)).unwrap();
+    fs.provider.add(1);
+    match rotate_key_epoch_step(&mut fs.volume, 4).unwrap() {
+        RotationStep::Swept { rewrapped, .. } => assert_eq!(rewrapped, 4),
+        other => panic!("{other:?}"),
+    }
+    let epochs: BTreeSet<u32> = fs
+        .key_records()
+        .values()
+        .map(|value| KeyRecord::decode(value).unwrap().wrapped.epoch)
+        .collect();
+    assert_eq!(epochs, BTreeSet::from([0, 1]));
+    let device = fs.volume.into_device();
+    let image = bumped_key_epoch(&device, 1);
+    let mut volume =
+        Volume::mount(DISK.device_from_image(&image), MountOptions::default()).unwrap();
+    assert_eq!(volume.volume_record().key_epoch, 1);
+    let provider = Shared::with(&[0, 1]);
+    let refused = volume.attach_keys(ExtentKeys::new(
+        Box::new(provider.clone()),
+        Box::new(FixtureEntropy::new(9)),
+    ));
+    assert_eq!(
+        refused,
+        Err(SlateError::Corrupt(
+            clean_slate_store::slatefs::Corruption::BadRecord
+        ))
+    );
+    assert!(!volume.has_keys());
+    let mut secret = [0u8; KEY_BYTES];
+    assert_eq!(
+        provider.volume_secret(0, &mut secret),
+        Ok(()),
+        "epoch 0 destroyed"
+    );
+}
+
+/// Plants a child entry `name` under `parent` of `dataset` naming an object that does not exist.
+fn plant_ghost<D: BlockDevice>(volume: &mut Volume<D>, dataset: u64, parent: u64, name: &[u8]) {
+    volume
+        .commit(|tx| {
+            let parts = tx.parts();
+            let mut dkey = vec![DIRECTORY_DATASET_TAG];
+            dkey.extend_from_slice(&dataset.to_be_bytes());
+            let mut dvalue = parts.directory.get(parts.store, &dkey)?.unwrap();
+            let root = clean_slate_store::slatefs::PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
+            let mut data = BTree::open(TreeIdentity::new(TreeId::DatasetData, dataset)?, root)?;
+            let mut key = vec![0x03];
+            key.extend_from_slice(&parent.to_be_bytes());
+            key.extend_from_slice(name);
+            let mut value = vec![1u8];
+            value.extend_from_slice(&(OBJECT_ID_BASE + 0x6666).to_le_bytes());
+            value.extend_from_slice(&7u64.to_le_bytes());
+            data.insert(parts.store, parts.space, parts.generation, &key, &value)?;
+            dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
+            parts
+                .directory
+                .insert(parts.store, parts.space, parts.generation, &dkey, &dvalue)?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn ghost() -> NamespaceFinding {
+    NamespaceFinding::OrphanChild {
+        dataset: A,
+        parent: A,
+        name: b"ghost".to_vec(),
+    }
+}
+
+/// N1: an encrypted volume that refuses normal mount (an outcome record without bit 1) is still
+/// scrubbed through administrative recovery; with no keys the tail check of a partial last page
+/// is reported as not checked, never as clean and never failing the whole scrub.
+#[test]
+fn n1_an_encrypted_volume_refusing_mount_is_scrubbed_through_the_inspection() {
+    let mut fs = Fs::new();
+    let file = fs.file("f");
+    fs.write(&file, 0, &pattern(60, PAGE_SIZE + 100)).unwrap();
+    plant_ghost(&mut fs.volume, A, A, b"ghost");
+    let mut key = vec![0x05];
+    key.extend_from_slice(&[1; 16]);
+    fs.plant_security(&key, Some(&[1, 2, 3])).unwrap();
+    let device = fs.volume.into_device();
+    assert_eq!(
+        Volume::mount(device.clone(), MountOptions::default())
+            .map(|_| ())
+            .map_err(|failure| failure.error),
+        Err(SlateError::UnsupportedFeatures(INCOMPAT_OUTCOME_RECORDS))
+    );
+    let mut inspection =
+        clean_slate_store::slatefs::RecoveryInspection::open_for_recovery(device).unwrap();
+    let report = inspection.check_namespace().unwrap();
+    assert_eq!(report.findings, vec![ghost()]);
+    assert_eq!(
+        report.not_checked,
+        vec![clean_slate_store::slatefs::NotChecked::TailNeedsKeys {
+            dataset: A,
+            object: file.id,
+            index: 1
+        }]
+    );
+    assert!(!report.is_clean());
+}
+
+/// N1: a plain volume whose newest slot lost both selector copies refuses normal mount; the
+/// inspection opens the generation before and its scrub reports what was planted there.
+#[test]
+fn n1_a_volume_with_a_destroyed_newest_slot_is_scrubbed_through_the_inspection() {
+    let device = formatted(&DISK, 0);
+    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+    commit_objects(&mut volume, &Nfc, |w| {
+        w.create_dataset(DatasetClass::User, 1)
+    })
+    .unwrap();
+    plant_ghost(&mut volume, A, A, b"ghost");
+    commit_objects(&mut volume, &Nfc, |w| {
+        w.create(&scope(), A, b"later", ObjectKind::File, None)
+    })
+    .unwrap();
+    let newest = volume.selector().slot();
+    let mut device = volume.into_device();
+    let zeros = vec![0u8; PAGE_SIZE];
+    for copy in 0..2u64 {
+        let page = clean_slate_store::slatefs::selector_page(u64::from(newest), copy).unwrap();
+        device
+            .write_blocks(page * SECTORS_PER_PAGE, SECTORS_PER_PAGE as u32, &zeros)
+            .unwrap();
+    }
+    device.flush().unwrap();
+    assert_eq!(
+        Volume::mount(device.clone(), MountOptions::default())
+            .map(|_| ())
+            .map_err(|failure| failure.error),
+        Err(SlateError::LatestStateNotEstablished)
+    );
+    let mut inspection =
+        clean_slate_store::slatefs::RecoveryInspection::open_for_recovery(device).unwrap();
+    let report = inspection.check_namespace().unwrap();
+    assert_eq!(report.findings, vec![ghost()]);
+    assert!(report.not_checked.is_empty());
+}

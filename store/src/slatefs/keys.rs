@@ -64,7 +64,6 @@ use super::objects::ObjectError;
 use super::tree::BTree;
 #[cfg(feature = "test-hooks")]
 use super::volume::{step_key_epoch, Volume};
-#[cfg(feature = "test-hooks")]
 use super::SlateError;
 
 /// Security-tree tag of an extent key record (section 4).
@@ -297,6 +296,69 @@ fn open_inner(
     Ok(())
 }
 
+/// Key records the retirement probe reads at each end of the key-record range (#546
+/// re-review).
+pub(super) const RETIREMENT_PROBE: usize = 32;
+
+/// A bounded sanity check before any epoch below `current` is destroyed (destruction cannot be
+/// undone): the first and the last [`RETIREMENT_PROBE`] key records are read, and one wrapped
+/// under an epoch below `current` refuses (`Corrupt`, nothing retired). Why the ends: a rotation
+/// sweeps in key order from the start, so an interrupted one leaves its not yet re-wrapped
+/// records (the oldest epoch) as a suffix of the range, whose last records this reads; the
+/// start catches a range that was never swept at all. It is a sanity check, not proof: a
+/// record under an older epoch between the two windows (for example behind more than
+/// [`RETIREMENT_PROBE`] keys sealed under the new epoch at the end of the range during the
+/// rotation) is not seen. The full check is the scrub's `KeyEpochOutOfRange`. The volume
+/// record's key epoch moves only through a rotation's publication (`Volume::commit`), so this
+/// guards against a record changed outside the engine, such as a raw write to the disk.
+pub(super) fn probe_before_retirement(
+    store: &mut dyn PageStore,
+    security: &BTree,
+    current: u32,
+) -> Result<(), SlateError> {
+    let below = |value: &[u8]| -> Result<bool, SlateError> {
+        let record = KeyRecord::decode(value).map_err(SlateError::Crypto)?;
+        Ok(record.wrapped.epoch < current)
+    };
+    let refused = SlateError::Corrupt(super::Corruption::BadRecord);
+    let start = [SECURITY_KEY_TAG];
+    let end = [SECURITY_KEY_TAG + 1];
+    let mut cursor = security.range(
+        store,
+        core::ops::Bound::Included(&start[..]),
+        core::ops::Bound::Excluded(&end[..]),
+    )?;
+    for _ in 0..RETIREMENT_PROBE {
+        let Some(record) = cursor.next(store)? else {
+            return Ok(());
+        };
+        if below(&record.value)? {
+            return Err(refused);
+        }
+    }
+    // Backwards from the last key record: every key record key is 17 bytes.
+    let mut key = [0xffu8; KEY_RECORD_KEY_BYTES];
+    key[0] = SECURITY_KEY_TAG;
+    for _ in 0..RETIREMENT_PROBE {
+        let Some(record) = security.floor(store, &key)? else {
+            return Ok(());
+        };
+        if record.key.first() != Some(&SECURITY_KEY_TAG) {
+            return Ok(());
+        }
+        if below(&record.value)? {
+            return Err(refused);
+        }
+        let Some(previous) = decode_key_record_key(&record.key).and_then(|(dataset, extent)| {
+            let at = (u128::from(dataset) << 64 | u128::from(extent)).checked_sub(1)?;
+            Some(key_record_key((at >> 64) as u64, at as u64))
+        }) else {
+            return Ok(());
+        };
+        key = previous;
+    }
+    Ok(())
+}
 /// The epochs below `current` the provider is asked to destroy (#546): every one of them, one
 /// call each. Destruction is idempotent; an epoch already destroyed, or one the provider never
 /// held ([`CryptoError::UnknownEpoch`]), counts as retired. Any other answer is returned.
@@ -403,6 +465,8 @@ pub fn rotate_key_epoch_step<D: BlockDevice>(
     if volume.rotation.is_none() {
         let from = volume.volume_record().key_epoch;
         let to = from.checked_add(1).ok_or(SlateError::KeyEpochChange)?;
+        let security = volume.security()?;
+        probe_before_retirement(&mut volume.reader()?, &security, from)?;
         let keys = volume.keys_mut().ok_or(SlateError::Unsupported)?;
         keys.has_epoch(to).map_err(SlateError::Crypto)?;
         retire_epochs_below(keys, from).map_err(SlateError::Crypto)?;
@@ -515,6 +579,8 @@ fn publish<D: BlockDevice>(
     })?;
     volume.rotation = None;
     // The new epoch is durable: only now may e go.
+    let security = volume.security()?;
+    probe_before_retirement(&mut volume.reader()?, &security, state.to)?;
     let keys = volume.keys_mut().ok_or(SlateError::Unsupported)?;
     retire_epochs_below(keys, state.to).map_err(SlateError::Crypto)?;
     Ok(RotationStep::Published(Rotation {

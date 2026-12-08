@@ -164,7 +164,10 @@ const OUTCOME_TAG: u8 = 0x05;
 #[cfg(not(feature = "test-hooks"))]
 const GRANT_TAG: u8 = 0x09;
 
-use super::keys::{retire_epochs_below, ExtentKeys, RotationState, Sealing, SECURITY_KEY_TAG};
+use super::keys::{
+    probe_before_retirement, retire_epochs_below, ExtentKeys, RotationState, Sealing,
+    SECURITY_KEY_TAG,
+};
 
 use super::free_tree::{genesis_free_root, GENESIS_FIRST_FREE_PAGE, GENESIS_FREE_ROOT_PAGE};
 use super::geometry::{
@@ -945,6 +948,9 @@ impl<D: BlockDevice> Volume<D> {
         if let Some(rotation) = &self.rotation {
             keys.has_epoch(rotation.to).map_err(SlateError::Crypto)?;
         }
+        let security = self.security()?;
+        let current = self.record.key_epoch;
+        probe_before_retirement(&mut self.reader()?, &security, current)?;
         retire_epochs_below(&mut keys, self.record.key_epoch).map_err(SlateError::Crypto)?;
         self.keys = Some(keys);
         Ok(())
@@ -967,6 +973,11 @@ impl<D: BlockDevice> Volume<D> {
             return Err(SlateError::Unsupported);
         }
         let current = self.record.key_epoch;
+        if self.keys.is_none() {
+            return Err(SlateError::Unsupported);
+        }
+        let security = self.security()?;
+        probe_before_retirement(&mut self.reader()?, &security, current)?;
         let keys = self.keys.as_mut().ok_or(SlateError::Unsupported)?;
         retire_epochs_below(keys, current).map_err(SlateError::Crypto)
     }
@@ -1633,6 +1644,11 @@ impl<D: BlockDevice> RecoveryInspection<D> {
 
     pub const fn report(&self) -> &RecoveryReport {
         &self.report
+    }
+
+    /// The inspected volume, read-only (the scrub's entry, `objects.rs`, #546).
+    pub(super) fn inspected(&mut self) -> &mut Volume<D> {
+        &mut self.volume
     }
 
     pub const fn generation(&self) -> u64 {

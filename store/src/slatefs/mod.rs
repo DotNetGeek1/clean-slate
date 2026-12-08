@@ -168,12 +168,12 @@ pub use node::{
 pub use objects::ObjectFaults;
 pub use objects::{
     check_volume_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
-    NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
-    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
-    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
-    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
-    TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+    NamespaceFinding, NamespaceReport, NotChecked, ObjectError, ObjectInfo, ObjectKind,
+    ObjectReader, ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES,
+    CLASS_VALUE_BYTES, LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH,
+    MAX_LIST_ENTRIES, MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES,
+    OBJECT_VALUE_FIXED_BYTES, SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
+    TOMBSTONE_KEY_BYTES, TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
 pub use orphans::{
     check_orphan_records, decode_orphan_record, reclaim_orphans, temporary_key, unlinked_key,
