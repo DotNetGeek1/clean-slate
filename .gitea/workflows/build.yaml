@@ -129,7 +129,7 @@ env:
   # Store test binaries (store/tests/NAME.rs) too slow for the check job's debug step: the
   # store-release job runs them optimised and the check job's store line leaves them out, both
   # from this one list. Add a binary here, space-separated, and nowhere else.
-  RELEASE_STORE_TESTS: "slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_service_full_volume"
+  RELEASE_STORE_TESTS: "slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_service_full_volume slatefs_service_memory_stress"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
