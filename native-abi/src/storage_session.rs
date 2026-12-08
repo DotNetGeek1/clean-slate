@@ -32,7 +32,9 @@
 /// the kernel then hands that epoch to every later storage-service instance of the boot. A
 /// holder without the object service role is `EACCES`; a zero epoch is `EINVAL`; any report
 /// after the first accepted one (the same epoch or another, from any instance, a restarted one
-/// included) is `EEXIST`. Every call is audited: the role check as every role use is, and a
+/// included) is `EEXIST`. A report from an instance that already called
+/// `OBJECT_SUBOP_SERVICE_NEXT` (in either mode: it has taken work) is `EINVAL`. Every call is
+/// audited: the role check as every role use is, and a
 /// refusal past it as a refused use of the role (`PolicyRefusal::InvalidRequest`).
 ///
 /// The service reports before it takes its first request: an instance that dies between a
@@ -55,13 +57,23 @@ pub const OBJECT_SUBOP_SESSION_END_DONE: u64 = 18;
 /// so a same-boot restart resumes it instead of starting another. An instance keeps the mode
 /// of its first call that is not refused: asking in the other mode later is `EINVAL`, so an
 /// instance that serves sessions is handed no request, new or requeued, before the boot has
-/// an epoch.
+/// an epoch. In this mode session ends go before requests, and no request is handed while
+/// any session end is outstanding ([`OBJECT_SERVICE_NEXT_HELD_BACK`]).
 pub const OBJECT_SERVICE_NEXT_SESSION_ENDS: u64 = 1;
 
 /// What `OBJECT_SUBOP_SERVICE_NEXT` with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] returns when it
 /// wrote a session end into the frame instead of a request (a request is 1, a stop notice 0).
 /// A session end ready to hand out goes before any request.
 pub const OBJECT_SERVICE_NEXT_GOT_SESSION_END: u64 = 2;
+
+/// What `OBJECT_SUBOP_SERVICE_NEXT` with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] returns when a
+/// request is pending but held back: a session has ended that the service is not done with
+/// (an end it was handed and has not finished with [`OBJECT_SUBOP_SESSION_END_DONE`], or one
+/// waiting for a request the service has in service). Nothing was written. The service
+/// finishes what it holds (completes its requests in service, finishes its session ends) and
+/// asks again; if it cannot finish one yet, it waits (its own timer, or until it can) rather
+/// than asking again at once. While no session end is outstanding, requests come as before.
+pub const OBJECT_SERVICE_NEXT_HELD_BACK: u64 = 3;
 
 /// The frame's `op` of a session end. Neither a v1 op nor `OBJECT_OP_V2_REQUEST`: no submit
 /// path takes it, and the request frame decoder (`ObjectServiceRequest::decode` in
@@ -174,6 +186,9 @@ mod tests {
             assert_ne!(flags, OBJECT_REQUEST_SESSION_END);
         }
         assert!(![0, 1].contains(&OBJECT_SERVICE_NEXT_GOT_SESSION_END));
+        assert!(
+            ![0, 1, OBJECT_SERVICE_NEXT_GOT_SESSION_END].contains(&OBJECT_SERVICE_NEXT_HELD_BACK)
+        );
     }
 
     #[test]

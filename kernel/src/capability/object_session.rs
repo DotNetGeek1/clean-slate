@@ -20,35 +20,51 @@
 //! served nothing under the epoch it made: a request it had committed and acknowledged under
 //! session (E, s) would, after the requeue, run again under (E + 1, s), applied twice or
 //! refused as a gap. The service therefore reports before it takes its first request, and the
-//! kernel holds it to that on the path that serves sessions: an instance asking for session
-//! ends (#710) is refused until an epoch is reported, and an instance keeps the mode of its
-//! first `SERVICE_NEXT` for its life ([`SessionEnds::fix_mode`]): one that serves sessions has
-//! taken no request, new or requeued, before the boot's epoch was reported (by itself, or by an
-//! earlier instance, in which case its bootstrap handed it the epoch). What stays the service's
-//! to do: report right after `start_boot` succeeds, `resume` the epoch it was handed, and ask
-//! for session ends from its first `SERVICE_NEXT`. A service that never asks for them (v4) is
-//! held to nothing. One cost remains: two `start_boot`s in
-//! one kernel boot make the first epoch (empty) the coordinator's "previous boot", so the
-//! outcome records of the kernel boot before are retired one boot early (#544 item 13): their
-//! inquiries answer `UnknownOutcome`, which item 13 already allows after retention.
+//! kernel holds it to that as far as it can: an instance asking for session ends (#710) is
+//! refused (`ENODATA`) until an epoch is reported; every instance keeps the mode of its first
+//! `SERVICE_NEXT` that is not refused, kept per instance ([`SessionEnds::fix_mode`]); and an
+//! instance that has asked `SERVICE_NEXT` in either mode may no longer report (L4). So an
+//! instance that serves sessions has taken no request, new or requeued, before the boot's epoch
+//! was reported, by itself or by an earlier instance whose report its bootstrap handed it; and
+//! an instance that reports has taken nothing before. What stays the service's to do: report
+//! right after `start_boot` succeeds and before its first `SERVICE_NEXT`, `resume` the epoch it
+//! was handed, and ask for session ends from its first `SERVICE_NEXT`. A service that never
+//! asks for session ends and never reports (v4) is held to nothing. The manifest gives the
+//! object service role to one row only (`Grant::ObjectServiceRole` is exclusive, L1), so the
+//! boot has one storage service; the per-instance mode does not depend on that check.
+//!
+//! Known limit, not closable in the kernel: an instance that dies after a durable `start_boot`
+//! but before its report leaves the next instance "absent", which calls `start_boot` again. Two
+//! `start_boot`s in one kernel boot make the first epoch (empty) the coordinator's "previous
+//! boot", so the outcome records of the kernel boot before are retired one boot early (#544
+//! item 13): their inquiries answer `UnknownOutcome`, which item 13 allows after retention. A
+//! fix is the engine's: retention that skips a boot epoch with no session, or an idempotent
+//! `start_boot_at(E)` the service can repeat with the epoch it was about to report.
 //!
 //! **Session ends (#710).** A session is a client's process instance, and its number is the
 //! instance generation the kernel attests on every v2 request of it (`V2Attestation::session`,
 //! from `live_instance_generation_for_pid` at submit). The process registry hands generations
-//! out from one counter that only rises, refuses one already handed out, never wraps (it
-//! refuses a launch when exhausted) and starts again only when the registry is cleared, at boot
-//! before any process runs: so no two instances of one kernel boot share a session number, and
-//! none is ever reused in it (`process::ProcessRegistry::insert_or_return`).
+//! out from one counter that only rises, refuses one already handed out (a caller-chosen
+//! generation below the counter included), never wraps (it refuses a launch when exhausted) and
+//! starts again only when the registry is cleared, at boot before any process runs: so no two
+//! instances of one kernel boot share a session number, and none is ever reused in it
+//! (`process::ProcessRegistry::insert_or_return`).
 //!
 //! [`SessionEnds`] holds one entry per session that had a v2 request admitted, from its first
 //! admission: live while the instance lives; at its exit (the `ObjectQueues` teardown hook, on
 //! the exit and the kill path alike) dropped if no storage-service instance taking session ends
 //! ever took a request of it (no such instance saw it), else ended. An ended entry is handed to
 //! a storage-service instance asking for session ends ([`SessionEnds::take`]) only once the
-//! request of the session in service at the exit, if any, was completed
-//! ([`SessionEnds::request_done`]) or its service instance exited; it stays the kernel's until
-//! the instance it was handed to says it is done ([`SessionEnds::done`]), and goes back to be
-//! handed out again if that instance exits first. An instance is handed each at most once.
+//! request of the session in service at the exit, if any, was completed by the instance that
+//! had it ([`SessionEnds::request_done`]) or that instance exited. An ended entry stays the
+//! kernel's while it is untaken, and while it is taken and not acknowledged: until the instance
+//! it was handed to says it is done ([`SessionEnds::done`]); if that instance exits first, it
+//! goes back to be handed out again ([`SessionEnds::holder_gone`], run for every exiting
+//! holder, so it does not depend on the instance still holding the role at teardown, L2). An
+//! instance is handed each at most once. The audit service's sessions are tracked as any
+//! client's (M3): ends exist to clean up the state a session leaves in the coordinator, and
+//! the audit service's v2 session would leave the same; the bound below keeps its kept request
+//! slot meaningful, since no admission is ever refused for want of an entry.
 //!
 //! Ordering: at the exit, the queue frees every pending request of the session (none of them is
 //! ever handed to the service), and a client has at most one request in a slot
@@ -57,25 +73,44 @@
 //! session number is never handed out again. So the end follows the session's last request,
 //! and never comes for a live session.
 //!
-//! Bound: [`SESSION_ENDS_CAPACITY`] entries in a fixed array. An entry is made only at a v2
-//! admission, and only into a free one: with none free, the first v2 request of a new session
-//! is refused like a submit the queue has no slot for (`EAGAIN`, counted as `Busy::Sessions`),
-//! so the table never overflows and nothing a client does grows it. Live entries are at most
-//! the process registry's capacity (each is a registered process that has not yet passed its
-//! teardown hook), so a full table holds at least `SESSION_ENDS_CAPACITY -
-//! PROCESS_REGISTRY_CAPACITY` ended ones, and session ends are handed out before requests. A
-//! client starting and ending sessions makes at most one session end per session the service
-//! served, which the service takes before any request; new sessions wait only while ended ones
-//! fill the table and the service has not taken them. No session end takes a request slot, so
-//! neither the clients' slots nor the audit service's kept one are touched. With a storage
-//! service that never asks for session ends (the v4 service) no entry ever ends: each is
-//! dropped at its client's exit.
+//! Bound (M2): [`SESSION_ENDS_CAPACITY`] = 2 x `PROCESS_REGISTRY_CAPACITY` (2 x 24 = 48)
+//! entries in a fixed array, and the table never fills. Back-pressure is on the service, not on
+//! clients: while any ended entry exists (untaken, waiting on a request in service, or taken
+//! and not acknowledged), an instance taking session ends is handed no request
+//! (`OBJECT_SERVICE_NEXT_HELD_BACK` when one is pending), only session ends; that is the
+//! threshold, 1. The proof, with L = live entries, S = live entries the service served, E =
+//! ended entries:
+//!
+//! - L <= 24 at all times: each live entry is a distinct registered process (one entry per
+//!   holder) that has not passed its teardown hook, and the registry holds 24.
+//! - S + E only grows when a request is handed in session-ends mode, which marks one live
+//!   session served, and that happens only while E = 0; then S + E = S <= L <= 24 after it.
+//!   Between such handings S + E never grows: an exit turns a served entry into an ended one
+//!   (S - 1, E + 1) or drops an unserved one, a finished end frees one (E - 1), and the v4
+//!   mode marks nothing served. So E <= S + E <= 24 at all times.
+//! - Entries in use = L + E <= 24 + 24 = 48 = capacity. So `admit` always finds a free entry:
+//!   no client, the audit service included, is ever refused `Busy::Sessions` (kept only as a
+//!   last resort the queue never reaches).
+//!
+//! No deadlock: an instance held back can always progress without a request: it completes the
+//! requests it has in service (`SERVICE_COMPLETE`, which also releases ends waiting on them)
+//! and finishes the ends it holds (`OBJECT_SUBOP_SESSION_END_DONE`); an end waiting on another
+//! instance's request is released when that instance completes it or exits. Delay (L5): session
+//! ends go ahead of every request, the audit service's included, so a request waits for at most
+//! the table's ended entries (E <= 24), each one end-and-acknowledge round trip of the service;
+//! a client starting and ending sessions makes at most one end per session the service served.
+//! No session end takes a request slot, so neither the clients' slots nor the audit service's
+//! kept one are touched. With a storage service that never asks for session ends (the v4
+//! service) no entry ever ends: each is dropped at its client's exit.
 
 use clean_slate_capability::PolicyRefusal;
 use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENODATA};
 use clean_slate_native_abi::storage_session::{
-    SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_SESSION_ENDS,
+    SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_HELD_BACK,
+    OBJECT_SERVICE_NEXT_SESSION_ENDS,
 };
+
+use crate::limits::PROCESS_REGISTRY_CAPACITY;
 
 use super::*;
 
@@ -107,13 +142,17 @@ pub(super) fn handle_report_boot_epoch(frame: &mut SyscallContext) {
 /// `holder`'s report of `epoch` through its role handle `raw_role`. The role check is audited
 /// and its refusal logged as every service-role use's is ([`authorize_role_for`]); a refusal
 /// past it (a zero epoch `EINVAL`, any report after the first `EEXIST`) is audited as a refused
-/// use of the role and changes nothing. The accepted report is logged once.
+/// use of the role and changes nothing; so is (L4) a report from an instance that already
+/// asked `SERVICE_NEXT`, in either mode (`EINVAL`). The accepted report is logged once.
 pub(crate) fn report_boot_epoch(holder: HolderId, raw_role: u64, epoch: u64) -> u64 {
     if let Err(error) = authorize_role_for(holder, raw_role) {
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         return error.syscall_status();
     }
-    let status = accept_boot_epoch(boot_epoch_mut(), epoch);
+    // L4: an instance that already asked `SERVICE_NEXT` (in either mode) has taken work, so
+    // it reports too late: the epoch must be known before any request reaches it.
+    let took_work = queue_mut().sessions.mode_of(holder).is_some();
+    let status = accept_boot_epoch(boot_epoch_mut(), epoch, took_work);
     if status != 0 {
         let handle = CapabilityHandle::decode(raw_role).unwrap_or(CapabilityHandle::INVALID);
         super::super::audit::record(
@@ -136,9 +175,10 @@ pub(crate) fn report_boot_epoch(holder: HolderId, raw_role: u64, epoch: u64) -> 
     0
 }
 
-/// Takes `epoch` as the boot's epoch if none was reported: 0, or the status of the refusal.
-fn accept_boot_epoch(reported: &mut Option<u64>, epoch: u64) -> u64 {
-    if epoch == 0 {
+/// Takes `epoch` as the boot's epoch if none was reported and the reporter has taken no work
+/// (`took_work`): 0, or the status of the refusal.
+fn accept_boot_epoch(reported: &mut Option<u64>, epoch: u64, took_work: bool) -> u64 {
+    if epoch == 0 || took_work {
         return SYSCALL_EINVAL;
     }
     if reported.is_some() {
@@ -168,9 +208,9 @@ pub(super) fn authorize_role_for(holder: HolderId, raw_handle: u64) -> Result<()
     result.map(|_| ())
 }
 
-/// #710: how many sessions the kernel tracks at once: twice the process registry, so a table
-/// full of every live process's session still holds as many ended ones.
-pub(super) const SESSION_ENDS_CAPACITY: usize = 2 * crate::limits::PROCESS_REGISTRY_CAPACITY;
+/// #710: how many sessions the kernel tracks at once: twice the process registry. The module
+/// documentation proves the table never fills.
+pub(super) const SESSION_ENDS_CAPACITY: usize = 2 * PROCESS_REGISTRY_CAPACITY;
 
 // The ordering argument counts one request per client: see the module documentation.
 const _: () = assert!(OBJECT_CLIENT_SLOTS == 1);
@@ -183,11 +223,12 @@ enum Phase {
     Live {
         served: bool,
     },
-    /// The client instance is gone. `after`: the request of the session in service when it
-    /// went, until the service completes it or exits. `taken_by`: the storage-service
-    /// instance it was handed to, until that instance is done with it or exits.
+    /// The client instance is gone. `after`: the request of the session that was in service
+    /// when it went, and the storage-service instance that had it, until that instance
+    /// completes it or exits. `taken_by`: the storage-service instance it was handed to, until
+    /// that instance is done with it or exits.
     Ended {
-        after: Option<u64>,
+        after: Option<(u64, HolderId)>,
         taken_by: Option<HolderId>,
     },
 }
@@ -210,32 +251,43 @@ impl Entry {
 /// #710: the sessions the storage service is told the end of (module documentation).
 pub(super) struct SessionEnds {
     entries: [Entry; SESSION_ENDS_CAPACITY],
-    /// The storage-service instance that last asked `SERVICE_NEXT`, and whether it asked for
-    /// session ends: the mode it chose at its first successful call, which it keeps for its
-    /// life ([`Self::fix_mode`]).
-    mode: Option<(HolderId, bool)>,
+    /// Each storage-service instance that asked `SERVICE_NEXT`, with the mode it chose at its
+    /// first call that was not refused (whether it takes session ends), kept until it exits
+    /// ([`Self::fix_mode`]). Keyed per instance, so the rule holds whatever the number of role
+    /// holders; an instance is a live process, so there are at most as many as the registry.
+    modes: [Option<(HolderId, bool)>; PROCESS_REGISTRY_CAPACITY],
 }
 
 impl SessionEnds {
     pub(super) const fn new() -> Self {
         Self {
             entries: [Entry::FREE; SESSION_ENDS_CAPACITY],
-            mode: None,
+            modes: [None; PROCESS_REGISTRY_CAPACITY],
         }
     }
 
+    /// The mode `service` chose, if it asked `SERVICE_NEXT` and was not refused.
+    pub(super) fn mode_of(&self, service: HolderId) -> Option<bool> {
+        self.modes
+            .iter()
+            .flatten()
+            .find(|(holder, _)| *holder == service)
+            .map(|(_, mode)| *mode)
+    }
+
     /// `service` asks `SERVICE_NEXT` taking session ends or not: whether that is the mode it
-    /// chose at its first call. A new instance chooses afresh; an instance never switches, so
-    /// one that serves sessions was handed nothing before it first asked for session ends,
-    /// which needs a boot epoch ([`service_next_for`]).
+    /// chose at its first call. A new instance chooses; an instance never switches, so one
+    /// that serves sessions was handed nothing before it first asked for session ends, which
+    /// needs a boot epoch ([`service_next_for`]).
     fn fix_mode(&mut self, service: HolderId, takes_session_ends: bool) -> bool {
-        match self.mode {
-            Some((holder, mode)) if holder == service => mode == takes_session_ends,
-            _ => {
-                self.mode = Some((service, takes_session_ends));
-                true
-            }
+        if let Some(mode) = self.mode_of(service) {
+            return mode == takes_session_ends;
         }
+        let Some(free) = self.modes.iter_mut().find(|mode| mode.is_none()) else {
+            return false;
+        };
+        *free = Some((service, takes_session_ends));
+        true
     }
 
     fn live(&mut self, holder: HolderId) -> Option<&mut Entry> {
@@ -244,9 +296,18 @@ impl SessionEnds {
             .find(|entry| matches!(entry.phase, Phase::Live { .. }) && entry.holder == holder)
     }
 
+    /// Whether any session has ended and the storage service is not done with it: while one
+    /// has, an instance taking session ends is handed no request (module documentation).
+    fn any_ended(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| matches!(entry.phase, Phase::Ended { .. }))
+    }
+
     /// A v2 request of `holder`'s session `session` is being admitted: whether the session has
-    /// an entry, made now in a free one if it had none. `false` (no entry free) refuses the
-    /// admission. Session 0 (a caller with no registered instance) is never tracked.
+    /// an entry, made now in a free one if it had none. `false` (no entry free; the module
+    /// documentation proves it never happens) refuses the admission. Session 0 (a caller with
+    /// no registered instance) is never tracked.
     pub(super) fn admit(&mut self, holder: HolderId, session: u64) -> bool {
         if session == 0 {
             return true;
@@ -279,10 +340,14 @@ impl SessionEnds {
         }
     }
 
-    /// `holder` is exiting, with request `in_service` of it in service, if any: its session
-    /// ends, or is forgotten if no instance asking for session ends took a request of it.
-    /// Whether an end is ready to hand out now.
-    pub(super) fn holder_exit(&mut self, holder: HolderId, in_service: Option<u64>) -> bool {
+    /// `holder` is exiting, with request `in_service` of it in service (and the instance that
+    /// has it), if any: its session ends, or is forgotten if no instance asking for session
+    /// ends took a request of it. Whether an end is ready to hand out now.
+    pub(super) fn holder_exit(
+        &mut self,
+        holder: HolderId,
+        in_service: Option<(u64, HolderId)>,
+    ) -> bool {
         let Some(entry) = self.live(holder) else {
             return false;
         };
@@ -303,27 +368,36 @@ impl SessionEnds {
     pub(super) fn request_done(&mut self, request_id: u64) {
         for entry in &mut self.entries {
             if let Phase::Ended { after, .. } = &mut entry.phase {
-                if *after == Some(request_id) {
+                if after.is_some_and(|(waited, _)| waited == request_id) {
                     *after = None;
                 }
             }
         }
     }
 
-    /// The storage-service instance `service` is exiting: the requests it had in service went
-    /// with it, and the session ends it held go back to be handed out again.
-    pub(super) fn service_exit(&mut self, service: HolderId) {
-        if self.mode.is_some_and(|(holder, _)| holder == service) {
-            self.mode = None;
-        }
-        for entry in &mut self.entries {
-            if let Phase::Ended { after, taken_by } = &mut entry.phase {
-                *after = None;
-                if *taken_by == Some(service) {
-                    *taken_by = None;
-                }
+    /// `holder` is exiting, whatever it holds or held (L2: not gated on the role, which a path
+    /// may have revoked first): the requests it had in service went with it, the session ends
+    /// it was handed and never finished go back to be handed out again, and its mode is
+    /// forgotten. Whether an end is ready to hand out now.
+    pub(super) fn holder_gone(&mut self, holder: HolderId) -> bool {
+        for mode in &mut self.modes {
+            if mode.is_some_and(|(service, _)| service == holder) {
+                *mode = None;
             }
         }
+        let mut ready = false;
+        for entry in &mut self.entries {
+            if let Phase::Ended { after, taken_by } = &mut entry.phase {
+                if after.is_some_and(|(_, server)| server == holder) {
+                    *after = None;
+                }
+                if *taken_by == Some(holder) {
+                    *taken_by = None;
+                }
+                ready |= after.is_none() && taken_by.is_none();
+            }
+        }
+        ready
     }
 
     /// A session end ready for `service`, now handed to it: ended, waiting for no request, and
@@ -388,6 +462,15 @@ impl SessionEnds {
             .filter(|entry| entry.phase != Phase::Free)
             .count()
     }
+
+    /// Ended entries, handed out or not.
+    #[cfg(test)]
+    pub(super) fn ended(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| matches!(entry.phase, Phase::Ended { .. }))
+            .count()
+    }
 }
 
 /// What `OBJECT_SUBOP_SERVICE_NEXT` hands the storage service.
@@ -396,15 +479,20 @@ impl SessionEnds {
 pub(super) enum ServiceNext {
     Request(ObjectServiceRequest, Option<StagedBytes>),
     SessionEnd(SessionEnd),
+    /// A request is pending, but the instance takes session ends and a session has ended that
+    /// the service is not done with: it must finish its ends (and the requests it has in
+    /// service) first (module documentation, the bound).
+    HeldBack,
 }
 
 /// What `OBJECT_SUBOP_SERVICE_NEXT` hands `service`, asking with `r9` = `flags`: with 0 the
-/// next request; with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] a session end ready for it before
-/// any request, and only once a boot epoch was reported (`ENODATA` before: the module
-/// documentation); any other value `EINVAL`. An instance keeps the mode of its first call
+/// next request; with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] a session end ready for it first,
+/// and a request only while no session has ended that the service is not done with
+/// ([`ServiceNext::HeldBack`] if one is pending then), and only once a boot epoch was reported
+/// (`ENODATA` before); any other value `EINVAL`. An instance keeps the mode of its first call
 /// that passed those checks: a call in the other mode is `EINVAL`, so an instance asking for
-/// session ends was handed no request, requeued or new, before the boot had an epoch.
-/// `None` when there is nothing to hand.
+/// session ends was handed no request, requeued or new, before the boot had an epoch. `None`
+/// when there is nothing to hand.
 pub(super) fn service_next_for(service: HolderId, flags: u64) -> Result<Option<ServiceNext>, u64> {
     let takes_session_ends = match flags {
         0 => false,
@@ -414,17 +502,64 @@ pub(super) fn service_next_for(service: HolderId, flags: u64) -> Result<Option<S
     if takes_session_ends && reported_storage_boot_epoch().is_none() {
         return Err(STATUS_ENODATA);
     }
-    if !queue_mut().sessions.fix_mode(service, takes_session_ends) {
+    let queue = queue_mut();
+    if !queue.sessions.fix_mode(service, takes_session_ends) {
         return Err(SYSCALL_EINVAL);
     }
     if takes_session_ends {
-        if let Some(end) = queue_mut().sessions.take(service) {
+        if let Some(end) = queue.sessions.take(service) {
             return Ok(Some(ServiceNext::SessionEnd(end)));
         }
+        if queue.sessions.any_ended() {
+            let pending = queue
+                .slots
+                .iter()
+                .any(|slot| slot.state == SlotState::Pending);
+            return Ok(pending.then_some(ServiceNext::HeldBack));
+        }
     }
-    Ok(queue_mut()
-        .next_request(takes_session_ends)
+    Ok(queue
+        .next_request(takes_session_ends, service)
         .map(|(request, staged)| ServiceNext::Request(request, staged)))
+}
+
+/// Hands `service` its next work for `OBJECT_SUBOP_SERVICE_NEXT` (`flags` = `r9`; `out` the
+/// frame, already checked writable; `staging`, `staging_len` the staging area): `Some` with
+/// what the call returns, `None` when there is nothing to hand. A request whose staged input or
+/// frame cannot be written goes back to pending (L3), so it is never stranded in service; a
+/// session end whose frame cannot be written goes back too ([`hand_session_end`]).
+pub(super) fn serve_next(
+    service: HolderId,
+    flags: u64,
+    out: u64,
+    staging: u64,
+    staging_len: u64,
+) -> Option<u64> {
+    let next = match service_next_for(service, flags) {
+        Ok(next) => next?,
+        Err(status) => return Some(status),
+    };
+    let (request, staged) = match next {
+        ServiceNext::SessionEnd(end) => return Some(hand_session_end(service, out, end)),
+        ServiceNext::HeldBack => return Some(OBJECT_SERVICE_NEXT_HELD_BACK),
+        ServiceNext::Request(request, staged) => (request, staged),
+    };
+    // #537: a v2 request's input is copied in, before any completion is written.
+    let staged_write =
+        staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
+    if let Some(staged) = staged_write {
+        if copy_buffer_to_staging(staged, staging, staging_len).is_err() {
+            queue_mut().return_to_pending(request.request_id);
+            return Some(SYSCALL_EINVAL);
+        }
+    }
+    match copy_to_user(out, &request.encode()) {
+        Ok(()) => Some(1),
+        Err(_) => {
+            queue_mut().return_to_pending(request.request_id);
+            Some(SYSCALL_EINVAL)
+        }
+    }
 }
 
 /// Writes the session end `end` into `service`'s frame at `out`: what `SERVICE_NEXT` returns.
@@ -720,7 +855,7 @@ mod tests {
         let mut table = SessionEnds::new();
         assert!(!table.holder_exit(CLIENT_A, None), "never used v2");
         assert!(table.admit(CLIENT_A, 5));
-        assert!(!table.holder_exit(CLIENT_A, Some(3)));
+        assert!(!table.holder_exit(CLIENT_A, Some((3, SVC_A))));
         assert_eq!(table.take(SVC_A), None);
         assert_eq!(table.occupied(), 0);
         // Session 0 (no registered instance) is never tracked.
@@ -737,7 +872,7 @@ mod tests {
     fn a_session_end_waits_for_the_request_in_service() {
         let mut table = SessionEnds::new();
         served(&mut table, CLIENT_A, 5);
-        assert!(!table.holder_exit(CLIENT_A, Some(40)));
+        assert!(!table.holder_exit(CLIENT_A, Some((40, SVC_A))));
         assert_eq!(table.take(SVC_A), None);
         table.request_done(41);
         table.request_done(0);
@@ -756,25 +891,26 @@ mod tests {
         served(&mut table, CLIENT_A, 5);
         served(&mut table, HolderId(83), 6);
         assert!(table.holder_exit(CLIENT_A, None));
-        assert!(!table.holder_exit(HolderId(83), Some(12)));
+        assert!(!table.holder_exit(HolderId(83), Some((12, SVC_A))));
         assert_eq!(table.take(SVC_A), Some(end(CLIENT_A, 5)));
-        table.service_exit(SVC_A);
+        table.holder_gone(SVC_A);
         assert!(!table.done(SVC_A, 5));
         let mut handed = [table.take(SVC_B), table.take(SVC_B)];
         handed.sort_by_key(|end| end.map(|end| end.session));
         assert_eq!(handed, [Some(end(CLIENT_A, 5)), Some(end(HolderId(83), 6))]);
         assert_eq!(table.take(SVC_B), None);
         // Another instance's exit gives back nothing of B's.
-        table.service_exit(SVC_A);
+        table.holder_gone(SVC_A);
         assert_eq!(table.take(SVC_B), None);
         assert!(table.done(SVC_B, 5) && table.done(SVC_B, 6));
         assert_eq!(table.occupied(), 0);
     }
 
-    /// #710: the bound. Sessions starting and ending without end are never more than the
-    /// table: with every entry in use, the first request of a new session is refused while a
-    /// live session's are not; the service taking and finishing ends frees entries; a storm
-    /// of many sessions with the service keeping up never comes near the bound.
+    /// #710: the table on its own, past the state the queue can reach (the module
+    /// documentation proves the queue never fills it; the queue-level test is
+    /// `a_service_that_never_finishes_its_ends_is_held_back_and_no_client_is_refused`): the
+    /// table never overflows, the last-resort refusal of a new session never touches a live
+    /// one, finished ends free entries, and a storm with the service keeping up stays small.
     #[test]
     fn the_session_table_is_bounded_under_a_start_and_end_storm() {
         let mut table = SessionEnds::new();
@@ -840,6 +976,12 @@ mod tests {
             Ok(Some(ServiceNext::SessionEnd(handed))) => assert_eq!(handed, end(CLIENT_A, 5)),
             _ => panic!("the session end first"),
         }
+        // The request waits until the service is done with the end it holds.
+        assert!(matches!(
+            service_next_for(HolderId(SERVICE), OBJECT_SERVICE_NEXT_SESSION_ENDS),
+            Ok(Some(ServiceNext::HeldBack))
+        ));
+        assert!(queue_mut().sessions.done(HolderId(SERVICE), 5));
         match service_next_for(HolderId(SERVICE), OBJECT_SERVICE_NEXT_SESSION_ENDS) {
             Ok(Some(ServiceNext::Request(request, _))) => assert_eq!(request.op, OBJECT_OP_READ),
             _ => panic!("then the request"),
@@ -848,15 +990,20 @@ mod tests {
             service_next_for(HolderId(SERVICE), OBJECT_SERVICE_NEXT_SESSION_ENDS),
             Ok(None)
         ));
-        // Given back, it goes to a caller asking with 0 never (another instance: this one
-        // keeps its mode).
-        queue_mut().sessions.give_back(HolderId(SERVICE), 5);
-        queue_mut().sessions.service_exit(HolderId(SERVICE));
-        queue_mut().sessions.give_back(HolderId(SERVICE), 5);
+        // Another end, given back, goes to a caller asking with 0 never (another instance:
+        // this one keeps its mode).
+        queue_mut().sessions.admit(CLIENT_A, 6);
+        queue_mut().sessions.served(CLIENT_A, 6);
+        queue_mut().sessions.holder_exit(CLIENT_A, None);
+        assert_eq!(
+            queue_mut().sessions.take(HolderId(SERVICE)),
+            Some(end(CLIENT_A, 6))
+        );
+        queue_mut().sessions.give_back(HolderId(SERVICE), 6);
         assert!(matches!(service_next_for(HolderId(RESTARTED), 0), Ok(None)));
         assert_eq!(
             queue_mut().sessions.take(HolderId(SERVICE)),
-            Some(end(CLIENT_A, 5))
+            Some(end(CLIENT_A, 6))
         );
     }
 
@@ -916,7 +1063,7 @@ mod tests {
             .next()
             .unwrap();
         let role_check = body.find("authorize_service_role(frame.rsi)").unwrap();
-        let next = body.find("session::service_next_for(").unwrap();
+        let next = body.find("session::serve_next(holder, frame.r9").unwrap();
         assert!(role_check < next);
         let mut frame = frame(OBJECT_SUBOP_SESSION_END_DONE, service, 5, 0);
         handle_syscall(&mut frame);
@@ -961,7 +1108,7 @@ mod tests {
         ));
 
         // The next instance (handed the epoch) asks for session ends at once.
-        queue_mut().sessions.service_exit(HolderId(SERVICE));
+        queue_mut().sessions.holder_gone(HolderId(SERVICE));
         let second = queue_mut()
             .submit(HolderId(85), OBJECT_OP_READ, 0x5100_0000, 0, &[])
             .unwrap();
@@ -971,7 +1118,7 @@ mod tests {
         }
 
         // A v4 instance never asks: served whatever the epoch; it cannot switch either.
-        queue_mut().sessions.service_exit(HolderId(RESTARTED));
+        queue_mut().sessions.holder_gone(HolderId(RESTARTED));
         queue_mut().reclaim_for_holder(HolderId(84));
         queue_mut().reclaim_for_holder(HolderId(85));
         let third = queue_mut()
@@ -1001,5 +1148,177 @@ mod tests {
             }
             _ => panic!("served"),
         }
+    }
+
+    /// An address no user pointer can have: a copy to it fails before any page walk.
+    const UNWRITABLE: u64 = 0xFFFF_8000_0000_0000;
+
+    /// M1: the `r9` wiring of `SERVICE_NEXT`, through `serve_next`, what the handler runs once
+    /// it has checked the frame pointer and the role (the handler itself cannot run on the host:
+    /// checking a user pointer walks the page tables, which reads `CR3`, a privileged
+    /// instruction there; `handle_service_next_checks_then_serves` pins its order). `r9` = 2 is
+    /// refused, `r9` = 1 before an epoch is `ENODATA`, and neither hands anything.
+    #[test]
+    fn serve_next_reads_r9_as_the_mode() {
+        let request_id = queue_mut()
+            .submit(HolderId(84), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        let pending = || {
+            queue_mut()
+                .slots
+                .iter()
+                .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
+        };
+        assert_eq!(
+            serve_next(HolderId(SERVICE), 2, UNWRITABLE, 0, 0),
+            Some(SYSCALL_EINVAL)
+        );
+        assert_eq!(
+            serve_next(
+                HolderId(SERVICE),
+                OBJECT_SERVICE_NEXT_SESSION_ENDS,
+                UNWRITABLE,
+                0,
+                0
+            ),
+            Some(STATUS_ENODATA)
+        );
+        assert!(pending(), "nothing handed");
+        assert_eq!(queue_mut().sessions.mode_of(HolderId(SERVICE)), None);
+    }
+
+    /// M1, L3: a request whose frame cannot be written goes back to pending, so it is handed
+    /// again and never stranded in service; a session end whose frame cannot be written goes
+    /// back too, to be handed again (to the same instance: it never saw it).
+    #[test]
+    fn what_serve_next_cannot_write_goes_back() {
+        let service = role(SERVICE);
+        assert_eq!(report_boot_epoch(HolderId(SERVICE), service, 3), 0);
+        let request_id = queue_mut()
+            .submit(HolderId(84), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        let ends = OBJECT_SERVICE_NEXT_SESSION_ENDS;
+        assert_eq!(
+            serve_next(HolderId(SERVICE), ends, UNWRITABLE, 0, 0),
+            Some(SYSCALL_EINVAL)
+        );
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending));
+        match service_next_for(HolderId(SERVICE), ends) {
+            Ok(Some(ServiceNext::Request(request, _))) => {
+                assert_eq!(request.request_id, request_id)
+            }
+            _ => panic!("handed again"),
+        }
+        queue_mut().reclaim_for_holder(HolderId(84));
+
+        queue_mut().sessions.admit(CLIENT_A, 5);
+        queue_mut().sessions.served(CLIENT_A, 5);
+        queue_mut().sessions.holder_exit(CLIENT_A, None);
+        assert_eq!(
+            serve_next(HolderId(SERVICE), ends, UNWRITABLE, 0, 0),
+            Some(SYSCALL_EINVAL)
+        );
+        assert_eq!(
+            queue_mut().sessions.take(HolderId(SERVICE)),
+            Some(end(CLIENT_A, 5)),
+            "given back"
+        );
+    }
+
+    /// M1: `handle_service_next` checks the frame pointer and the role before it serves, and
+    /// serves through `serve_next` with the caller's `r9`, frame and staging area; with
+    /// nothing to hand it ends on a stop notice or blocks.
+    #[test]
+    fn handle_service_next_checks_then_serves() {
+        let code = include_str!("object.rs");
+        let body = code
+            .split("fn handle_service_next(")
+            .nth(1)
+            .unwrap()
+            .split("fn stop_requested_for(")
+            .next()
+            .unwrap();
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let pointer = at("validate_user_writable_pointer_range(frame.rdx");
+        let role = at("authorize_service_role(frame.rsi)");
+        let serve = at("session::serve_next(holder, frame.r9, frame.rdx, frame.r10, frame.r8)");
+        assert!(pointer < role && role < serve);
+        assert_eq!(
+            body.matches("queue_mut()").count(),
+            0,
+            "it serves only through serve_next"
+        );
+    }
+
+    /// M1: `handle_service_complete` checks the role, then tells the session ends the request
+    /// is done, then checks the completion: so a completion the checks refuse still counts.
+    /// (`a_completion_through_the_handler_releases_a_killed_clients_end` drives it.)
+    #[test]
+    fn handle_service_complete_counts_the_completion_before_its_checks() {
+        let code = include_str!("object.rs");
+        let body = code
+            .split("fn handle_service_complete(")
+            .nth(1)
+            .unwrap()
+            .split("fn handle_record_access(")
+            .next()
+            .unwrap();
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        let role = at("authorize_service_role(frame.rsi)");
+        let done = at("queue_mut().sessions.request_done(request_id);");
+        let length = at("usize::try_from(frame.r9)");
+        assert!(role < done && done < length);
+    }
+
+    /// L1: the mode is kept per instance. With two role holders (which the manifest no longer
+    /// allows), one serving requests before any epoch cannot later switch to session ends
+    /// because the other chose a mode in between.
+    #[test]
+    fn each_instance_keeps_its_own_mode() {
+        let ends = OBJECT_SERVICE_NEXT_SESSION_ENDS;
+        let (a, b) = (HolderId(SERVICE), HolderId(RESTARTED));
+        assert!(matches!(service_next_for(a, 0), Ok(None)));
+        let service = role(RESTARTED);
+        assert_eq!(report_boot_epoch(b, service, 3), 0);
+        assert!(matches!(service_next_for(b, ends), Ok(None)));
+        assert!(matches!(service_next_for(a, ends), Err(SYSCALL_EINVAL)));
+        assert!(matches!(service_next_for(b, 0), Err(SYSCALL_EINVAL)));
+        assert_eq!(queue_mut().sessions.mode_of(a), Some(false));
+        assert_eq!(queue_mut().sessions.mode_of(b), Some(true));
+        // An instance's exit forgets its mode only.
+        queue_mut().sessions.holder_gone(a);
+        assert_eq!(queue_mut().sessions.mode_of(a), None);
+        assert_eq!(queue_mut().sessions.mode_of(b), Some(true));
+    }
+
+    /// L4: an instance that asked `SERVICE_NEXT` (in either mode) has taken work and can no
+    /// longer report an epoch: refused and audited, nothing kept. A refused `SERVICE_NEXT`
+    /// (`ENODATA`) fixes no mode, so the instance can still report, then serve sessions. The
+    /// v4 service never reports, and is served (`the_v4_path_needs_no_boot_epoch`).
+    #[test]
+    fn an_instance_that_took_work_cannot_report_an_epoch() {
+        let ends = OBJECT_SERVICE_NEXT_SESSION_ENDS;
+        let late = role(SERVICE);
+        assert!(matches!(service_next_for(HolderId(SERVICE), 0), Ok(None)));
+        assert_eq!(
+            report_boot_epoch(HolderId(SERVICE), late, 3),
+            SYSCALL_EINVAL
+        );
+        assert_eq!(refused_reports(SERVICE), 1);
+        assert_eq!(reported_storage_boot_epoch(), None);
+
+        let first = role(RESTARTED);
+        assert!(matches!(
+            service_next_for(HolderId(RESTARTED), ends),
+            Err(STATUS_ENODATA)
+        ));
+        assert_eq!(report_boot_epoch(HolderId(RESTARTED), first, 4), 0);
+        assert!(matches!(
+            service_next_for(HolderId(RESTARTED), ends),
+            Ok(None)
+        ));
     }
 }

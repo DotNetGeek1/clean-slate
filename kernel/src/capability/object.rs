@@ -124,6 +124,8 @@ struct ObjectRequestSlot {
     app_reported: bool,
     /// #623: the storage service reported lost repeats with this request; it may not again.
     lost_reported: bool,
+    /// #710: the storage-service instance that took it, while it is in service.
+    server: HolderId,
 }
 
 /// What an `OPEN_FOLDER` request mints from (#509): the caller's capability it came through
@@ -224,6 +226,7 @@ impl ObjectRequestSlot {
             hand_over: None,
             app_reported: false,
             lost_reported: false,
+            server: HolderId(0),
         }
     }
 }
@@ -917,21 +920,23 @@ impl ObjectRequestQueue {
     /// bytes move through: what the storage service is handed asking for requests only.
     #[cfg(test)]
     pub fn service_next_staged(&mut self) -> Option<(ObjectServiceRequest, Option<StagedBytes>)> {
-        self.next_request(false)
+        self.next_request(false, HolderId(0))
     }
 
-    /// The next pending request, now in service. `takes_session_ends` (#710): the storage
-    /// service asking takes session ends, so a v2 request's session is one whose end it is
-    /// told ([`session::SessionEnds::served`]).
+    /// The next pending request, now in service with `server`. `takes_session_ends` (#710):
+    /// the storage service asking takes session ends, so a v2 request's session is one whose
+    /// end it is told ([`session::SessionEnds::served`]).
     fn next_request(
         &mut self,
         takes_session_ends: bool,
+        server: HolderId,
     ) -> Option<(ObjectServiceRequest, Option<StagedBytes>)> {
         let index = self
             .slots
             .iter()
             .position(|slot| slot.state == SlotState::Pending)?;
         self.slots[index].state = SlotState::InService;
+        self.slots[index].server = server;
         let slot = &self.slots[index];
         if takes_session_ends && slot.op == OBJECT_OP_V2_REQUEST {
             let attested = &slot.payload[V2_HEADER_BYTES..V2_FRAME_PAYLOAD_BYTES];
@@ -1001,7 +1006,8 @@ impl ObjectRequestQueue {
 
     /// #710: `holder` is exiting, so its v2 session ends ([`session::SessionEnds::holder_exit`])
     /// after the v2 request of it the storage service has in service, if any, which is
-    /// reclaimed here with the rest.
+    /// reclaimed here with the rest; and whatever it held as a storage-service instance goes
+    /// back ([`session::SessionEnds::holder_gone`]), whether or not it still holds the role.
     pub fn reclaim_for_holder_releasing(
         &mut self,
         holder: HolderId,
@@ -1015,8 +1021,9 @@ impl ObjectRequestQueue {
                     && slot.client == holder
                     && slot.op == OBJECT_OP_V2_REQUEST
             })
-            .map(|slot| slot.request_id);
-        if self.sessions.holder_exit(holder, in_service) {
+            .map(|slot| (slot.request_id, slot.server));
+        let ended = self.sessions.holder_exit(holder, in_service);
+        if self.sessions.holder_gone(holder) || ended {
             wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         }
         let mut reclaimed = 0usize;
@@ -1839,8 +1846,6 @@ pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
         return;
     }
     let requeued = queue_mut().requeue_in_service();
-    // #710: the session ends it held go back, and none waits on a request it had.
-    queue_mut().sessions.service_exit(holder);
     if requeued > 0 {
         flush_submit_lines();
         kernel_log_fmt(format_args!(
@@ -3121,34 +3126,11 @@ fn handle_service_next(frame: &mut SyscallContext) {
         frame.rax = error.syscall_status();
         return;
     }
-    // #710: `r9` says whether it takes session ends too (`session::service_next_for`).
-    let next = match session::service_next_for(holder, frame.r9) {
-        Ok(next) => next,
-        Err(status) => {
-            frame.rax = status;
-            return;
-        }
-    };
-    match next {
-        Some(session::ServiceNext::SessionEnd(end)) => {
-            frame.rax = session::hand_session_end(holder, frame.rdx, end);
-        }
-        Some(session::ServiceNext::Request(request, staged)) => {
-            // #537: a v2 request's input is copied in, before any completion is written.
-            let staged_write =
-                staged.filter(|_| matches!(request.op, OBJECT_OP_WRITE_AT | OBJECT_OP_V2_REQUEST));
-            if let Some(staged) = staged_write {
-                if copy_buffer_to_staging(staged, frame.r10, frame.r8).is_err() {
-                    queue_mut().return_to_pending(request.request_id);
-                    frame.rax = SYSCALL_EINVAL;
-                    return;
-                }
-            }
-            frame.rax = match copy_to_user(frame.rdx, &request.encode()) {
-                Ok(()) => 1,
-                Err(_) => SYSCALL_EINVAL,
-            };
-        }
+    // #710: `r9` says whether it takes session ends too; the frame (`rdx`, checked above)
+    // and the staging area (`r10`, `r8`) are written by `session::serve_next`, which gives
+    // back what it could not write.
+    match session::serve_next(holder, frame.r9, frame.rdx, frame.r10, frame.r8) {
+        Some(rax) => frame.rax = rax,
         // #374: with nothing queued, a stop notice ends the wait: `0` tells the service to
         // finish and exit. Requests still queued are served first.
         None if stop_requested_for(holder) => frame.rax = 0,

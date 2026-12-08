@@ -1785,6 +1785,7 @@ mod tests {
             super::session::ServiceNext::Request(request, _) => {
                 panic!("request {} where a session end was due", request.request_id)
             }
+            super::session::ServiceNext::HeldBack => panic!("held back where an end was due"),
         }
     }
 
@@ -1934,6 +1935,7 @@ mod tests {
         let old_role = session_service();
         let mut frames = test_frames(64);
         let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let (other_id, other_root) = allocate_for_test(OTHER, PAGE, &mut frames);
         let request_id = bind_and_queue(
             HolderId(CLIENT),
             &create_file(1, 4, 0),
@@ -1943,11 +1945,6 @@ mod tests {
         );
         assert_eq!(handed_request(SESSION_SERVICE), request_id);
         assert_eq!(service_completes(request_id, &completion(1)), 0);
-        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
-        assert_eq!(handed_end(SESSION_SERVICE), Some((CLIENT, 3)));
-        release(id, &mut frames);
-
-        let (id, root) = allocate_for_test(OTHER, PAGE, &mut frames);
         let in_service = bind_and_queue(
             HolderId(OTHER),
             &create_file(1, 4, 0),
@@ -1957,18 +1954,26 @@ mod tests {
                 ..attestation(64)
             },
             0,
-            root.encode(),
+            other_root.encode(),
         );
         assert_eq!(handed_request(SESSION_SERVICE), in_service);
+        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
         super::reclaim_object_requests_for_holder(HolderId(OTHER));
         release(id, &mut frames);
-        assert!(next_for(SESSION_SERVICE).is_none());
+        release(other_id, &mut frames);
+        assert_eq!(handed_end(SESSION_SERVICE), Some((CLIENT, 3)));
+        assert!(
+            next_for(SESSION_SERVICE).is_none(),
+            "OTHER's waits on its request"
+        );
 
-        // The service dies: the teardown hook of the role's holder, then its role goes.
-        super::recover_object_queue_for_service_holder_exit(HolderId(SESSION_SERVICE));
+        // L2: the service loses its role before its teardown hook runs (so the role-gated
+        // recovery does nothing); the hook still gives back what it held and forgets its wait.
         revoke_for_resource(ResourceRef::object(
             clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID,
         ));
+        super::recover_object_queue_for_service_holder_exit(HolderId(SESSION_SERVICE));
+        super::reclaim_object_requests_for_holder(HolderId(SESSION_SERVICE));
         assert_ne!(
             super::session::session_end_done(HolderId(SESSION_SERVICE), old_role, 3),
             0
@@ -1992,15 +1997,19 @@ mod tests {
         assert_eq!(queue_mut().sessions.occupied(), 0);
     }
 
-    /// #710: the bound, through the queue. A live session, then sessions whose clients were
-    /// killed with a request in service, fill every session-end entry. Then the first v2
-    /// request of a new session is refused as a busy queue's is (`EAGAIN`), counted, holding
-    /// no slot, while the live session's next request goes. Once the service completes those
-    /// requests it is handed the session ends ahead of any request, and with them finished the
-    /// new session gets in. No session end ever held a request slot.
+    /// #710 M2, the bound through the queue, against a storage service that takes session ends
+    /// and never says it is done with any. The worst case the module documentation proves:
+    /// 24 sessions served while none had ended, all ending at once (24 ended entries, all
+    /// taken and never finished), then 24 new live sessions, the audit service's among them.
+    /// No admission is ever refused for want of an entry (`Busy::Sessions` stays 0), the table
+    /// never holds more than 48; requests are held back (`HeldBack`), never handed, while
+    /// ends are outstanding. Then a start-and-end storm of 500 sessions changes none of that.
+    /// Finishing the ends, which needs no request, lets requests flow again; a restart in
+    /// between re-hands the ends to the next instance, which is held back the same way.
     #[test]
-    fn the_session_bound_holds_through_the_queue() {
-        let role = session_service();
+    fn a_service_that_never_finishes_its_ends_is_held_back_and_no_client_is_refused() {
+        use crate::limits::PROCESS_REGISTRY_CAPACITY as PROCESSES;
+        session_service();
         let buffer = SharedBufferId::new(1, 1).unwrap();
         let submit = |holder: u64, sequence: u64| {
             queue_mut().submit_v2(
@@ -2015,71 +2024,165 @@ mod tests {
                 buffer,
             )
         };
-        // The service refuses a request of the live session; its client polls the refusal.
+        // The service refuses the request; its client polls the refusal and lives on.
         let refuse_and_poll = |holder: u64, request_id: u64| {
             queue_mut().fail_v2(request_id, 1);
             assert!(queue_mut()
                 .poll(HolderId(holder), request_id, &mut [])
                 .is_err());
         };
-        let live = 3000;
-        let request_id = submit(live, 1).unwrap();
-        assert_eq!(handed_request(SESSION_SERVICE), request_id);
-        refuse_and_poll(live, request_id);
-        let capacity = super::session::SESSION_ENDS_CAPACITY as u64;
-        let mut in_service = std::vec::Vec::new();
-        for holder in 4000..4000 + capacity - 1 {
+        let held_back = |service: u64| {
+            matches!(
+                next_for(service),
+                Some(super::session::ServiceNext::HeldBack)
+            )
+        };
+        let busy = || queue_mut().busy_count(Busy::Sessions);
+        let table = || queue_mut().sessions.occupied();
+
+        // 24 sessions served while none has ended, all alive.
+        let first = 3000;
+        for holder in first..first + PROCESSES as u64 {
             let request_id = submit(holder, 1).unwrap();
             assert_eq!(handed_request(SESSION_SERVICE), request_id);
+            refuse_and_poll(holder, request_id);
+        }
+        // All 24 end at once; the service takes every end and finishes none.
+        for holder in first..first + PROCESSES as u64 {
             queue_mut().reclaim_for_holder(HolderId(holder));
-            in_service.push(request_id);
         }
-        assert_eq!(queue_mut().sessions.occupied(), capacity as usize);
-        assert_eq!(occupied(), 0, "no session end holds a slot");
+        let mut held = std::vec::Vec::new();
+        while let Some(end) = handed_end(SESSION_SERVICE) {
+            held.push(end.1);
+        }
+        assert_eq!(held.len(), PROCESSES);
+        // The worst moment: 23 new live sessions and the audit service's, whose first v2
+        // request comes through its kept slot: every one admitted, the table exactly full.
+        let mut live = std::vec::Vec::new();
+        for holder in 6000..6000 + PROCESSES as u64 - 1 {
+            assert!(queue_mut().sessions.admit(HolderId(holder), holder));
+            live.push(holder);
+        }
+        let audit = 7000;
+        queue_mut().set_audit_service(HolderId(audit));
+        let audit_request = submit(audit, 1).unwrap();
+        assert_eq!(table(), super::session::SESSION_ENDS_CAPACITY);
+        assert_eq!(busy(), 0, "no client was refused");
+        // The audit service's request waits behind the ends, like every request.
+        assert!(held_back(SESSION_SERVICE));
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == audit_request && slot.state == SlotState::Pending));
+        for holder in live.drain(..) {
+            queue_mut().reclaim_for_holder(HolderId(holder));
+        }
+        queue_mut().reclaim_for_holder(HolderId(audit));
 
-        let busy = queue_mut().busy_count(Busy::Sessions);
-        assert_eq!(submit(5000, 1), Err(SyscallQueueError::QueueFull));
-        assert_eq!(submit(5001, 1), Err(SyscallQueueError::QueueFull));
-        assert_eq!(queue_mut().busy_count(Busy::Sessions), busy + 2);
-        assert_eq!(occupied(), 0, "a refused session takes no slot");
-        let request_id = submit(live, 2).unwrap();
-        assert_eq!(
-            handed_request(SESSION_SERVICE),
-            request_id,
-            "no end is ready"
+        // A start-and-end storm against the service that still finishes nothing.
+        for holder in 10_000..10_500u64 {
+            assert!(submit(holder, 1).is_ok());
+            assert!(held_back(SESSION_SERVICE));
+            queue_mut().reclaim_for_holder(HolderId(holder));
+            assert!(table() <= super::session::SESSION_ENDS_CAPACITY);
+        }
+        assert_eq!(busy(), 0);
+        assert_eq!(queue_mut().sessions.ended(), PROCESSES);
+
+        // A restart re-hands the 24 ends; the new instance is held back the same way.
+        queue_mut().reclaim_for_holder(HolderId(SESSION_SERVICE));
+        let restarted = SESSION_SERVICE + 1;
+        let restarted_role = grant(
+            restarted,
+            ResourceRef::object(clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
         );
-        refuse_and_poll(live, request_id);
+        let mut rehanded = std::vec::Vec::new();
+        while let Some(end) = handed_end(restarted) {
+            rehanded.push(end.1);
+        }
+        rehanded.sort();
+        held.sort();
+        assert_eq!(rehanded, held);
+        let pending = submit(20_000, 1).unwrap();
+        assert!(held_back(restarted));
+        // Finishing the ends needs no request; then requests flow again.
+        for session in rehanded {
+            assert_eq!(
+                super::session::session_end_done(HolderId(restarted), restarted_role, session),
+                0
+            );
+        }
+        assert_eq!(handed_request(restarted), pending);
+        queue_mut().reclaim_for_holder(HolderId(20_000));
+    }
 
-        for request_id in in_service {
-            queue_mut().sessions.request_done(request_id);
-        }
-        let request_id = submit(live, 3).unwrap();
-        let mut finished = 0;
-        while let Some(next) = next_for(SESSION_SERVICE) {
-            match next {
-                super::session::ServiceNext::SessionEnd(end) => {
-                    assert!(finished < capacity - 1, "ends first");
-                    assert_eq!(
-                        super::session::session_end_done(
-                            HolderId(SESSION_SERVICE),
-                            role,
-                            end.session
-                        ),
-                        0
-                    );
-                    finished += 1;
-                }
-                super::session::ServiceNext::Request(request, _) => {
-                    assert_eq!(finished, capacity - 1, "the request after every end");
-                    assert_eq!(request.request_id, request_id);
-                    refuse_and_poll(live, request_id);
-                }
-            }
-        }
-        assert_eq!(finished, capacity - 1);
-        let fresh = submit(5000, 1).unwrap();
-        assert_eq!(handed_request(SESSION_SERVICE), fresh);
-        queue_mut().reclaim_for_holder(HolderId(5000));
-        queue_mut().reclaim_for_holder(HolderId(live));
+    /// M1, through the real handler: the storage service is the current process and holds the
+    /// role. A client is killed with a v2 request in service; the service completes it with
+    /// `OBJECT_SUBOP_SERVICE_COMPLETE`, which the kernel refuses (`EINVAL`: the slot went with
+    /// the client), and the session end is then ready, as it was not before.
+    #[test]
+    fn a_completion_through_the_handler_releases_a_killed_clients_end() {
+        const SERVICE_PID: u64 = 4_710;
+        let scheduler = unsafe { crate::sched::scheduler_mut() };
+        scheduler
+            .configure_thread(
+                0,
+                91,
+                SERVICE_PID,
+                crate::sched::ThreadKind::User,
+                crate::sched::Scheduler::user_kernel_stack_top(0),
+                0x1000,
+                0x1000,
+            )
+            .expect("thread");
+        scheduler.current_thread = Some(0);
+        let role = grant(
+            SERVICE_PID,
+            ResourceRef::object(clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID),
+            Rights::INSPECT,
+        );
+        assert_eq!(
+            super::session::report_boot_epoch(HolderId(SERVICE_PID), role, 9),
+            0
+        );
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(1, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        assert_eq!(handed_request(SERVICE_PID), request_id);
+        super::reclaim_object_requests_for_holder(HolderId(CLIENT));
+        release(id, &mut frames);
+        assert!(next_for(SERVICE_PID).is_none(), "waiting on its request");
+
+        let mut frame = SyscallContext {
+            rax: clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_OBJECT,
+            rdx: request_id,
+            rbx: 0,
+            rbp: 0,
+            rsi: role,
+            rdi: OBJECT_SUBOP_SERVICE_COMPLETE,
+            r8: 0,
+            r9: 0,
+            r10: 0,
+            r12: 0,
+            r13: 0,
+            r14: 0,
+            r15: 0,
+            user_rip: 0x40_1002,
+            user_rflags: 0x202,
+            user_rsp: 0x7fff_0000,
+        };
+        handle_syscall(&mut frame);
+        assert_eq!(
+            frame.rax, SYSCALL_EINVAL,
+            "the request went with its client"
+        );
+        assert_eq!(handed_end(SERVICE_PID), Some((CLIENT, 3)));
     }
 }
