@@ -32,8 +32,8 @@ const MISREAD: [&str; 2] = ["pid=", "[FAIL]"];
 
 /// The keys that type `input` into the serial console and end it: each line and Enter, a last
 /// line with no newline and Ctrl-D (committed as it is), then Ctrl-D for the end of input. A
-/// `\r\n` line end is taken as `\n`. An error says what in `input` the guest's serial line
-/// cannot carry.
+/// `\r\n` line end is taken as `\n`; any other `\r`, the input's last byte included, is refused.
+/// An error says what in `input` the guest's serial line cannot carry.
 pub fn keys(input: &[u8]) -> Result<Vec<u8>, String> {
     let mut keys = Vec::with_capacity(input.len() + 2);
     let mut unread = 0;
@@ -44,7 +44,12 @@ pub fn keys(input: &[u8]) -> Result<Vec<u8>, String> {
         if last && line.is_empty() {
             break;
         }
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        // Only a line ended by `\n` can end in `\r\n`; a `\r` at the end of the input is refused
+        // below like any other lone `\r` (#705).
+        let line = match line.strip_suffix(b"\r") {
+            Some(text) if !last => text,
+            _ => line,
+        };
         if let Some(byte) = line.iter().find(|byte| !(b' '..=b'~').contains(*byte)) {
             return Err(format!(
                 "line {number} has the byte 0x{byte:02x}; the guest's serial line takes printable ASCII (0x20-0x7e) and newlines only"
@@ -117,6 +122,49 @@ mod tests {
             keys(&big).is_ok(),
             "1024 bytes, the last line without a newline"
         );
+    }
+
+    /// #705: only a `\r` right before a `\n` is a line end; any other `\r` is refused, at the end
+    /// of the input too, and never dropped.
+    #[test]
+    fn a_carriage_return_is_a_line_end_only_before_a_newline() {
+        let refused = |input: &[u8], line: usize| {
+            let why = keys(input).unwrap_err();
+            assert!(
+                why.starts_with(&format!("line {line} has the byte 0x0d")),
+                "{input:?}: {why}"
+            );
+        };
+        refused(b"abc\x0d", 1);
+        refused(b"\x0d", 1);
+        refused(b"ab\ncd\x0d", 2);
+        refused(b"abc\x0d\x0d\n", 1);
+        refused(b"abc\x0d\x0d", 1);
+        refused(b"a\x0db", 1);
+        refused(b"\x0dabc\n", 1);
+        assert_eq!(keys(b"abc\x0d\n").unwrap(), b"abc\x0d\x04");
+        assert_eq!(keys(b"\x0d\n").unwrap(), b"\x0d\x04");
+        assert_eq!(keys(b"a\x0d\nb\nc").unwrap(), b"a\x0db\x0dc\x04\x04");
+        assert_eq!(keys(b"abc").unwrap(), b"abc\x04\x04");
+        assert_eq!(keys(b"\n").unwrap(), b"\x0d\x04");
+    }
+
+    #[test]
+    fn other_control_bytes_are_refused_wherever_they_are() {
+        for byte in [0x00, 0x04, 0x1b, 0x7f] {
+            for input in [
+                vec![byte],
+                vec![b'a', byte],
+                vec![byte, b'\n'],
+                vec![b'a', b'\n', b'b', byte],
+            ] {
+                let why = keys(&input).unwrap_err();
+                assert!(
+                    why.contains(&format!("has the byte 0x{byte:02x}")),
+                    "{input:?}: {why}"
+                );
+            }
+        }
     }
 
     #[test]
