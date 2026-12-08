@@ -21,7 +21,13 @@
 //! session (E, s) would, after the requeue, run again under (E + 1, s), applied twice or
 //! refused as a gap. The service therefore reports before it takes its first request, and the
 //! kernel holds it to that on the path that serves sessions: an instance asking for session
-//! ends (#710) is refused until an epoch is reported. One cost remains: two `start_boot`s in
+//! ends (#710) is refused until an epoch is reported, and an instance keeps the mode of its
+//! first `SERVICE_NEXT` for its life ([`SessionEnds::fix_mode`]): one that serves sessions has
+//! taken no request, new or requeued, before the boot's epoch was reported (by itself, or by an
+//! earlier instance, in which case its bootstrap handed it the epoch). What stays the service's
+//! to do: report right after `start_boot` succeeds, `resume` the epoch it was handed, and ask
+//! for session ends from its first `SERVICE_NEXT`. A service that never asks for them (v4) is
+//! held to nothing. One cost remains: two `start_boot`s in
 //! one kernel boot make the first epoch (empty) the coordinator's "previous boot", so the
 //! outcome records of the kernel boot before are retired one boot early (#544 item 13): their
 //! inquiries answer `UnknownOutcome`, which item 13 already allows after retention.
@@ -204,12 +210,31 @@ impl Entry {
 /// #710: the sessions the storage service is told the end of (module documentation).
 pub(super) struct SessionEnds {
     entries: [Entry; SESSION_ENDS_CAPACITY],
+    /// The storage-service instance that last asked `SERVICE_NEXT`, and whether it asked for
+    /// session ends: the mode it chose at its first successful call, which it keeps for its
+    /// life ([`Self::fix_mode`]).
+    mode: Option<(HolderId, bool)>,
 }
 
 impl SessionEnds {
     pub(super) const fn new() -> Self {
         Self {
             entries: [Entry::FREE; SESSION_ENDS_CAPACITY],
+            mode: None,
+        }
+    }
+
+    /// `service` asks `SERVICE_NEXT` taking session ends or not: whether that is the mode it
+    /// chose at its first call. A new instance chooses afresh; an instance never switches, so
+    /// one that serves sessions was handed nothing before it first asked for session ends,
+    /// which needs a boot epoch ([`service_next_for`]).
+    fn fix_mode(&mut self, service: HolderId, takes_session_ends: bool) -> bool {
+        match self.mode {
+            Some((holder, mode)) if holder == service => mode == takes_session_ends,
+            _ => {
+                self.mode = Some((service, takes_session_ends));
+                true
+            }
         }
     }
 
@@ -288,6 +313,9 @@ impl SessionEnds {
     /// The storage-service instance `service` is exiting: the requests it had in service went
     /// with it, and the session ends it held go back to be handed out again.
     pub(super) fn service_exit(&mut self, service: HolderId) {
+        if self.mode.is_some_and(|(holder, _)| holder == service) {
+            self.mode = None;
+        }
         for entry in &mut self.entries {
             if let Phase::Ended { after, taken_by } = &mut entry.phase {
                 *after = None;
@@ -373,17 +401,23 @@ pub(super) enum ServiceNext {
 /// What `OBJECT_SUBOP_SERVICE_NEXT` hands `service`, asking with `r9` = `flags`: with 0 the
 /// next request; with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] a session end ready for it before
 /// any request, and only once a boot epoch was reported (`ENODATA` before: the module
-/// documentation); any other value `EINVAL`. `None` when there is nothing to hand.
+/// documentation); any other value `EINVAL`. An instance keeps the mode of its first call
+/// that passed those checks: a call in the other mode is `EINVAL`, so an instance asking for
+/// session ends was handed no request, requeued or new, before the boot had an epoch.
+/// `None` when there is nothing to hand.
 pub(super) fn service_next_for(service: HolderId, flags: u64) -> Result<Option<ServiceNext>, u64> {
     let takes_session_ends = match flags {
         0 => false,
         OBJECT_SERVICE_NEXT_SESSION_ENDS => true,
         _ => return Err(SYSCALL_EINVAL),
     };
+    if takes_session_ends && reported_storage_boot_epoch().is_none() {
+        return Err(STATUS_ENODATA);
+    }
+    if !queue_mut().sessions.fix_mode(service, takes_session_ends) {
+        return Err(SYSCALL_EINVAL);
+    }
     if takes_session_ends {
-        if reported_storage_boot_epoch().is_none() {
-            return Err(STATUS_ENODATA);
-        }
         if let Some(end) = queue_mut().sessions.take(service) {
             return Ok(Some(ServiceNext::SessionEnd(end)));
         }
@@ -814,9 +848,12 @@ mod tests {
             service_next_for(HolderId(SERVICE), OBJECT_SERVICE_NEXT_SESSION_ENDS),
             Ok(None)
         ));
-        // Given back, it goes to a caller asking with 0 never.
+        // Given back, it goes to a caller asking with 0 never (another instance: this one
+        // keeps its mode).
         queue_mut().sessions.give_back(HolderId(SERVICE), 5);
-        assert!(matches!(service_next_for(HolderId(SERVICE), 0), Ok(None)));
+        queue_mut().sessions.service_exit(HolderId(SERVICE));
+        queue_mut().sessions.give_back(HolderId(SERVICE), 5);
+        assert!(matches!(service_next_for(HolderId(RESTARTED), 0), Ok(None)));
         assert_eq!(
             queue_mut().sessions.take(HolderId(SERVICE)),
             Some(end(CLIENT_A, 5))
@@ -884,5 +921,85 @@ mod tests {
         let mut frame = frame(OBJECT_SUBOP_SESSION_END_DONE, service, 5, 0);
         handle_syscall(&mut frame);
         assert_eq!(frame.rax, SYSCALL_EACCES);
+    }
+
+    /// #709 ordering, as far as the kernel holds it: an instance asking for session ends (the
+    /// path that serves sessions) is handed nothing, not even a request requeued from a dead
+    /// instance, while the boot has no epoch, and it can never have taken one the other way
+    /// first, since an instance keeps the mode of its first `SERVICE_NEXT`. A later instance,
+    /// handed the epoch in its bootstrap, is served at once. A service that never asks for
+    /// session ends (v4) is served as before, epoch or not.
+    #[test]
+    fn an_instance_serving_sessions_takes_nothing_before_the_boot_epoch() {
+        let ends = OBJECT_SERVICE_NEXT_SESSION_ENDS;
+        let first = queue_mut()
+            .submit(HolderId(84), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        // A dead instance had it in service: requeued.
+        queue_mut().service_next().unwrap();
+        assert_eq!(queue_mut().requeue_in_service(), 1);
+        let service = role(SERVICE);
+        for _ in 0..2 {
+            assert!(matches!(
+                service_next_for(HolderId(SERVICE), ends),
+                Err(STATUS_ENODATA)
+            ));
+        }
+        assert!(queue_mut()
+            .slots
+            .iter()
+            .any(|slot| slot.request_id == first && slot.state == SlotState::Pending));
+        assert_eq!(report_boot_epoch(HolderId(SERVICE), service, 7), 0);
+        match service_next_for(HolderId(SERVICE), ends) {
+            Ok(Some(ServiceNext::Request(request, _))) => assert_eq!(request.request_id, first),
+            _ => panic!("the requeued request, once the epoch is reported"),
+        }
+        // Its mode is fixed: no request the other way.
+        assert!(matches!(
+            service_next_for(HolderId(SERVICE), 0),
+            Err(SYSCALL_EINVAL)
+        ));
+
+        // The next instance (handed the epoch) asks for session ends at once.
+        queue_mut().sessions.service_exit(HolderId(SERVICE));
+        let second = queue_mut()
+            .submit(HolderId(85), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        match service_next_for(HolderId(RESTARTED), ends) {
+            Ok(Some(ServiceNext::Request(request, _))) => assert_eq!(request.request_id, second),
+            _ => panic!("served at once"),
+        }
+
+        // A v4 instance never asks: served whatever the epoch; it cannot switch either.
+        queue_mut().sessions.service_exit(HolderId(RESTARTED));
+        queue_mut().reclaim_for_holder(HolderId(84));
+        queue_mut().reclaim_for_holder(HolderId(85));
+        let third = queue_mut()
+            .submit(HolderId(86), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        match service_next_for(HolderId(SERVICE + 10), 0) {
+            Ok(Some(ServiceNext::Request(request, _))) => assert_eq!(request.request_id, third),
+            _ => panic!("the v4 path"),
+        }
+        assert!(matches!(
+            service_next_for(HolderId(SERVICE + 10), ends),
+            Err(SYSCALL_EINVAL)
+        ));
+    }
+
+    /// #709: a v4 instance (never asks for session ends, never reports) is served before any
+    /// epoch exists, exactly as before.
+    #[test]
+    fn the_v4_path_needs_no_boot_epoch() {
+        assert_eq!(reported_storage_boot_epoch(), None);
+        let request_id = queue_mut()
+            .submit(HolderId(84), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        match service_next_for(HolderId(SERVICE), 0) {
+            Ok(Some(ServiceNext::Request(request, _))) => {
+                assert_eq!(request.request_id, request_id)
+            }
+            _ => panic!("served"),
+        }
     }
 }

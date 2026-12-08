@@ -52,7 +52,10 @@ pub const OBJECT_SUBOP_SESSION_END_DONE: u64 = 18;
 /// requests only and is never handed a session end; any other value is `EINVAL`. Refused with
 /// `ENODATA` while no boot epoch was reported in this kernel boot: an instance that takes
 /// session ends serves sessions, and it may serve them only under an epoch the kernel holds,
-/// so a same-boot restart resumes it instead of starting another.
+/// so a same-boot restart resumes it instead of starting another. An instance keeps the mode
+/// of its first call that is not refused: asking in the other mode later is `EINVAL`, so an
+/// instance that serves sessions is handed no request, new or requeued, before the boot has
+/// an epoch.
 pub const OBJECT_SERVICE_NEXT_SESSION_ENDS: u64 = 1;
 
 /// What `OBJECT_SUBOP_SERVICE_NEXT` with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] returns when it
