@@ -718,6 +718,18 @@ fn stdin_the_serial_line_cannot_carry_is_refused_first() {
         "{stderr}"
     );
     assert!(!stderr.contains("cs run: packaged"), "{stderr}");
+    // #705: a `\r` at the very end is refused, not dropped.
+    let (code, _, stderr) = cs_run_with_input(
+        &scratch,
+        &app,
+        &["--allow", "Console", "--stdin"],
+        b"abc\x0d",
+    );
+    assert_eq!(code, Some(125), "{stderr}");
+    assert!(
+        stderr.contains("error: cs run: --stdin: line 1 has the byte 0x0d"),
+        "{stderr}"
+    );
     let big = vec![b'x'; 5000];
     let (code, _, stderr) =
         cs_run_with_input(&scratch, &app, &["--allow", "Console", "--stdin"], &big);
