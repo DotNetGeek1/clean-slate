@@ -337,15 +337,18 @@ impl ProcessRegistry {
         if process.instance_generation.0 == 0 {
             process.instance_generation = self.next_instance_generation;
         }
-        let next_instance_generation =
-            if process.instance_generation.0 >= self.next_instance_generation.0 {
-                match process.instance_generation.0.checked_add(1) {
-                    Some(next) => InstanceGeneration(next),
-                    None => return reject(process, "process instance generation exhausted"),
-                }
-            } else {
-                self.next_instance_generation
-            };
+        // #710: every generation this registry hands out is above every one before it, and
+        // only clearing the registry (at boot, before any process) starts again at 1, so no
+        // two processes of one kernel boot share one: it is the storage service's session
+        // number (`V2Attestation::session`). A caller-chosen generation already handed out
+        // is refused, not reused.
+        if process.instance_generation.0 < self.next_instance_generation.0 {
+            return reject(process, "process instance generation already handed out");
+        }
+        let next_instance_generation = match process.instance_generation.0.checked_add(1) {
+            Some(next) => InstanceGeneration(next),
+            None => return reject(process, "process instance generation exhausted"),
+        };
         let Some(slot) = self
             .processes
             .iter_mut()
@@ -745,6 +748,62 @@ mod tests {
             execution_personality: ExecutionPersonality::Native,
         });
         assert_eq!(result, Err("process instance generation exhausted"));
+    }
+
+    /// #710: an instance generation is the storage service's session number
+    /// (`V2Attestation::session`), so no two processes of one kernel boot may share one. Every
+    /// process the kernel registers asks for none (0) and gets the next; processes come and go
+    /// and the same pid comes back, and every generation is new and above the ones before; one
+    /// a caller names that was already handed out is refused, never reused.
+    #[test]
+    fn an_instance_generation_is_never_handed_out_twice_in_a_boot() {
+        let ready = |id: u64, generation: u32| Process {
+            id,
+            instance_generation: InstanceGeneration(generation),
+            state: ProcessState::Ready,
+            resource_domain: ResourceDomain::with_root_frame(id, 0x1000 * id),
+            live_threads: 1,
+            exit_status: None,
+            execution_personality: ExecutionPersonality::Native,
+        };
+        let mut registry = ProcessRegistry::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut last = 0;
+        for round in 0..200u64 {
+            // Fill the registry, then empty it, the same pids each round.
+            for id in 1..=PROCESS_REGISTRY_CAPACITY as u64 {
+                registry.insert(ready(id, 0)).expect("insert");
+                let generation = registry.instance_generation(id).unwrap().0;
+                assert!(generation > last, "round {round} pid {id}");
+                assert!(seen.insert(generation));
+                last = generation;
+            }
+            for id in 1..=PROCESS_REGISTRY_CAPACITY as u64 {
+                let process = registry.get_mut(id).unwrap();
+                process.live_threads = 0;
+                process.state = ProcessState::Reaped;
+                registry.release_reaped(id).unwrap();
+            }
+        }
+        assert_eq!(seen.len(), 200 * PROCESS_REGISTRY_CAPACITY);
+        // A generation already handed out, named by the caller: refused, the registry as it
+        // was; a later one is taken and the counter passes it.
+        let next = registry.next_instance_generation;
+        for used in [1, last] {
+            assert_eq!(
+                registry.insert(ready(7, used)),
+                Err("process instance generation already handed out")
+            );
+            assert_eq!(registry.next_instance_generation, next);
+            assert!(registry.get(7).is_none());
+        }
+        registry.insert(ready(7, next.0 + 5)).unwrap();
+        assert_eq!(registry.next_instance_generation.0, next.0 + 6);
+        registry.insert(ready(8, 0)).unwrap();
+        assert_eq!(
+            registry.instance_generation(8),
+            Some(InstanceGeneration(next.0 + 6))
+        );
     }
 
     #[test]
