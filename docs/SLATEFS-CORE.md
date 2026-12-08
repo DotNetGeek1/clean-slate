@@ -611,6 +611,309 @@ FS2 orphan cleanup, large deletes, `create-temporary` and `link`, 2026-12-07 (ch
 12. Crash tests (host, debug, 512-byte sectors, plans none, all and sampled subsets of the pending patches). Before `link` (a temporary, three writes): 50 points, 150 cases; no image lists a new name, every scrub is clean, and mount-time cleanup leaves no orphan record and the temporary fenced. During the cleanup of a 150-extent unlinked file: 32 points, 96 cases; the durable cursor is one a batch published and cleanup finishes in exactly the batches left. During a session end's abandonment: 9 points, 27 cases (item 7). The crash matrix crashes a whole streaming save, a file, its old contents, a temporary, two writes and the final `link` replacing the file, at every write and flush boundary: 76 points, 304 cases, 28 old and 12 new inside the link commit; every image shows the old file or the complete new one, never a partial publication or the temporary.
 13. Size. The shipped storage image does not link the orphan code (`cargo xtask image-report`, unchanged at 29 pages). `orphans.rs` is 961 lines, 738 of them neither blank nor `//` comments (the #660 count).
 
+PROPOSAL, not adopted: security alias records for fixed launch IDs (#706), 2026-12-08, for owner review. This entry changes no rule above until the owner adopts it, and no code lands before then. It was written by reading `origin/main` at 2f8ca731 (line numbers are to that commit). Nothing was built or run for it, and every size, cost or growth figure in it is an estimate. The issue's six points are items 3 to 5 (the record), 6 and 7 (authority and lifecycle), 8 to 10 (resolution), 11 (interactions), 12 (scrub) and 15 (tests).
+
+1. What exists today.
+   - The kernel names a store resource only by a u64, and it grants launch capabilities on fixed IDs taken from constants:
+     - a row's home or Documents directory and its own state directory (`kernel/src/service/desktop_image.rs:180-208`, `grant_directory` `264-274`);
+     - the audit store (`kernel/src/service/spawn.rs:1451-1459`);
+     - the probe's table and folder (`spawn.rs:1751-1757`);
+     - the ledger's names-only folders (`spawn.rs:1473-1490`).
+   - The fixed IDs:
+     - home `0x4D_0000` and Documents `0x4D_0100` (`native-abi/src/directory.rs:38`, `43`);
+     - the probe folder `0x4E_0100` (`:133`);
+     - the apps folder `0x50_0000` (`native-abi/src/apps.rs:101`);
+     - the probe table `0x4E_0000` (`service-fixtures/src/storage_probe.rs:32`);
+     - the audit store `0x4F_0000` (`service-fixtures/src/audit_service.rs:38`);
+     - app `a`'s state table, `APP_STATE_DIRECTORY_BASE` + 16a (`directory.rs:92`, `107`);
+     - the Linux `/tmp` objects `0x4C_0000` to `0x4C_0003`, which the kernel's Linux backend names by arithmetic (`kernel/src/process/linux_fs/object_backend.rs:21`, `140`).
+   - Every fixed ID is below `FOLDER_ID_BASE` = 2^63 (`directory.rs:123`), so none can equal a SlateFS object ID (`OBJECT_ID_BASE` + epoch, #542 item 3).
+   - Fixed-ID capabilities are not bound to an epoch. v2 compares the header's epoch only when the capability is bound (`kernel/src/capability/object_v2.rs:63`).
+   - A folder handle minted by open-folder is `ResourceRef::object(tree id)` and carries no dataset (`kernel/src/capability/object.rs:1195`).
+   - v4 resolves a fixed folder by its name, at every request: the folder `name` in its parent, starting from the store's root (`store/src/service.rs:49-60`).
+     - It creates missing fixed folders at start. One whose name is taken is left absent, and its capability reaches nothing (`NOT_FOUND`) (`:62-100`).
+     - It refuses removing or renaming a fixed folder (`:387-388`, `:402-406`).
+     - It refuses a fixed ID named through any capability but that ID's own (`admitted_object`, `:245-256`).
+   - The engine has no alias.
+     - The scrub passes over tag 0x06 without reading it (`store/src/slatefs/objects.rs:2199`).
+     - `Volume::commit` checks only tag 0x08 against a missing feature bit (`store/src/slatefs/volume.rs:1138-1150`). It checks rewinds only in the volume record (`:1135-1137`, `VolumeRecord::rewinds` `:261`).
+   - The migration works out the aliases a target needs but records them only in its manifest (`store/src/slatefs_migrate.rs:1204-1238`).
+     - `verify` compares that list with the one the manifest's own entries imply (`derived_aliases`, `:1295-1355`; `:1439-1443`). It does not compare it with the target, which holds no aliases.
+     - Activation is refused whenever the list is not empty (`:1246-1250`).
+   - The migration's alias targets, by kind:
+     - dataset roots: the audit store and each app's state table (`:870`, `:1204-1212`);
+     - tree folders whose identities it keeps: home, Documents, the probe folder and the apps folder (`:778-786`, `:1333-1350`);
+     - one folder it makes: the probe table's `storage-probe-table` (`:859`);
+     - four files: the `/tmp` objects (`:716`).
+     It aliases no table entry ID (`:904`, `:924`).
+2. Designs considered.
+   - **A (recommended): records in the security tree.** They are written once by an engine call and resolved by the engine inside the operation (items 3 to 15).
+     - For: no data restore can rewind the binding (section 1, Rollback row). The engine pins targets and checks fences and epochs where it already checks them. The scrub sees the records. One rule serves migrated and freshly formatted volumes.
+     - Against: a new record type, a feature bit and a commit check. Roughly 300 to 500 lines of engine code in the service image (estimate). A permanent record per fixed ID.
+   - **B: a service table.** An ordinary file in a system dataset maps fixed IDs to identities, with no format change. Rejected, for four reasons:
+     - (1) The table is data. A later historical restore of that dataset would republish an older table and silently repoint fixed IDs. That is exactly the reversal the invariant forbids, unless every restore special-cases one file.
+     - (2) Data trees have no rewind or append-only check.
+     - (3) The engine can neither pin targets nor see the table in its scrub.
+     - (4) The table must itself be found by a fixed name in a dataset found by class and owner. That brings back authority by name.
+     The bit and engine code B saves do not pay for (1).
+   - **C: no alias record.** The service would answer "which object is home" at mount from facts it already stores. The kernel would launch rows with handles on identities instead of fixed IDs, which #554's title suggests retiring.
+     - Without a record, those facts are the class records (class and attested owner) and names.
+     - They identify an app's state (the App dataset whose owner is the row ID) and the audit dataset.
+     - They do not identify home, Documents, the apps folder or the probe folder except by name under a dataset root. That is v4's authority by name, which would need v4's reserved-name rules again (`reserved_name`, `service.rs:117`).
+     - They also cannot tell the probe's scratch dataset from `/tmp`'s: both are Scratch with owner 0, and the class record's policy flags must be zero (#542 item 2).
+     - C also needs the kernel to wait for the storage service before launching any row with a storage grant. Capabilities would have to carry an identity and a dataset (a folder handle carries neither today, `object.rs:1195`). Every launch grant would be minted from an answer instead of a constant.
+     Rejected for FS3: it moves the binding rather than removing it, at greater cost and with weaker guarantees for the four folders.
+   - **What is kept from C:** with A in place, the kernel can later resolve once at launch and bind the capability's epoch (section 8: "storage service attests current linked folder/epoch"). After that, fixed IDs are only names used at launch. This needs no format change.
+3. The record. Two records under tag 0x06, told apart by a kind byte after the tag. This deviates from section 4's key column, which names only the fixed ID. It is the same kind of deviation #545 made for orphan records, chosen now because no bit has shipped.
+   - **Forward record, kind 1.**
+     - Key: `0x06, 0x01, fixed`, 10 bytes, with `fixed` a big-endian u64.
+     - Value, 35 bytes: version u8 (1), dataset u64, object ID u64, epoch u64, kind u8 (1 file, 2 folder, the object record's codes), flags u8 (0), creation generation u64.
+   - **Reverse record, kind 2.**
+     - Key: `0x06, 0x02, dataset, object ID, epoch`, 26 bytes, big-endian.
+     - Value, 9 bytes: version u8 (1), fixed u64.
+   - The two records exist together or not at all, and they must agree.
+   - Why a reverse record:
+     - Every remove, replace and purge can ask "is this incarnation an alias target?" with one indexed probe (item 6).
+     - "At most one alias per target" becomes a property of key uniqueness.
+     - A later dataset removal can find every alias into a dataset with one prefix probe.
+     Rejected: section 4's single record with no reverse key. The pin check would then read every alias on every remove, or exist only in the service.
+   - Decoding:
+     - `Unsupported` (incompatible): another version, an unknown kind byte, or nonzero flags. No flag is defined until a reviewed amendment with its own feature bit defines one.
+     - `Corrupt`:
+       - a wrong length;
+       - a fixed ID of 0, or at or above `OBJECT_ID_BASE`;
+       - epoch 0, or an object kind other than 1 or 2;
+       - a creation generation of 0, or one above the generation being read (as #544 item 3 treats a record newer than the volume);
+       - forward and reverse records that disagree.
+   - Where the records live: the security tree. It holds current state only and is never taken from a data root (sections 1 and 5), so no restore of data can bring back or change an alias.
+   - Size (estimate): 45 + 35 record bytes, about 92 bytes per alias in a leaf with its slots and lengths.
+     - The migration's fixed set is 10 aliases (home, Documents, probe folder, apps folder, probe table, audit store, four `/tmp` objects), plus one per app row.
+     - With 100 app rows that is about 10 KB, 3 to 5 leaves.
+4. What may be aliased, and to what.
+   - **Key:** any u64 from 1 to `OBJECT_ID_BASE` − 1. It is opaque to the engine, which compares it only with its own constant and names no native-ABI type or fixed ID. An alias key is therefore never an object ID, and a folder handle can never be mistaken for an alias.
+   - **Target:** one incarnation (dataset, object ID, epoch). When the alias is written, the target must meet all of these:
+     - it is live in that dataset and of the recorded kind;
+     - it is reached from the dataset's root through child entries, with every incarnation on the walk unfenced (#542 item 11's walk with no anchor);
+     - it is not an orphan (#545): neither a hidden kind 1 object nor a temporary.
+   - A dataset root is allowed; the audit and app-state aliases point at one.
+   - Files are allowed (for the four `/tmp` objects; Q6). A scope anchored at a file reaches that file only. This is an inference from `reach`, which looks for the anchor on a chain that starts at the object itself (`objects.rs:964-1000`); a test must pin it.
+   - At most one alias per target (the reverse key).
+   - **The service's set**, which the service knows and the engine does not: exactly the fixed IDs the kernel grants at launch and section 8 maps.
+     - home, Documents, the probe folder, the apps folder, the probe table, the audit store, the four `/tmp` objects;
+     - one per app row's state table.
+     - Never a table entry ID (table + 1 + slot). Those are reached by name after cutover (#554 item 4), and the migration already aliases none of them.
+5. Feature bit. An incompatible bit, `INCOMPAT_FIXED_ALIASES`.
+   - Bits 0 to 2 are taken (`codec.rs:137-153`); this takes the next free bit (3 unless the #683 proposal is adopted first).
+   - Incompatible, not read-only-compatible: an engine that ignored aliases would resolve fixed IDs some other way, or serve around a record that pins a target (section 4).
+   - Known and mountable. Set at format only, through `FormatRequest.features`, like bits 1 and 2; no engine call changes a selector's feature words.
+   - On a volume without the bit:
+     - `create_alias` is `Unsupported`;
+     - every fixed ID resolves to nothing;
+     - `Volume::commit` refuses any transaction whose security tree holds a key in the 0x06 range, with one range probe as for 0x08 (`volume.rs:1138-1150`).
+6. Authority and lifecycle.
+   - **Engine calls:**
+     - `ObjectWriter::create_alias(fixed, dataset, object, epoch)` writes both records once every check of items 3 and 4 has passed, all of them before any write. It is `Conflict`, with nothing written, if the fixed ID already has a forward record or the target already has a reverse record.
+     - `ObjectReader::resolve_alias(fixed)` (item 8).
+     - `ObjectReader::aliases(after, limit)`, a paged list for `verify`, the scrub and inspection.
+     - No call repoints or removes an alias. The engine does not decide who may create one: it is a library call, like `create_dataset`, and no v2 opcode reaches it.
+   - **Who creates aliases:**
+     - The migration, after its imports, for exactly its derived set (item 14).
+     - The storage service (#550), when it provisions a fixed ID that has no forward record: at its first start on a volume, before it admits any client, and later only when the set of rows grows (an installed app, #443).
+   - **How provisioning works:**
+     - It creates its target fresh (`create_dataset`, or `create` of the fixed folder's name inside the parent alias's target) and writes the alias in the same transaction, so no crash leaves one without the other.
+     - It never adopts an existing object found by name, so nothing a client planted can become an alias target.
+     - If the name is taken it creates nothing, and that fixed ID reaches nothing, as v4 leaves such a folder absent (`service.rs:62-72`).
+     - It runs through the coordinator in transactions of its own, like `start_boot` and housekeeping: no session, no outcome record, never sharing a commit with client requests. The coordinator API for this is a proposal.
+   - **Written once, never deleted** in FS1 to FS3.
+     - Because a forward record is never removed, "no forward record" always means "never created". Provisioning on absence therefore can never undo an acknowledged alias.
+     - This is the never-reuse guarantee: a fixed ID, once aliased, keeps that target for the volume's life.
+     - Repointing is forbidden, not merely unbuilt. Every process holding a capability on the fixed ID would silently reach a different object without any revocation, a widening the kernel never decided.
+     - A later retirement (an uninstalled app) must keep the key, marked with a "retired" flag that never resolves, under its own reviewed amendment and feature bit. It must never free the fixed ID for another target; a new binding needs a new fixed ID (Q12).
+   - **The target is pinned.**
+     - These are refused for an incarnation that has a reverse record: `remove`; `rename` or `link` with replace; a large unlink; abandonment; any later purge.
+     - The refusal is `Conflict` (Q4), made during validation before the first write. It does not poison the writer, and a group answers it alone (#542 item 18).
+     - `write_fence` also refuses it as defence in depth (`Corrupt`), which is never reached unless a check was skipped.
+     - Rename and move of a target are allowed by the engine. The alias binds the identity, not the name or place, so the target's subtree, and everything a scope over it reaches, stays the same. #550 keeps v4's refusal for fixed folders as product behaviour (Q5).
+     - Folders are never replaced (section 4). Writes and truncates of a file target are ordinary.
+   - **If a target is gone anyway** (only a bug or a forged tree can cause this):
+     - the alias dangles and resolves to nothing (item 8);
+     - the scrub reports it (item 12);
+     - nothing re-creates it automatically, because the forward record still exists.
+     Repair is an administrative action under explicit authority, later work with #553, never automatic recovery.
+   - **Dataset removal** does not exist in FS1 to FS3. Whatever adds it must refuse while a reverse record names the dataset (one prefix probe of `0x06, 0x02, dataset`), or retire those aliases in the same commit under that later amendment.
+7. Rewind classification, every field.
+   - **Fixed for the record's life:** the key; the forward record's dataset, object, epoch, kind and creation generation; the whole reverse record. Flags are fixed at 0 in FS1 to FS3.
+   - **Presence is append-only:** a record never disappears and is never replaced.
+   - No field is monotonic or free.
+   - **Enforcement** (Q8):
+     - The writer refuses any write to an existing 0x06 key, as orphan records are checked on their writer path (#545 item 3).
+     - Recommended in addition: `Volume::commit` refuses (`HighWaterRewound`, nothing written) a transaction whose 0x06 range differs from the base generation's in anything but added record pairs. This closes what #544 item 3 notes for other security records: a raw security-tree write outside the writer is not refused at commit.
+     - Cost: descend both trees to the 0x06 range and compare the PageRefs of the leaves that cover it; only leaves that differ are read and compared record by record. Estimate: two or three cached internal pages per commit, plus one or two leaves when records of a neighbouring tag (0x05 outcomes, 0x07 changes) share a leaf with the range.
+8. Resolution: where, when, and what a client learns.
+   - **Where:** in the engine, inside the operation's own read or transaction.
+     - The engine's scope gains a third form, "the target of alias R", beside "a whole dataset" and "an anchor incarnation".
+     - A reader resolves it in its own generation. An `ObjectWriter` resolves it at the start of the operation, before any write. A refusal is then a validation refusal: the coordinator records it as that request's outcome (#544 item 4), and a duplicate sequence returns it.
+     - The coordinator's mutations already carry a scope (`store/src/slatefs/coordinator.rs:399-460`), so the service passes the alias form and nothing else changes there.
+     - Rejected: resolving in the service before `begin`. That would leave a refusal unrecorded and split one request over two generations. It would be harmless, since aliases are written once and targets pinned, but needless.
+   - **What the service resolves:** only the request's kernel-attested capability resource ID (#537 item 5), and only when it is below `OBJECT_ID_BASE`.
+     - A header field (the object ID, or a rename's or link's destination folder) equal to that resource ID means the alias's target. Its epoch must be 0 or the target's epoch, otherwise `Stale` (Q10).
+     - A header field holding any other value below `OBJECT_ID_BASE` is `NotFound`, and is never looked up as an alias.
+     - A resource ID at or above `OBJECT_ID_BASE` is a folder handle and takes no alias path.
+   - **Order:**
+     - (1) the kernel's capability and rights checks, unchanged;
+     - (2) resolution, which gives the scope's anchor (dataset, object, epoch);
+     - (3) the engine's usual checks under that scope: the walk from the named object up to the anchor, every fence on it (`Denied`, status 1, at or above the anchor), the epoch (`Stale`), revisions and names.
+   - **Resolution itself checks:**
+     - the forward record is present, decodes, and has flags 0;
+     - the reverse record is present and agrees;
+     - the dataset exists;
+     - an object record of that epoch and kind is present;
+     - the walk from the dataset root to the target is unfenced;
+     - the target is not an orphan.
+     It costs point lookups and at most one walk of 64; no scan.
+   - **What a client learns:**
+     - Status 1 `NotFound` for: an absent alias; a volume without the bit; a dangling alias (dataset, object or epoch gone, or wrong kind); a fenced or hidden target. This is the same answer as an absent object and as v4's absent fixed folder. Never `Stale`: the client never held the target's identity, only the fixed ID.
+     - `Corrupt` (status 7) when the forward and reverse records disagree or do not decode, reported to the service as well (Q9). The client holds the capability on R, so learning that R's binding is damaged tells it nothing outside its grant.
+   - **Caching:** the service may cache resolved aliases for a mount's life, since they never change. The cache is bounded (proposal: 64 entries, about 3 KB). Every operation still runs step (3), so a cached anchor can never outlive its fence.
+9. Why an alias cannot widen anything, case by case.
+   - **It is not an authority.** It carries no rights and no holder. The kernel's capability on R is the only authority, and its rights apply unchanged; for example, the Settings reader's read-only grant on another row's state directory (`desktop_image.rs:192-202`) stays read-only. Knowing a fixed ID grants nothing, because the service resolves only the attested resource ID, never a number from the header.
+   - **It never widens a scope.** The scope is the target's subtree, exactly what v4's capability on the same fixed folder reached. The binding cannot be repointed (item 6), so it cannot be moved to a larger subtree. The target can be renamed or moved, but its subtree is still its own.
+   - **It never reaches a fenced incarnation.**
+     - Resolution checks the fence and the epoch.
+     - Every operation walks again to the anchor incarnation (id, epoch), so another incarnation of the same ID (possible only after an import) is not the anchor (#542 item 11).
+     - A pinned target cannot be fenced through the engine at all.
+   - **It never crosses datasets.**
+     - The record names the dataset, and resolution reads the target only from that dataset's data tree.
+     - A scope never leaves its dataset, and a move to another dataset is `Unsupported` (#542 item 8).
+     - A rename's destination named by R resolves to the same alias, hence the same dataset.
+   - **It never lets a client name an object it holds no capability for.** The only input to resolution is the kernel-attested resource ID. Another fixed ID in the header is `NotFound`, as v4 refuses it (`service.rs:250-255`).
+10. Folder grants (tag 0x09, #487) are out of scope. What this design assumes:
+    - A grant names an identity (dataset, object, epoch), as section 4's grant layout already does, never a fixed ID, and is never resolved through an alias.
+    - An alias implies no grant, and a grant needs no alias.
+    - Inference for #487 to confirm: for app state, the kernel's manifest grant on the row's state ID, plus that ID's alias, already reaches the row's App dataset. Whether app state also needs a persistent folder grant (the migration's `FolderGrantsUnsupported`, `slatefs_migrate.rs:242-243`) is therefore #487's decision, not a consequence of this one.
+11. Interactions.
+    - **Tombstones and #683.**
+      - An alias target is pinned, so in FS1 to FS3 no alias names a fenced incarnation, and #683's collection (its item 4) never meets one.
+      - Recommended addition to #683's conditions, for when retirement exists: never collect a tombstone whose incarnation a reverse record names.
+      - Aliases take no part in import. The floor F governs identities, and alias records are security-tree state that no import or restore writes.
+    - **Orphans (#545).**
+      - A temporary or hidden object can never become a target (item 4).
+      - A link or unlink that would replace a target is refused (item 6).
+      - Abandonment fences only temporaries, which are never targets.
+      - Nothing in cleanup reads aliases.
+    - **Migration (#548).**
+      - Aliases are written after the imports, by `create_alias`. That call neither imports an identity nor moves the high-water, so it does not interact with `import_object`'s tombstone and high-water checks.
+      - `verify` gains a check: the target's alias set, read through `aliases`, equals both the manifest's list and the derived list exactly. An extra or missing alias, or one with another dataset, object, epoch or kind, fails.
+      - That moves aliases from "only in the manifest" to "on the target and checked", which narrows #554's requirement 2 to the skipped list.
+    - **Coordinator (#544).**
+      - An alias is resolved inside the operation (item 8), so it is part of the request. Its refusal is the request's recorded outcome. A duplicate sequence returns the recorded outcome and resolves nothing.
+      - Result bytes (#544 item 1) carry real (dataset, ID, epoch), never a fixed ID. Because an alias never changes, a replayed result names the same target the alias resolves to now.
+      - Provisioning writes no outcome record.
+    - **Change feed (#547, not built).** Recommendation for #547:
+      - an alias write is not a client mutation and emits no change record;
+      - objects created by provisioning follow #547's rule for objects the service makes;
+      - feed entries carry real identities, never fixed IDs.
+      The privacy ledger keeps deciding what is ledgered from the attested directory (the fixed ID, `directory.rs:79`), unchanged.
+    - **Encryption (#546).**
+      - Aliases hold no key material and change no key derivation (wrapping keys bind the dataset ID, FS2 extent encryption clarification 3).
+      - They are not confidential: fixed IDs are public ABI.
+      - Under #546's threat model (raw disk write access), a forged forward and reverse pair that agree and point a fixed ID at another live object is a widening the scrub cannot detect. Only #546's protection of the metadata rules it out. This is the same limit #545 item 4 states for a forged kind 2 orphan record.
+12. Scrub findings. `check_namespace` reads every 0x06 record; the new findings are additive to `NamespaceFinding`:
+    - `AliasDangling { fixed }`: the dataset, the object record of that epoch, or the kind is not what the record says.
+    - `AliasFenced { fixed }`: the target, or an incarnation above it, has a tombstone.
+    - `AliasHidden { fixed }`: an orphan record names the target, or no child entry names it.
+    - `AliasMismatch { fixed }`: a forward record without its reverse record, a reverse record without its forward record, or two that disagree. This covers a duplicate: two forward records naming one target leave one of them without its reverse record.
+    - `AliasAfterGeneration { fixed }`: a creation generation above the generation read.
+    - Records in the 0x06 range on a volume without the bit, or with an unknown kind, version or flag, are refused as incompatible (`Unsupported`) by the scrub, every reader and every commit, as #545 item 2 does for 0x08.
+    - Keys out of range (0, or at or above `OBJECT_ID_BASE`) and malformed values are `Corrupt`.
+    - The service treats every finding as "that fixed ID reaches nothing" and reports it. Nothing is repaired automatically.
+13. Bounds.
+    - **Resolution:** point lookups and one walk of at most 64; section 9 is untouched.
+    - **Creation:** two records and one walk.
+      - A provisioning commit (a dataset or folder plus its alias) is a few tree paths, far inside the 240-node budget.
+      - It grows the volume, so it cannot use the headroom (FS1c clarification 4). On a full volume it is refused with `NoSpace`, and the fixed ID reaches nothing until space is freed.
+    - **Memory:** no state in the engine; the service's cache of item 8.
+    - **Growth (estimates):** about 92 bytes per alias, never collected; 110 aliases come to about 10 KB, 10,000 app rows to about 0.9 MB.
+14. What must change elsewhere.
+    - **Migration (#548 code):**
+      - require the bit on the target; a target without it is refused, with nothing written;
+      - write the derived aliases after the imports, at most 64 per transaction (any bound inside the budget works);
+      - extend `verify` as item 11 describes;
+      - drop `Blocker::AliasesUnsupported` and keep every other blocker, `FolderGrantsUnsupported` included.
+      Inference from `blockers`: real v4 stores with no app state rows then become `Ready`. Any store with app state is still refused for folder grants until #487 decides (item 10).
+    - **Storage service (#550):**
+      - format with the bit;
+      - provision (item 6) before admitting clients;
+      - resolve only the attested resource ID (item 8) and pass the alias scope to the coordinator;
+      - apply item 8's header rules;
+      - answer a pinned target's refusal;
+      - refuse renaming fixed folders, as v4 does (Q5);
+      - report scrub findings and resolution `Corrupt` on the console;
+      - widen #537's v2 boundary (`object_v2.rs:51-66`) to the fixed IDs that are table directories in v4 (app state, audit, probe table), only once their clients use names (#554).
+    - **Cutover (#554):**
+      - refuse a target without the bit;
+      - run `verify`, including the alias set;
+      - convert every client that names a table entry ID, or uses the `/tmp` arithmetic, before cutover, since no entry ID is aliased.
+      Section 8's "the storage service attests the current linked folder/epoch" can later become one `resolve_alias` at launch that lets the kernel bind the capability's epoch, with no format change (item 2).
+15. Acceptance tests. Engine tests go in a new `store/tests/slatefs_aliases.rs` unless noted. Each negative control is a `test-hooks` fault and must make the named test fail.
+    - (1) `an_alias_resolves_to_its_target_and_scopes_its_subtree`: create, resolve and operate under the alias scope. An object outside the target's subtree is status 1. A file alias reaches only its file.
+    - (2) `an_alias_is_written_once`:
+      - a second alias for the same fixed ID, or for the same target, is `Conflict` with nothing written;
+      - a raw tree write that changes, removes or repoints a record is refused by the commit (`HighWaterRewound`).
+      Control `commit_unchecked`: the raw repoint commits.
+    - (3) `alias_targets_are_pinned`: remove, rename with replace, link with replace and a large unlink of a target are each refused before writing and leave no tombstone; rename and move succeed and the alias still resolves. Control `alias_unpinned`: the removal commits, and (1) then fails.
+    - (4) `create_alias_refuses_bad_targets`: a missing target; wrong epoch or kind; a fenced target; a fenced ancestor; a temporary; a hidden object; key 0; a key at or above `OBJECT_ID_BASE`.
+    - (5) `an_alias_never_reaches_another_incarnation`: a test-only import of another incarnation of the target's ID (#542's planting way) never resolves. Control `alias_epoch_unchecked`.
+    - (6) `the_alias_feature_bit`: without the bit, `create_alias` is `Unsupported` and any 0x06 key is refused at commit. An engine that does not know the bit refuses the mount, read-only included.
+    - (7) Coordinator (`slatefs_coordinator.rs`):
+      - a request through an absent alias is recorded `NotFound`, and a duplicate returns it;
+      - provisioning never shares a commit with requests and writes no outcome record;
+      - crash matrix (`slatefs_crash_matrix.rs`) at every write and flush boundary of a provisioning commit: every image holds the target and both records, or none of them.
+    - (8) Scrub: each finding of item 12, planted by raw tree writes, is reported, and resolution answers `NotFound` or `Corrupt` as item 8 says.
+    - (9) Migration (`slatefs_migration.rs`):
+      - the captured images get exactly the derived aliases;
+      - `verify` fails on an extra, a missing and a wrong-epoch alias on the target, and on a manifest edited to add or drop one;
+      - a store with no app state is `Ready`;
+      - the test that every real migration is refused for aliases is replaced.
+    - (10) Service (#550):
+      - a v2 frame through the Documents capability that names home's fixed ID is status 1;
+      - the same request through home's capability succeeds;
+      - a restart after provisioning provisions nothing;
+      - removing Documents through home's capability is refused.
+    - (11) #667: an alias is never lost or repointed through a crash or recovery. Crash at every boundary of the migration's alias commits and of provisioning, remount, and check that every acknowledged alias resolves to its original target.
+16. Questions for the owner, each with a recommendation.
+    - Q1. Design A, B or C (item 2)? Recommend A.
+    - Q2. Ownership, as asked on #550 and #554? Recommend: the record, the engine calls and the migration's writes in #706, as its "done when" says; provisioning and resolution in #550; the cutover checks in #554.
+    - Q3. Aliases written once, never deleted and never repointed in FS1 to FS3, with repair only by a later administrative tool? Recommend yes.
+    - Q4. Should the engine pin targets, refusing with `Conflict`? Recommend yes. The alternatives:
+      - refuse only in the service, as v4 does. A service bug then makes the alias dangle: that fails closed, but home or Documents become unreachable until an administrative repair.
+      - a new v2 status, which is an ABI change.
+    - Q5. The engine allows rename and move of targets, and the service keeps v4's refusal for fixed folders? Recommend yes.
+    - Q6. Allow file targets, for the four `/tmp` objects? Recommend yes. The alternative is aliases to folders only, plus converting the Linux `/tmp` backend to names before cutover, which #554 has to do eventually anyway.
+    - Q7. The reverse record, a key layout that deviates from section 4's key column (item 3)? Recommend yes.
+    - Q8. The append-only check in `Volume::commit` as well as the writer's? Recommend yes: a repoint is a direct widening, unlike a rewound outcome.
+    - Q9. Should an inconsistent alias fail closed for that fixed ID only (it reaches nothing, `Corrupt` reported), rather than closing the whole coordinator as #545 does for orphans? Recommend per alias: the inconsistency cannot affect any other binding, and every other dataset's state is still established. The strongest case for closing the whole volume: the owner's invariant names the volume.
+    - Q10. A header that names the capability's own fixed ID carries epoch 0 or the target's epoch? Recommend both accepted and anything else `Stale`.
+    - Q11. The feature bit: bits 0 to 2 are taken; this takes the next free bit (3 unless the #683 proposal is adopted first)? Recommend yes.
+    - Q12. Are app row IDs never reused? This is a rule on #443's package identity: an alias on a row's state ID would hand a reused row the old app's dataset. Recommend yes.
+    - Q13. Change section 4's wording for 0x06 from "current root object ID" to "target object ID", since the target never changes and need not be a root? Recommend yes.
+17. Risks.
+    - A later dataset removal or app uninstall that ignores pins leaves aliases dangling. That fails closed but loses availability. Combined with row-ID reuse, it hands an old app's state to a new app (Q12).
+    - A consistent forged pair under #546's threat model widens access undetected until #546 protects the metadata (item 11).
+    - Clients that still name table entry IDs or the `/tmp` arithmetic after cutover get `NotFound`, because none of those are aliased. The migration cannot detect such clients; #554's lane must.
+    - As in v4, a person cannot delete Documents, and a fixed folder whose name is taken stays unprovisioned.
+    - The commit check is new code on every commit, costing a few cached reads (estimate).
+    - Scopes anchored at a file are new. `Scope`'s documentation speaks of a folder (`objects.rs:300-307`); test (1) must pin the file case.
+    - Provisioning depends on the service knowing the manifest's app rows. A row added without provisioning reaches nothing.
+    - Code size: aliases ship in the service image. Estimate 300 to 500 engine lines, about 3 to 5 pages at #660's `"s"` rate.
+18. Where today's code and the spec disagree. None of these blocks this proposal.
+    - Section 4's 0x06 value says "dataset, current root object ID, epoch". The migration aliases files and folders that are not roots (`slatefs_migrate.rs:716`, `:778-786`), and nothing is "current" if the binding never changes (Q13).
+    - Section 4 requires a feature bit for every security tag. The scrub silently passes over 0x06 and 0x09, which no bit announces (`objects.rs:2199`), and the commit checks only 0x08 (`volume.rs:1138-1150`). A raw 0x06 record on today's volumes is neither refused nor reported. Nothing reads one, so nothing is widened today; item 5 closes the gap for 0x06.
+    - Section 8 says Linux `/tmp` and the probe use "scoped native paths, no arithmetic". Yet the migration aliases the four `/tmp` IDs and the probe table ID as fixed resources (`slatefs_migrate.rs:716`, `:859`), and the kernel names `/tmp` by arithmetic (`object_backend.rs:140`). So the fixed IDs survive cutover unless #554 converts the backend.
+    - Section 8 says "Fixed grants only name a trusted alias, storage service attests current linked folder/epoch". No path carries an epoch from the service to a fixed-ID capability: such capabilities are minted unbound (`desktop_image.rs:264-274`), and v2 checks the header's epoch only for bound ones (`object_v2.rs:63`).
+    - #537 item 7 refuses v2 through table directories (`object_v2.rs:56-61`), while section 8 maps the app state, audit and probe tables to folders. #550 must widen that boundary deliberately, as #537 foresees.
+    - #548 item 1's table names the alias owner as "the service, #550, with #554's cutover", while the comments on #550 and #554 leave the choice to the owner (Q2).
+
 FS2 encrypted extents, key epochs and the rollback import, 2026-12-08 (choices sections 4, 5 and 6 left open, fixed by #546 in `store/src/slatefs/keys.rs` and, behind `test-hooks`, `store/src/slatefs/rollback.rs`; tested by `store/tests/slatefs_encryption.rs`, `store/tests/slatefs_rollback.rs`, the encrypted runs of `slatefs_objects`, `slatefs_extents` and `slatefs_orphans`, and the encryption case at the end of `store/tests/slatefs_crash_matrix.rs`; for review). No format change: bit 0, security tag 0x03 and the key record's 118-byte value are format v1's (section 4, the #536 entry); the volume record is unchanged. The crypto calls are the #536 module's (`seal_extent`, `open_extent`, `rewrap_key_record`, `KeyRecord`) over `clean-slate-store-crypto`, unchanged; nothing new was designed.
 
 1. Bit 0 mounts. `UNMOUNTABLE_INCOMPATIBLE` is now empty, so format accepts bit 0 and mount mounts it. Genesis names key epoch 0. Every extent of a bit-0 volume holds the XChaCha20-Poly1305 ciphertext of its page under a fresh random key; the extent record's CRC-32C covers the stored ciphertext, so the page scrub and the CRC check need no key. #550's formatter must request bit 0, with a key provider, for an encrypted volume (a requirement on #550), as for bits 1 and 2.

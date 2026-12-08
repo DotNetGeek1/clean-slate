@@ -57,7 +57,8 @@ commands:
       else what `cargo xtask build` wrote in the SDK checkout (--sdk, else CLEAN_SLATE_SDK,
       else the checkout cs was built from). --timeout stops an app still running after it.
       --stdin reads cs's input to its end first and types it into the guest's serial console
-      once the app has started, then ends it (at most 1024 bytes of printable ASCII lines).
+      once the app has started, then ends it (at most 1024 bytes of printable ASCII lines;
+      \r\n is read as \n, and any other \r or control byte is refused).
   doctor [--sdk <path>]
       Check rustup, cargo, the SDK, its toolchain, rust-src and rust-lld, and QEMU, OVMF and
       the system image for cs run.
