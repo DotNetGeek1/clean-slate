@@ -66,6 +66,7 @@ use super::codec::{read_array, read_u64, read_u8, INCOMPAT_ORPHAN_RECORDS};
 use super::coordinator::{SessionId, SESSION_ID_BYTES};
 use super::extents::{decode_extent, extent_key, extents_in, Extent};
 use super::geometry::PageStore;
+use super::keys::key_record_key;
 use super::objects::{
     check_name, child_key, commit_objects, decode_child, decode_object, encode_child, object_key,
     tombstone_key, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter,
@@ -489,15 +490,26 @@ impl ObjectWriter<'_> {
 
     /// Deletes `extents` of the hidden object `object` and releases their pages; a release the
     /// allocator refuses (a page free already, or freed twice: an extent naming a page another
-    /// holds) is the orphan state's inconsistency.
+    /// holds) is the orphan state's inconsistency. On an encrypted volume each extent's key
+    /// record goes in the same transaction (#546); this runs only in cleanup batches, after the
+    /// commit that fenced the object, so keys are removed only once the fence is durable
+    /// (section 5). A missing key record is the orphan state's inconsistency too.
     fn drop_orphan_extents(
         &mut self,
         data: &mut BTree,
         object: u64,
         extents: &[Extent],
     ) -> Result<(), ObjectError> {
+        let dataset = data.identity().owner();
         for extent in extents {
             self.delete(data, &extent_key(object, extent.index))?;
+            if self.encrypted {
+                let key = key_record_key(dataset, extent.id);
+                if !matches!(sorted(self.security.get(self.store, &key))?, Some(Some(_))) {
+                    return Err(self.inconsistent());
+                }
+                self.delete_security(&key)?;
+            }
             if let Err(error) = self.space.free_payload_page(extent.page) {
                 return Err(self.engine(error));
             }

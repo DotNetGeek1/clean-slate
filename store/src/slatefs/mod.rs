@@ -90,10 +90,13 @@ mod deferred;
 mod extents;
 mod free_tree;
 mod geometry;
+mod keys;
 mod node;
 mod objects;
 mod orphans;
 mod planner;
+#[cfg(feature = "test-hooks")]
+mod rollback;
 mod scrub;
 mod selector;
 mod space;
@@ -139,6 +142,12 @@ pub use geometry::{
     selector_page, PageIo, PageStore, VolumeGeometry, FIRST_TREE_PAGE, MIN_VOLUME_PAGES, PAGE_SIZE,
     SELECTOR_COPIES, SELECTOR_PAGES, SELECTOR_SLOTS,
 };
+#[cfg(feature = "test-fixtures")]
+pub use keys::{fixture_keys, fixture_secret, FixtureEntropy};
+pub use keys::{
+    key_record_key, rotate_key_epoch, ExtentKeys, Rotation, KEY_RECORD_KEY_BYTES,
+    MAX_ROTATION_BATCH, SECURITY_KEY_TAG,
+};
 pub use node::{
     decode_node, encode_node, ChildEntry, FreeRange, Node, NodeBody, NodeExpectation, NodeHeader,
     NodeType, Record, TreeId, DEFERRED_FREE_NEXT_OFFSET, MAX_LEVEL, NODE_CRC_OFFSET,
@@ -147,13 +156,13 @@ pub use node::{
 #[cfg(feature = "test-hooks")]
 pub use objects::ObjectFaults;
 pub use objects::{
-    check_namespace, commit_objects, read_objects, DatasetClass, DatasetInfo, NameCheck,
-    NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
-    ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES, CLASS_VALUE_BYTES,
-    LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH, MAX_LIST_ENTRIES,
-    MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES, OBJECT_VALUE_FIXED_BYTES,
-    SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED, TOMBSTONE_KEY_BYTES,
-    TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
+    check_namespace, check_volume_namespace, commit_objects, read_objects, DatasetClass,
+    DatasetInfo, NameCheck, NamespaceFinding, NamespaceReport, ObjectError, ObjectInfo, ObjectKind,
+    ObjectReader, ObjectWriter, Rename, Renamed, Scope, CHILD_VALUE_BYTES, CLASS_KEY_BYTES,
+    CLASS_VALUE_BYTES, LAST_DEFINED_SECURITY_TAG, MAX_DEPTH_WALK_ENTRIES, MAX_FOLDER_DEPTH,
+    MAX_LIST_ENTRIES, MAX_NAME_BYTES, MAX_OBJECT_EPOCH, OBJECT_ID_BASE, OBJECT_KEY_BYTES,
+    OBJECT_VALUE_FIXED_BYTES, SECURITY_CLASS_TAG, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
+    TOMBSTONE_KEY_BYTES, TOMBSTONE_PURGE_FENCE, TOMBSTONE_VALUE_BYTES,
 };
 pub use orphans::{
     check_orphan_records, decode_orphan_record, reclaim_orphans, temporary_key, unlinked_key,
@@ -168,6 +177,10 @@ pub use planner::{
     TransactionCounters, CANDIDATE_PAGES, DIRTY_PLAN_BYTES, DIRTY_PLAN_PAGES,
     EMERGENCY_HEADROOM_PAGES, HEADROOM_GROWTH_SLACK_NODES, INITIAL_POOL_PAGES, MAX_METADATA_PAGES,
     MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+};
+#[cfg(feature = "test-hooks")]
+pub use rollback::{
+    grant_key, SyntheticGrant, GRANT_KEY_BYTES, GRANT_VALUE_BYTES, SECURITY_GRANT_TAG,
 };
 pub use scrub::{
     scrub, ScrubReport, VolumeRoots, DATA_CHILD_TAG, DATA_EXTENT_TAG, DATA_OBJECT_TAG,
@@ -282,6 +295,10 @@ pub enum SlateError {
     /// epoch, the change-feed cursor) or change one fixed at format (the Unicode version)
     /// (#542; see `VolumeRecord::rewinds`): refused before anything is written.
     HighWaterRewound,
+    /// Extent encryption failed (#546): an authentication failure, a key provider that does
+    /// not hand out (or destroyed) an epoch, or an entropy source that failed. Carries no key
+    /// bytes.
+    Crypto(crypto::CryptoError),
 }
 
 /// Why the volume geometry or a request against it was refused.

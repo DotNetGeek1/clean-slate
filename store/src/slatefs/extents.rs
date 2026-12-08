@@ -46,7 +46,9 @@ use alloc::vec::Vec;
 use core::ops::Bound;
 
 use super::codec::{read_array, read_u32, read_u64};
+use super::crypto::{ExtentPlace, KeyRecord};
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
+use super::keys::{identity, key_record_key, open_page, ExtentKeys, Sealing};
 use super::objects::{
     NamespaceFinding, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter, Scope,
 };
@@ -186,10 +188,11 @@ pub(super) fn extents_in(
 }
 
 /// Reads `extent`'s payload page into `buffer` and checks it against the record: a page past
-/// the selectors, born no later than `newest`, with the recorded CRC-32C. Never zeroes in
-/// place of a page that fails. A device error keeps the engine's own mapping
-/// (`From<SlateError>`, #542 item 8: the v2 set has no I/O status, so a read I/O error is
-/// `Corrupt`, and a poisoned writer is `UnknownOutcome`): either way nothing is returned.
+/// the selectors, born no later than `newest`, with the recorded CRC-32C (over the bytes
+/// stored: the ciphertext on an encrypted volume). Never zeroes in place of a page that
+/// fails. A device error keeps the engine's own mapping (`From<SlateError>`, #542 item 8: the
+/// v2 set has no I/O status, so a read I/O error is `Corrupt`, and a poisoned writer is
+/// `UnknownOutcome`): either way nothing is returned.
 fn load_page(
     store: &mut dyn PageStore,
     extent: &Extent,
@@ -204,6 +207,25 @@ fn load_page(
         return Err(ObjectError::Corrupt);
     }
     Ok(())
+}
+
+/// [`load_page`], then the page's plaintext into `buffer` (#546): on an encrypted volume the
+/// key record of (`dataset`, `extent.id`) is read from `security` and the page authenticated
+/// against its volume, dataset, extent, `object` and page index before any byte is released;
+/// every failure is refused and leaves no plaintext in `buffer`.
+#[allow(clippy::too_many_arguments)]
+fn load_plain(
+    store: &mut dyn PageStore,
+    sealing: &Sealing<'_>,
+    security: &BTree,
+    dataset: u64,
+    object: u64,
+    extent: &Extent,
+    newest: u64,
+    buffer: &mut [u8],
+) -> Result<(), ObjectError> {
+    load_page(store, extent, newest, buffer)?;
+    open_page(sealing, store, security, dataset, object, extent, buffer)
 }
 
 /// The file behind a handle, refused unless it is a file.
@@ -246,6 +268,8 @@ impl ObjectReader<'_> {
         let last = (end - 1) / PAGE;
         let (_, data) = self.data(scope.dataset)?;
         let newest = self.newest;
+        let sealing = self.sealing;
+        let security = self.security;
         let extents = extents_in(
             self.store,
             &data,
@@ -269,7 +293,16 @@ impl ObjectReader<'_> {
                 .ok_or(ObjectError::Corrupt)?;
             match present.get(&index) {
                 Some(extent) => {
-                    load_page(self.store, extent, newest, &mut page)?;
+                    load_plain(
+                        self.store,
+                        &sealing,
+                        &security,
+                        scope.dataset,
+                        file,
+                        extent,
+                        newest,
+                        &mut page,
+                    )?;
                     let source = page
                         .get(span(from - page_start, to - page_start)?)
                         .ok_or(ObjectError::Corrupt)?;
@@ -312,10 +345,14 @@ impl ObjectReader<'_> {
 ///   [`NamespaceFinding::ExtentBornLater`];
 /// - for a file whose length is not page-aligned and whose last page has an extent, that
 ///   page is read and checked (page, birth, CRC-32C; a page that fails is the scrub's error,
-///   as any unreadable record is), and a non-zero byte past the length is
-///   [`NamespaceFinding::ExtentTailNotZero`]. Cost: one payload page read per such file.
+///   as any unreadable record is), on an encrypted volume opened with its key record (#546),
+///   and a non-zero byte past the length is [`NamespaceFinding::ExtentTailNotZero`]. Cost:
+///   one payload page read per such file.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_extents(
     store: &mut dyn PageStore,
+    sealing: &Sealing<'_>,
+    security: &BTree,
     dataset: u64,
     objects: &BTreeMap<u64, ObjectInfo>,
     extents: &[(u64, Extent)],
@@ -351,7 +388,9 @@ pub(super) fn check_extents(
         };
         let tail = info.length % PAGE;
         if tail != 0 && extent.index == info.length / PAGE {
-            load_page(store, extent, generation, &mut page)?;
+            load_plain(
+                store, sealing, security, dataset, *object, extent, generation, &mut page,
+            )?;
             if page
                 .get(span(tail, PAGE)?)
                 .ok_or(ObjectError::Corrupt)?
@@ -443,9 +482,9 @@ impl ObjectWriter<'_> {
         for extent in old {
             replaced.insert(extent.index, extent);
         }
-        // Every new page is built, and every old page it keeps bytes of is read and checked,
-        // before the first write: a damaged old page refuses the write without poisoning the
-        // transaction. At most 17 pages.
+        // Every new page is built and sealed, and every old page it keeps bytes of is read,
+        // checked and opened, before the first write: a damaged old page (or a key provider
+        // that fails) refuses the write without poisoning the transaction. At most 17 pages.
         let newest = self.generation();
         let mut pages = Vec::new();
         for index in first..=last {
@@ -457,7 +496,7 @@ impl ObjectWriter<'_> {
             let old = replaced.get(&index).copied();
             if let Some(extent) = &old {
                 if to - from < PAGE {
-                    load_page(self.store, extent, newest, &mut page)?;
+                    self.load_old(dataset.dataset, file, extent, newest, &mut page)?;
                     // Bytes past the length were cleared by truncate; clear them again so
                     // no stale byte can come back by extending.
                     if info.length < page_start.saturating_add(PAGE) {
@@ -477,10 +516,16 @@ impl ObjectWriter<'_> {
                 );
             pages.push((index, page, old));
         }
-        let mut id = self.take_extent_ids(&data, file, count)?;
-        for (index, page, old) in pages {
-            self.replace_page(&mut data, file, index, id, &page, old)?;
-            id += 1;
+        let first = self.next_extent_ids(&data, file, count)?;
+        let mut sealed = Vec::with_capacity(pages.len());
+        for ((index, page, old), id) in pages.into_iter().zip(first..) {
+            let (bytes, key) = self.seal_page(dataset.dataset, file, index, id, page)?;
+            sealed.push((index, id, bytes, key, old));
+        }
+        // The first write.
+        self.take_extent_ids(&data, file, count)?;
+        for (index, id, bytes, key, old) in sealed {
+            self.replace_page(&mut data, file, index, id, &bytes, key, old)?;
         }
         let next = ObjectInfo {
             length: info.length.max(end),
@@ -523,16 +568,18 @@ impl ObjectWriter<'_> {
         let rewrites = u64::from(partial.is_some());
         self.check_budget(rewrites, count_u64(doomed.len())? + rewrites)?;
         if let Some(extent) = partial {
-            // Read and checked before the first write, as in `write_at`.
+            // Read, checked, opened and sealed again before the first write, as in `write_at`.
             let mut page = vec![0u8; PAGE_SIZE];
             let newest = self.generation();
-            load_page(self.store, &extent, newest, &mut page)?;
+            self.load_old(dataset.dataset, file, &extent, newest, &mut page)?;
             let keep = length - extent.index * PAGE;
             page.get_mut(span(keep, PAGE)?)
                 .ok_or(ObjectError::Corrupt)?
                 .fill(0);
-            let id = self.take_extent_ids(&data, file, 1)?;
-            self.replace_page(&mut data, file, extent.index, id, &page, Some(extent))?;
+            let id = self.next_extent_ids(&data, file, 1)?;
+            let (bytes, key) = self.seal_page(dataset.dataset, file, extent.index, id, page)?;
+            self.take_extent_ids(&data, file, 1)?;
+            self.replace_page(&mut data, file, extent.index, id, &bytes, key, Some(extent))?;
         }
         self.drop_extents(&mut data, file, &doomed)?;
         let next = ObjectInfo {
@@ -565,12 +612,11 @@ impl ObjectWriter<'_> {
         Ok(())
     }
 
-    /// Takes `count` extent IDs above the volume record's high-water and raises it by exactly
-    /// `count` in S(N + 1); returns the first. Past [`MAX_EXTENT_ID`] it is refused with
-    /// [`ObjectError::NoSpace`] before anything is written.
-    fn take_extent_ids(&mut self, data: &BTree, file: u64, count: u64) -> Result<u64, ObjectError> {
-        let mut record = *self.record;
-        let mut last = record.extent_id_high_water;
+    /// The first of the `count` extent IDs [`ObjectWriter::take_extent_ids`] would take now,
+    /// without writing anything: the AADs of the pages sealed before the first write bind it
+    /// (#546). Past [`MAX_EXTENT_ID`] it is refused with [`ObjectError::NoSpace`].
+    fn next_extent_ids(&mut self, data: &BTree, file: u64, count: u64) -> Result<u64, ObjectError> {
+        let mut last = self.record.extent_id_high_water;
         if self.faults.extent_ids_from_history() {
             // Negative control: IDs follow the file's own extent records.
             last = extents_in(&mut *self.store, data, file, 0, None, usize::MAX)?
@@ -583,17 +629,100 @@ impl ObjectWriter<'_> {
             .checked_add(1)
             .filter(|first| *first <= MAX_EXTENT_ID)
             .ok_or(ObjectError::NoSpace)?;
-        let top = last
-            .checked_add(count)
+        last.checked_add(count)
             .filter(|top| *top <= MAX_EXTENT_ID)
             .ok_or(ObjectError::NoSpace)?;
+        Ok(first)
+    }
+
+    /// Takes `count` extent IDs above the volume record's high-water and raises it by exactly
+    /// `count` in S(N + 1); returns the first. Past [`MAX_EXTENT_ID`] it is refused with
+    /// [`ObjectError::NoSpace`] before anything is written.
+    fn take_extent_ids(&mut self, data: &BTree, file: u64, count: u64) -> Result<u64, ObjectError> {
+        let first = self.next_extent_ids(data, file, count)?;
+        let mut record = *self.record;
+        // `first - 1 + count` cannot overflow: `next_extent_ids` checked it (and `first` >= 1).
+        let top = (first - 1) + count;
         record.extent_id_high_water = record.extent_id_high_water.max(top);
         self.set_record(record)?;
         Ok(first)
     }
 
-    /// Writes `bytes` to a new payload page as extent `id` for logical page `index`, and sends
-    /// the page it replaces (if any) to the deferred-free path.
+    /// Reads, checks and opens the old extent `extent` of `file` in `dataset` into `page`,
+    /// from S(N + 1) as built so far (its key record is still there).
+    fn load_old(
+        &mut self,
+        dataset: u64,
+        file: u64,
+        extent: &Extent,
+        newest: u64,
+        page: &mut [u8],
+    ) -> Result<(), ObjectError> {
+        let sealing = Sealing {
+            encrypted: self.encrypted,
+            volume_uuid: self.volume_uuid,
+            provider: self.keys.as_deref().map(ExtentKeys::provider),
+        };
+        load_plain(
+            &mut *self.store,
+            &sealing,
+            self.security,
+            dataset,
+            file,
+            extent,
+            newest,
+            page,
+        )
+    }
+
+    /// The bytes to store for `page` as extent `id`, logical page `index` of `file` in
+    /// `dataset`: the page itself on a plain volume; on an encrypted one (#546) its ciphertext
+    /// under a fresh extent key, with the key record wrapping that key under the volume
+    /// record's current key epoch. Writes nothing; without keys it is refused
+    /// ([`ObjectError::Unsupported`]), and a provider or entropy failure is
+    /// [`ObjectError::Corrupt`].
+    fn seal_page(
+        &mut self,
+        dataset: u64,
+        file: u64,
+        index: u64,
+        id: u64,
+        page: Vec<u8>,
+    ) -> Result<(Vec<u8>, Option<KeyRecord>), ObjectError> {
+        if !self.encrypted {
+            return Ok((page, None));
+        }
+        let epoch = self.record.key_epoch;
+        let keys = self.keys.as_deref_mut().ok_or(ObjectError::Unsupported)?;
+        let (bytes, record) = keys.seal(
+            epoch,
+            &identity(self.volume_uuid, dataset, id),
+            ExtentPlace {
+                object: file,
+                page_index: index,
+            },
+            &page,
+        )?;
+        Ok((bytes, Some(record)))
+    }
+
+    /// Removes extent `id`'s key record in `dataset` on an encrypted volume (#546), in this
+    /// transaction; nothing on a plain one. A missing record is [`ObjectError::Corrupt`].
+    pub(super) fn drop_key(&mut self, dataset: u64, id: u64) -> Result<(), ObjectError> {
+        if !self.encrypted {
+            return Ok(());
+        }
+        let mut security = *self.security;
+        self.delete(&mut security, &key_record_key(dataset, id))?;
+        *self.security = security;
+        Ok(())
+    }
+
+    /// Writes `bytes` (sealed by [`ObjectWriter::seal_page`]) to a new payload page as extent
+    /// `id` for logical page `index`, with its key record `key` on an encrypted volume, and
+    /// sends the page it replaces (if any) to the deferred-free path, removing that extent's
+    /// key record in the same transaction (#546).
+    #[allow(clippy::too_many_arguments)]
     fn replace_page(
         &mut self,
         data: &mut BTree,
@@ -601,8 +730,13 @@ impl ObjectWriter<'_> {
         index: u64,
         id: u64,
         bytes: &[u8],
+        key: Option<KeyRecord>,
         old: Option<Extent>,
     ) -> Result<(), ObjectError> {
+        let dataset = data.identity().owner();
+        if self.encrypted != key.is_some() {
+            return Err(ObjectError::Corrupt);
+        }
         // Refused before it takes a page (NoSpace, TooLarge), so a failure here changes nothing.
         let page = self.space.allocate_payload_page()?;
         self.writes += 1;
@@ -615,7 +749,13 @@ impl ObjectWriter<'_> {
             crc: super::crc32c(bytes),
         };
         self.put(data, &extent_key(file, index), &encode_extent(&extent))?;
+        if let Some(key) = key {
+            let mut security = *self.security;
+            self.put(&mut security, &key_record_key(dataset, id), &key.encode())?;
+            *self.security = security;
+        }
         if let Some(old) = old {
+            self.drop_key(dataset, old.id)?;
             self.writes += 1;
             self.space.free_payload_page(old.page)?;
         }
@@ -636,15 +776,18 @@ impl ObjectWriter<'_> {
         Ok(extents)
     }
 
-    /// Deletes `extents` of `file` and sends their pages to the deferred-free path.
+    /// Deletes `extents` of `file`, with their key records on an encrypted volume (#546), and
+    /// sends their pages to the deferred-free path.
     pub(super) fn drop_extents(
         &mut self,
         data: &mut BTree,
         file: u64,
         extents: &[Extent],
     ) -> Result<(), ObjectError> {
+        let dataset = data.identity().owner();
         for extent in extents {
             self.delete(data, &extent_key(file, extent.index))?;
+            self.drop_key(dataset, extent.id)?;
             self.space.free_payload_page(extent.page)?;
         }
         Ok(())

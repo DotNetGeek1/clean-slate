@@ -151,11 +151,17 @@ use super::banks::{establish, CopyFinding, Established, SelectorCopy, SelectorRe
 use super::cache::CacheFault;
 use super::cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 use super::codec::{
-    Features, MountMode, PageRef, INCOMPAT_ORPHAN_RECORDS, KNOWN_COMPATIBLE,
-    KNOWN_READ_ONLY_COMPATIBLE,
+    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
+    KNOWN_COMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE,
 };
 /// Security-tree tag of an orphan record (`orphans.rs`, #545); only its range is probed here.
 const ORPHAN_TAG: u8 = 0x08;
+/// Security-tree tag of a grant record (section 4, reserved for #487). Only the store's own
+/// tests (`test-hooks`) write synthetic ones (#546); a commit of any other build refuses one.
+#[cfg(not(feature = "test-hooks"))]
+const GRANT_TAG: u8 = 0x09;
+
+use super::keys::{ExtentKeys, Sealing, SECURITY_KEY_TAG};
 
 use super::free_tree::{genesis_free_root, GENESIS_FIRST_FREE_PAGE, GENESIS_FREE_ROOT_PAGE};
 use super::geometry::{
@@ -624,6 +630,8 @@ pub struct Volume<D> {
     /// The selector copies now (updated by a completed publication and each commit).
     report: SelectorReport,
     faults: VolumeFaults,
+    /// The key provider and entropy source of an encrypted volume (#546), if attached.
+    keys: Option<ExtentKeys>,
 }
 
 impl<D> fmt::Debug for Volume<D> {
@@ -826,6 +834,7 @@ impl<D: BlockDevice> Volume<D> {
             selector_writes: 0,
             report,
             faults,
+            keys: None,
         };
         if mode == MountMode::ReadWrite {
             let restored = if report.interrupted_publication() {
@@ -888,16 +897,71 @@ impl<D: BlockDevice> Volume<D> {
     /// generation is the one it formed. Only call it once every request the device was
     /// given has reached a terminal completion or the device was reset: a queued write that
     /// lands late (a timed-out selector write) would change what the mount reads.
-    pub fn reopen(self) -> Result<Self, MountError<D>> {
+    /// Attached keys (#546) are kept by a successful reopen; a failed one drops them with the
+    /// volume, and the caller attaches them again after mounting.
+    pub fn reopen(mut self) -> Result<Self, MountError<D>> {
         let options = self.options;
         let faults = self.faults;
         let cache_bytes = self.io.budget_bytes();
-        Self::mount_inner(
+        let keys = self.keys.take();
+        let mut volume = Self::mount_inner(
             self.io.into_base().into_inner(),
             options,
             faults,
             cache_bytes,
-        )
+        )?;
+        if volume.selector.features.encrypted_extents() {
+            volume.keys = keys;
+        }
+        Ok(volume)
+    }
+
+    /// Attaches the key provider and entropy source of an encrypted volume (feature bit 0,
+    /// #546), replacing any attached before. Refused ([`SlateError::Unsupported`]) on a volume
+    /// without the bit, and ([`SlateError::Crypto`]) when the provider does not hand out the
+    /// volume record's current key epoch: the current security state could not be used.
+    /// Without keys an encrypted volume still mounts and serves its namespace, but every
+    /// payload read or write of an extent is refused with `Unsupported` (never zeroes).
+    pub fn attach_keys(&mut self, keys: ExtentKeys) -> Result<(), SlateError> {
+        if !self.selector.features.encrypted_extents() {
+            return Err(SlateError::Unsupported);
+        }
+        keys.has_epoch(self.record.key_epoch)
+            .map_err(SlateError::Crypto)?;
+        self.keys = Some(keys);
+        Ok(())
+    }
+
+    /// Takes the attached keys back, if any.
+    pub fn detach_keys(&mut self) -> Option<ExtentKeys> {
+        self.keys.take()
+    }
+
+    /// Whether keys are attached.
+    pub const fn has_keys(&self) -> bool {
+        self.keys.is_some()
+    }
+
+    pub(super) fn keys(&self) -> Option<&ExtentKeys> {
+        self.keys.as_ref()
+    }
+
+    pub(super) fn keys_mut(&mut self) -> Option<&mut ExtentKeys> {
+        self.keys.as_mut()
+    }
+
+    /// Read access to the volume's pages through its cache, with what a reader needs to open
+    /// its extents (#546).
+    pub(super) fn sealed_reader(&mut self) -> Result<(ReadPages<'_, D>, Sealing<'_>), SlateError> {
+        if self.poisoned {
+            return Err(SlateError::Poisoned);
+        }
+        let sealing = Sealing {
+            encrypted: self.selector.features.encrypted_extents(),
+            volume_uuid: self.selector.volume_uuid,
+            provider: self.keys.as_ref().map(ExtentKeys::provider),
+        };
+        Ok((ReadPages { io: &mut self.io }, sealing))
     }
 
     /// What the mount found in the four selector copies: full redundancy, which copies
@@ -1094,6 +1158,8 @@ impl<D: BlockDevice> Volume<D> {
             record: self.record,
             failed: false,
             features: base.features,
+            volume_uuid: base.volume_uuid,
+            keys: self.keys.as_mut(),
         };
         build(&mut transaction)?;
         let Transaction {
@@ -1147,6 +1213,36 @@ impl<D: BlockDevice> Volume<D> {
             )?;
             if cursor.next(&mut store)?.is_some() {
                 return Err(SlateError::UnsupportedFeatures(INCOMPAT_ORPHAN_RECORDS));
+            }
+        }
+        // No key record (security tag 0x03, #546) on a volume whose selector does not announce
+        // encrypted extents, however it was written: one probe, no decoding.
+        if base.features.incompatible & INCOMPAT_ENCRYPTED_EXTENTS == 0 {
+            let start = [SECURITY_KEY_TAG];
+            let end = [SECURITY_KEY_TAG + 1];
+            let mut cursor = security.range(
+                &mut store,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )?;
+            if cursor.next(&mut store)?.is_some() {
+                return Err(SlateError::UnsupportedFeatures(INCOMPAT_ENCRYPTED_EXTENTS));
+            }
+        }
+        // Grant records (tag 0x09) are reserved for #487 and have no feature bit: only the
+        // store's own tests write synthetic ones (#546), so any other build refuses a
+        // transaction holding one, however it was written.
+        #[cfg(not(feature = "test-hooks"))]
+        {
+            let start = [GRANT_TAG];
+            let end = [GRANT_TAG + 1];
+            let mut cursor = security.range(
+                &mut store,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )?;
+            if cursor.next(&mut store)?.is_some() {
+                return Err(SlateError::Unsupported);
             }
         }
         let plan = space.plan(store)?;
@@ -1458,6 +1554,7 @@ impl<D: BlockDevice> RecoveryInspection<D> {
                             selector_writes: 0,
                             report,
                             faults: no_faults(),
+                            keys: None,
                         },
                         report: RecoveryReport {
                             normal_mount,
@@ -1637,6 +1734,10 @@ pub struct Transaction<'a, S> {
     failed: bool,
     /// The base selector's feature words (the commit never changes them).
     features: Features,
+    /// The volume UUID (the AADs of encrypted extents bind it, #546).
+    volume_uuid: [u8; 16],
+    /// The volume's attached keys, if any (#546).
+    keys: Option<&'a mut ExtentKeys>,
 }
 
 /// Everything a transaction's tree operations need at once.
@@ -1660,6 +1761,11 @@ pub struct TransactionParts<'t, 'a, S> {
     /// (#545: orphan records only with `INCOMPAT_ORPHAN_RECORDS`). Read-only: a builder
     /// cannot widen them ([`TransactionParts::features`]).
     pub(super) features: Features,
+    /// The volume UUID, which every extent AAD binds (#546).
+    pub(super) volume_uuid: [u8; 16],
+    /// The volume's attached keys (#546): the object layer seals and opens extents with them
+    /// on an encrypted volume. Engine-private, so no builder outside the engine sees them.
+    pub(super) keys: Option<&'t mut ExtentKeys>,
 }
 
 /// A transaction's failure mark, set-only: once marked, the transaction cannot be committed
@@ -1712,6 +1818,8 @@ impl<'a, S: PageStore> Transaction<'a, S> {
             record: &mut self.record,
             failed: FailureMark(&mut self.failed),
             features: self.features,
+            volume_uuid: self.volume_uuid,
+            keys: self.keys.as_deref_mut(),
         }
     }
 
