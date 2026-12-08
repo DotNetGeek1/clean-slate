@@ -1,21 +1,27 @@
-//! SlateFS FS2 (#542): datasets, objects, folders and names in the engine, checked against an
-//! independent model of the namespace. `docs/SLATEFS-CORE.md` sections 4 and 7 are the
-//! contract.
-//!
-//! The model ([`Model`]) is plain reference code over `BTreeMap`s: it shares no code with the
-//! engine (no codec, no tree, no name predicate: the names it uses carry their validity as a
-//! label). Seeded operation sequences drive both, one commit at a time (some commits hold
-//! several operations), and after every commit the whole namespace the engine lists must equal
-//! the model's, every result and error must agree, and the generation must be the one the
-//! model expects. The structural scrub and the page scrub run along the way.
-//!
-//! Targeted tests cover what the issue's acceptance list names: refusal of unknown tags,
-//! flags and schema versions; the scrub catching a planted orphan entry and a planted wrong
-//! parent; dataset isolation of pages; revisions that unrelated commits leave alone; cycles
-//! and depth; fenced replaced files, also after a test-only import of older data state; and
-//! IDs above every acknowledged one after a crash at every write and flush boundary of a
-//! workload on the sector fault device. Each rule has a negative control that arms one
-//! `ObjectFaults` hook and shows its check fails.
+// SlateFS FS2 (#542): datasets, objects, folders and names in the engine, checked against an
+// independent model of the namespace. `docs/SLATEFS-CORE.md` sections 4 and 7 are the
+// contract.
+//
+// The model ([`Model`]) is plain reference code over `BTreeMap`s: it shares no code with the
+// engine (no codec, no tree, no name predicate: the names it uses carry their validity as a
+// label). Seeded operation sequences drive both, one commit at a time (some commits hold
+// several operations), and after every commit the whole namespace the engine lists must equal
+// the model's, every result and error must agree, and the generation must be the one the
+// model expects. The structural scrub and the page scrub run along the way.
+//
+// Targeted tests cover what the issue's acceptance list names: refusal of unknown tags,
+// flags and schema versions; the scrub catching a planted orphan entry and a planted wrong
+// parent; dataset isolation of pages; revisions that unrelated commits leave alone; cycles
+// and depth; fenced replaced files, also after a test-only import of older data state; and
+// IDs above every acknowledged one after a crash at every write and flush boundary of a
+// workload on the sector fault device. Each rule has a negative control that arms one
+// `ObjectFaults` hook and shows its check fails.
+//
+// Plain and encrypted (#546): this file is its own test binary on plain volumes, and
+// `slatefs_objects_encrypted.rs` `include!`s it to run every test again on encrypted volumes
+// (feature bit 0, fixture keys; `slatefs_testkit`'s encrypted mode). That is why this header is
+// `//`, not `//!`: an included file may not hold inner attributes. The test-only import of an
+// older data state is the engine's call (`ObjectWriter::import_older_state`, `import_record`).
 
 mod slatefs_testkit;
 
@@ -26,7 +32,7 @@ use clean_slate_block::fault_device::{
 };
 use clean_slate_block::BlockDevice;
 use clean_slate_store::slatefs::{
-    check_namespace, commit_objects, crc32c, read_objects, BTree, Committed, DatasetClass,
+    check_volume_namespace, commit_objects, crc32c, read_objects, BTree, Committed, DatasetClass,
     MountOptions, NameCheck, NamespaceFinding, ObjectError, ObjectFaults, ObjectInfo, ObjectKind,
     ObjectReader, ObjectWriter, PageRef, PageStore, Rename, Renamed, Scope, SlateError, TreeId,
     TreeIdentity, Volume, VolumeRecord, DATA_CHILD_TAG, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG,
@@ -99,7 +105,13 @@ impl Fs {
     fn new(faults: ObjectFaults) -> Self {
         let mut device = DISK.device(FaultConfig::default());
         format_device(&mut device, &DISK).unwrap();
-        let volume = Volume::mount(device, MountOptions::default()).unwrap();
+        let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
+        // The mode this binary runs in (plain, or encrypted with keys attached).
+        assert_eq!(
+            volume.selector().features.encrypted_extents(),
+            slatefs_testkit::encrypted_mode()
+        );
+        assert_eq!(volume.has_keys(), slatefs_testkit::encrypted_mode());
         let mut fs = Self { volume, faults };
         fs.commit(|w| {
             let a = w.create_dataset(DatasetClass::User, 100)?;
@@ -193,12 +205,7 @@ impl Fs {
     }
 
     fn namespace_check(&mut self) -> Result<(), String> {
-        let directory = self.volume.directory().map_err(|e| format!("{e:?}"))?;
-        let security = self.volume.security().map_err(|e| format!("{e:?}"))?;
-        let generation = self.volume.generation();
-        let mut reader = self.volume.reader().map_err(|e| format!("{e:?}"))?;
-        let report = check_namespace(&mut reader, directory, security, generation)
-            .map_err(|e| format!("{e:?}"))?;
+        let report = check_volume_namespace(&mut self.volume).map_err(|e| format!("{e:?}"))?;
         if !report.is_clean() {
             return Err(format!("namespace findings {:?}", report.findings));
         }
@@ -206,11 +213,7 @@ impl Fs {
     }
 
     fn findings(&mut self) -> Result<Vec<NamespaceFinding>, ObjectError> {
-        let directory = self.volume.directory()?;
-        let security = self.volume.security()?;
-        let generation = self.volume.generation();
-        let mut reader = self.volume.reader()?;
-        Ok(check_namespace(&mut reader, directory, security, generation)?.findings)
+        Ok(check_volume_namespace(&mut self.volume)?.findings)
     }
 }
 
@@ -263,15 +266,10 @@ fn raw_data(volume: &mut Volume<FaultDevice>, dataset: u64, key: &[u8]) -> Optio
         .unwrap()
 }
 
-/// Inserts `key` = `value` into `dataset`'s data tree (records taken from `old_root`'s tree
-/// when `import_from` names one), keeping the directory record in step.
-fn plant_data(
-    volume: &mut Volume<FaultDevice>,
-    dataset: u64,
-    key: &[u8],
-    value: Option<&[u8]>,
-    import_from: Option<PageRef>,
-) {
+/// Inserts `key` = `value` into `dataset`'s data tree, keeping the directory record in step.
+/// (A record of an older data state comes back through the engine's test-only import,
+/// [`import_record`]; this plants records no data state ever held.)
+fn plant_data(volume: &mut Volume<FaultDevice>, dataset: u64, key: &[u8], value: &[u8]) {
     volume
         .commit(|tx| {
             let parts = tx.parts();
@@ -279,13 +277,7 @@ fn plant_data(
             let mut dvalue = parts.directory.get(parts.store, &dkey)?.unwrap();
             let root = PageRef::decode(&dvalue[1..1 + PAGE_REF_BYTES])?;
             let mut data = BTree::open(data_identity(dataset), root)?;
-            let value = match import_from {
-                Some(old) => BTree::open(data_identity(dataset), old)?
-                    .get(parts.store, key)?
-                    .expect("the record in the older data state"),
-                None => value.unwrap().to_vec(),
-            };
-            data.insert(parts.store, parts.space, parts.generation, key, &value)?;
+            data.insert(parts.store, parts.space, parts.generation, key, value)?;
             dvalue[1..1 + PAGE_REF_BYTES].copy_from_slice(&data.root().encode());
             parts
                 .directory
@@ -293,6 +285,15 @@ fn plant_data(
             Ok(())
         })
         .unwrap();
+}
+
+/// The test-only import of an older data state (#546), as the engine's own call: the record
+/// at `key` of `older`, an older root of `dataset`'s data tree, copied over the current one.
+fn import_record(fs: &mut Fs, dataset: u64, older: PageRef, key: &[u8]) {
+    let copied = fs
+        .commit(|w| w.import_older_state(dataset, older, Some(key)))
+        .unwrap();
+    assert_eq!(copied, 1);
 }
 
 fn plant_security(volume: &mut Volume<FaultDevice>, key: &[u8], value: &[u8]) {
@@ -1268,17 +1269,11 @@ fn allocation_skips_imported_ids_and_fails_on_exhaustion() {
     value.push(ObjectKind::File.code());
     value.extend_from_slice(&1u16.to_le_bytes());
     value.push(b'i');
-    plant_data(&mut fs.volume, B, &object_key(imported), Some(&value), None);
+    plant_data(&mut fs.volume, B, &object_key(imported), &value);
     let mut entry = vec![RECORD_VERSION];
     entry.extend_from_slice(&imported.to_le_bytes());
     entry.extend_from_slice(&99u64.to_le_bytes());
-    plant_data(
-        &mut fs.volume,
-        B,
-        &child_key(root_b, b"i"),
-        Some(&entry),
-        None,
-    );
+    plant_data(&mut fs.volume, B, &child_key(root_b, b"i"), &entry);
     let mut fence = vec![RECORD_VERSION];
     fence.extend_from_slice(&1u64.to_le_bytes());
     fence.extend_from_slice(&root.to_le_bytes());
@@ -1349,7 +1344,7 @@ fn a_name_check_pinned_to_another_unicode_version_is_refused() {
 fn a_read_only_mount_refuses_object_mutations() {
     let fs = Fs::new(no_faults());
     let device = fs.volume.into_device();
-    let mut volume = Volume::mount(device, MountOptions { read_only: true }).unwrap();
+    let mut volume = slatefs_testkit::mount(device, MountOptions { read_only: true }).unwrap();
     let root = read_objects(&mut volume, &Nfc, |r| r.dataset(A))
         .unwrap()
         .root_object;
@@ -1768,13 +1763,7 @@ fn replace_then_import(faults: ObjectFaults) -> (Fs, ObjectInfo) {
     fs.file(A, root, "new");
     let older_state = fs.read(|r| r.dataset(A)).unwrap().data_root;
     fs.rename(A, (root, "new"), (root, "doc"), true).unwrap();
-    plant_data(
-        &mut fs.volume,
-        A,
-        &object_key(old.id),
-        None,
-        Some(older_state),
-    );
+    import_record(&mut fs, A, older_state, &object_key(old.id));
     (fs, old)
 }
 
@@ -1800,13 +1789,7 @@ fn check_fences(faults: ObjectFaults) -> Result<(), String> {
     }
     // A test-only import of the older data state brings the old record back; the current
     // security fence still refuses it.
-    plant_data(
-        &mut fs.volume,
-        A,
-        &object_key(old.id),
-        None,
-        Some(older_state),
-    );
+    import_record(&mut fs, A, older_state, &object_key(old.id));
     let open = fs.read(|r| r.open(&scope, old.id, old.epoch));
     if open.as_ref().err() != Some(&ObjectError::Stale) {
         return Err(format!("the imported old incarnation opened: {open:?}"));
@@ -1854,6 +1837,74 @@ fn negative_control_without_the_tombstone_the_imported_old_incarnation_opens() {
     let (mut fs, old) = replace_then_import(no_faults());
     let opened = fs.read(|r| r.open(&Scope::dataset(A), old.id, old.epoch));
     assert_eq!(opened.err(), Some(ObjectError::Stale));
+}
+
+/// A replaced file with bytes, then the whole older data state imported (#546): the old
+/// incarnation and its extent record come back to the data tree and stay refused. On an
+/// encrypted volume its key record went with its extent and stays gone, so even with the
+/// tombstone skipped (the control above) its bytes cannot be read.
+fn replaced_file_with_bytes_then_import(faults: ObjectFaults) -> (Fs, ObjectInfo) {
+    let mut fs = Fs::new(faults);
+    let root = fs.root(A);
+    let scope = Scope::dataset(A);
+    let old = fs.file(A, root, "doc");
+    fs.commit(|w| w.write_at(&scope, old.id, old.epoch, 0, b"the old bytes", None))
+        .unwrap();
+    fs.file(A, root, "new");
+    let older_state = fs.read(|r| r.dataset(A)).unwrap().data_root;
+    fs.rename(A, (root, "new"), (root, "doc"), true).unwrap();
+    let copied = fs
+        .commit(|w| w.import_older_state(A, older_state, None))
+        .unwrap();
+    assert!(copied >= 5, "{copied} records");
+    (fs, old)
+}
+
+#[test]
+fn an_imported_old_file_and_its_bytes_stay_refused_in_this_mode() {
+    let (mut fs, old) = replaced_file_with_bytes_then_import(no_faults());
+    let scope = Scope::dataset(A);
+    let mut out = [0u8; 13];
+    assert_eq!(
+        fs.read(|r| r.open(&scope, old.id, old.epoch)).err(),
+        Some(ObjectError::Stale)
+    );
+    assert_eq!(
+        fs.read(|r| r.read_at(&scope, old.id, old.epoch, 0, &mut out))
+            .err(),
+        Some(ObjectError::Stale)
+    );
+    let findings = fs.findings().unwrap();
+    assert!(findings.contains(&NamespaceFinding::FencedLive {
+        dataset: A,
+        object: old.id
+    }));
+    assert_eq!(
+        findings.contains(&NamespaceFinding::MissingKey {
+            dataset: A,
+            object: old.id,
+            index: 0
+        }),
+        slatefs_testkit::encrypted_mode()
+    );
+    if slatefs_testkit::encrypted_mode() {
+        // Without the tombstone the incarnation opens, but its key record is gone: no byte.
+        let faults = ObjectFaults {
+            skip_tombstone: true,
+            ..no_faults()
+        };
+        let (mut fs, old) = replaced_file_with_bytes_then_import(faults);
+        assert_eq!(
+            fs.read(|r| r.open(&scope, old.id, old.epoch))
+                .map(|info| info.length),
+            Ok(13)
+        );
+        assert_eq!(
+            fs.read(|r| r.read_at(&scope, old.id, old.epoch, 0, &mut out))
+                .err(),
+            Some(ObjectError::Corrupt)
+        );
+    }
 }
 
 #[test]
@@ -1946,7 +1997,7 @@ fn a_fenced_folder_never_grants_access_again() {
     fs.commit(|w| w.remove(&unscoped, root, b"f", None))
         .unwrap();
     for (id, value) in &older {
-        plant_data(&mut fs.volume, A, &object_key(*id), Some(value), None);
+        plant_data(&mut fs.volume, A, &object_key(*id), value);
     }
     let through_f = Scope::folder(A, f.id, f.epoch);
     assert_eq!(
@@ -2003,7 +2054,7 @@ fn a_leaf_with_another_schema_version_is_refused_as_incompatible() {
     let (mut fs, _, d, f) = small_tree();
     let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
     value[0] = 2;
-    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    plant_data(&mut fs.volume, A, &object_key(f.id), &value);
     assert_eq!(
         fs.read(|r| r.inspect(&scope, f.id)).err(),
         Some(ObjectError::Unsupported)
@@ -2017,13 +2068,7 @@ fn a_leaf_with_another_schema_version_is_refused_as_incompatible() {
     let (mut fs, _, d, _) = small_tree();
     let mut value = raw_data(&mut fs.volume, A, &child_key(d.id, b"f")).unwrap();
     value[0] = 2;
-    plant_data(
-        &mut fs.volume,
-        A,
-        &child_key(d.id, b"f"),
-        Some(&value),
-        None,
-    );
+    plant_data(&mut fs.volume, A, &child_key(d.id, b"f"), &value);
     assert_eq!(
         fs.read(|r| r.lookup(&scope, d.id, b"f")).err(),
         Some(ObjectError::Unsupported)
@@ -2063,7 +2108,7 @@ fn an_unknown_kind_class_or_security_flag_is_refused_as_incompatible() {
     let (mut fs, _, _, f) = small_tree();
     let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
     value[33] = 3;
-    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    plant_data(&mut fs.volume, A, &object_key(f.id), &value);
     assert_eq!(
         fs.read(|r| r.inspect(&scope, f.id)).err(),
         Some(ObjectError::Unsupported)
@@ -2104,13 +2149,7 @@ fn an_unknown_kind_class_or_security_flag_is_refused_as_incompatible() {
 fn an_unrecognised_record_tag_is_refused_as_incompatible() {
     // A data-tree tag no reader knows.
     let (mut fs, ..) = small_tree();
-    plant_data(
-        &mut fs.volume,
-        A,
-        &[0x05, 1, 2, 3],
-        Some(&[RECORD_VERSION]),
-        None,
-    );
+    plant_data(&mut fs.volume, A, &[0x05, 1, 2, 3], &[RECORD_VERSION]);
     assert_eq!(fs.findings().err(), Some(ObjectError::Unsupported));
     // The page scrub refuses it too (as a record it cannot follow).
     assert!(fs.volume.scrub().is_err());
@@ -2132,13 +2171,7 @@ fn the_scrub_catches_a_planted_orphan_child_entry() {
     let mut entry = vec![RECORD_VERSION];
     entry.extend_from_slice(&(OBJECT_ID_BASE + 999).to_le_bytes());
     entry.extend_from_slice(&999u64.to_le_bytes());
-    plant_data(
-        &mut fs.volume,
-        A,
-        &child_key(root, b"ghost"),
-        Some(&entry),
-        None,
-    );
+    plant_data(&mut fs.volume, A, &child_key(root, b"ghost"), &entry);
     let findings = fs.findings().unwrap();
     assert_eq!(
         findings,
@@ -2163,7 +2196,7 @@ fn the_scrub_catches_a_planted_wrong_parent_id() {
     // f's record names e as its parent; its entry stays under d.
     let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
     value[9..17].copy_from_slice(&e.id.to_le_bytes());
-    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    plant_data(&mut fs.volume, A, &object_key(f.id), &value);
     let findings = fs.findings().unwrap();
     assert!(
         findings.contains(&NamespaceFinding::WrongParent {
@@ -2340,7 +2373,7 @@ fn crash_run(
     }
     run.acked = Some(1);
     run.in_flight = None;
-    let Ok(mut volume) = Volume::mount(device.clone(), MountOptions::default()) else {
+    let Ok(mut volume) = slatefs_testkit::mount(device.clone(), MountOptions::default()) else {
         return Ok(run);
     };
     run.first_op = device.log().len();
@@ -2425,7 +2458,7 @@ fn crash_run(
 /// acknowledged commit returned.
 fn check_crash_image(run: &CrashRun, image: &[u8], faults: ObjectFaults) -> Result<(), String> {
     let device = CRASH_DISK.device_from_image(image);
-    let volume = Volume::mount(device, MountOptions::default())
+    let volume = slatefs_testkit::mount(device, MountOptions::default())
         .map_err(|error| format!("mount refused: {:?}", error.error))?;
     let found = volume.mount_report().generation;
     if Some(found) != run.acked && Some(found) != run.in_flight {
@@ -2827,7 +2860,7 @@ fn an_unknown_feature_bit_on_a_volume_with_objects_refuses_the_mount() {
     let unknown = 1u64 << 62;
     let generation = fs.volume.generation();
     let device = set_newest_features(fs, 72, unknown);
-    let refused = Volume::mount(device, MountOptions::default()).map(|_| ());
+    let refused = slatefs_testkit::mount(device, MountOptions::default()).map(|_| ());
     assert_eq!(
         refused.map_err(|failure| failure.error),
         Err(SlateError::UnknownIncompatibleFeatures {
@@ -2841,7 +2874,7 @@ fn an_unknown_feature_bit_on_a_volume_with_objects_refuses_the_mount() {
     // which the first half of this test shows refusing the mount.
     let (fs, _, d, f) = small_tree();
     let device = set_newest_features(fs, 64, 1u64 << 62);
-    let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+    let mut volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
     let scope = Scope::dataset(A);
     assert_eq!(
         read_objects(&mut volume, &Nfc, |r| r.lookup(&scope, d.id, b"f")).map(|i| i.id),
@@ -2898,7 +2931,7 @@ fn records_breaking_the_name_rule_or_from_the_future_are_corrupt() {
     value.truncate(fixed);
     value[34..36].copy_from_slice(&3u16.to_le_bytes());
     value.extend_from_slice(b"a/b");
-    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    plant_data(&mut fs.volume, A, &object_key(f.id), &value);
     assert_eq!(
         fs.read(|r| r.inspect(&scope, f.id)).err(),
         Some(ObjectError::Corrupt)
@@ -2908,7 +2941,7 @@ fn records_breaking_the_name_rule_or_from_the_future_are_corrupt() {
     let mut value = raw_data(&mut fs.volume, A, &object_key(f.id)).unwrap();
     let future = fs.volume.generation() + 100;
     value[17..25].copy_from_slice(&future.to_le_bytes());
-    plant_data(&mut fs.volume, A, &object_key(f.id), Some(&value), None);
+    plant_data(&mut fs.volume, A, &object_key(f.id), &value);
     assert_eq!(
         fs.read(|r| r.inspect(&scope, f.id)).err(),
         Some(ObjectError::Corrupt)

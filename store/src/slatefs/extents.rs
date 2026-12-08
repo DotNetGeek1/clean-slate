@@ -388,6 +388,15 @@ pub(super) fn check_extents(
         };
         let tail = info.length % PAGE;
         if tail != 0 && extent.index == info.length / PAGE {
+            // An encrypted extent without its key record cannot be opened: the scrub reports it
+            // (`MissingKey`) instead of failing on it.
+            if sealing.encrypted
+                && security
+                    .get(store, &key_record_key(dataset, extent.id))?
+                    .is_none()
+            {
+                continue;
+            }
             load_plain(
                 store, sealing, security, dataset, *object, extent, generation, &mut page,
             )?;
