@@ -12,7 +12,6 @@
 //! the list itself retires. Because every node must be a distinct page of the volume, the
 //! walk ends after at most `page_count` nodes on any input.
 
-use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -22,7 +21,7 @@ use super::node::{
     decode_node, encode_node, record_cost, FreeRange, NodeBody, NodeExpectation, TreeId,
     DEFERRED_FREE_NEXT_OFFSET, NODE_HEADER_BYTES,
 };
-use super::space::PageRanges;
+use super::space::{PageRanges, PageSet};
 use super::{Corruption, SlateError};
 
 /// Ranges one list node holds: (4072 - 64) / 22 = 182.
@@ -58,7 +57,7 @@ pub fn read_deferred_list(
     page_count: u64,
 ) -> Result<DeferredList, SlateError> {
     let mut list = DeferredList::default();
-    let mut visited = BTreeSet::new();
+    let mut visited = PageSet::new();
     let mut at = head;
     let mut page = vec![0u8; PAGE_SIZE];
     while !at.is_null() {

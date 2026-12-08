@@ -74,7 +74,7 @@
 //! most as many, and holds at most [`MAX_METADATA_PAGES`] new metadata pages including the
 //! pool.
 
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -89,7 +89,7 @@ use super::free_tree::{
 };
 use super::geometry::{PageStore, FIRST_TREE_PAGE, PAGE_SIZE};
 use super::node::{record_cost, NodeExpectation, NODE_CAPACITY};
-use super::space::PageRanges;
+use super::space::{PageRanges, PageSet};
 use super::tree::{BTree, LeafPath, PageAllocator};
 use super::{Corruption, GeometryError, SlateError};
 
@@ -425,12 +425,18 @@ fn rebuild_bound(
     // Merges only ever join nodes of one level into a node that fits, and the rebuild makes
     // every removal before its first insert; so such a node is counted as full before the
     // inserts, and as taking every insert its level receives. Both over-count, never under.
-    let mut levels: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+    // The reached pages by depth (#711), each level in page order as `reach.nodes` yields
+    // them: indexed by depth, below the path length, so below `MAX_TREE_HEIGHT`. A depth no
+    // node reached is an empty level, which adds nothing.
+    let mut levels: Vec<Vec<u64>> = Vec::new();
     for (page, node) in &reach.nodes {
-        levels.entry(node.depth).or_default().push(*page);
+        if levels.len() <= node.depth {
+            levels.resize(node.depth + 1, Vec::new());
+        }
+        levels[node.depth].push(*page);
     }
     let mut splits = 0u64;
-    for pages in levels.values().rev() {
+    for pages in levels.iter().rev() {
         let mut level_inserts = 0u64;
         for page in pages {
             let node = reach.nodes.get(page).ok_or_else(internal)?;
@@ -741,9 +747,9 @@ pub struct SpaceTransaction {
     loaded_until: u64,
     /// Every page taken from F(N).
     taken: PageRanges,
-    metadata: BTreeSet<u64>,
-    payload: BTreeSet<u64>,
-    transient: BTreeSet<u64>,
+    metadata: PageSet,
+    payload: PageSet,
+    transient: PageSet,
     retired: PageRanges,
     retired_nodes: u64,
     freed_payload: u64,
@@ -775,9 +781,9 @@ impl SpaceTransaction {
             candidates: PageRanges::new(),
             loaded_until: FIRST_TREE_PAGE,
             taken: PageRanges::new(),
-            metadata: BTreeSet::new(),
-            payload: BTreeSet::new(),
-            transient: BTreeSet::new(),
+            metadata: PageSet::new(),
+            payload: PageSet::new(),
+            transient: PageSet::new(),
             retired: PageRanges::new(),
             retired_nodes: 0,
             freed_payload: 0,
@@ -1049,7 +1055,7 @@ impl SpaceTransaction {
             .checked_sub(count(self.metadata.len())?)
             .ok_or(SlateError::TransactionTooLarge)?;
         let mut target = INITIAL_POOL_PAGES.min(ceiling);
-        let mut pool = BTreeSet::new();
+        let mut pool = PageSet::new();
         let mut attempts = 0u32;
         loop {
             attempts = attempts.checked_add(1).ok_or_else(internal)?;
@@ -1094,7 +1100,7 @@ impl SpaceTransaction {
         &self,
         store: &mut StagedStore<'_, S>,
         old_free: &BTree,
-        pool: &BTreeSet<u64>,
+        pool: &PageSet,
         attempts: u32,
         grows: bool,
     ) -> Result<Option<CommitPlan>, SlateError> {
@@ -1120,7 +1126,7 @@ impl SpaceTransaction {
         // Step 3: the free tree's new paths, from the pool only.
         let mut pool_allocator = PoolAllocator {
             available: pool.clone(),
-            handed_out: BTreeSet::new(),
+            handed_out: PageSet::new(),
             replaced: Vec::new(),
             generation: self.generation,
             exhausted: false,
@@ -1342,7 +1348,7 @@ impl PageAllocator for SpaceTransaction {
     /// Records replaced nodes, all or nothing: a node this transaction wrote (birth N + 1)
     /// is released at once; an older one is retired into R(N + 1).
     fn retire_pages(&mut self, pages: &[PageRef]) -> Result<(), SlateError> {
-        let mut seen = BTreeSet::new();
+        let mut seen = PageSet::new();
         for at in pages {
             if !seen.insert(at.page) {
                 return Err(SlateError::InvalidRetirement { page: at.page });
@@ -1373,8 +1379,8 @@ impl PageAllocator for SpaceTransaction {
 /// The only allocator the free tree's own copy-on-write path ever sees: a fixed set of
 /// pool pages, already outside the proposed free set. It cannot take any other page.
 struct PoolAllocator {
-    available: BTreeSet<u64>,
-    handed_out: BTreeSet<u64>,
+    available: PageSet,
+    handed_out: PageSet,
     /// Nodes of F(N) the new paths replaced.
     replaced: Vec<PageRef>,
     generation: u64,
@@ -1392,7 +1398,7 @@ impl PageAllocator for PoolAllocator {
     }
 
     fn retire_pages(&mut self, pages: &[PageRef]) -> Result<(), SlateError> {
-        let mut seen = BTreeSet::new();
+        let mut seen = PageSet::new();
         for at in pages {
             let ours = self.handed_out.contains(&at.page);
             if !seen.insert(at.page)

@@ -2378,6 +2378,125 @@ fn n2_when_the_coordinator_fails_closed_every_queued_and_begun_request_is_answer
     assert_eq!(coord.run_once(), Err(ObjectError::Corrupt));
 }
 
+#[test]
+fn a_coordinator_failing_closed_answers_its_begun_operations_in_operation_order() {
+    // #711: begun operations are kept in `OperationId` order; the answers of a fail-closed
+    // coordinator come out in that order, as a map keyed by ID gave them, not in session order.
+    let device = coordinator_device();
+    let (mut coord, _) = coordinator_with_temporary(device);
+    let epoch = coord.boot_epoch();
+    let admin = SessionId::new(epoch, 1);
+    let named = ok_object(&request(
+        &mut coord,
+        admin,
+        2,
+        Mutation::Create {
+            scope: scope(),
+            folder: A,
+            name: b"named".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    ));
+    let write = |byte: u8| Mutation::Write {
+        scope: scope(),
+        file: named.id,
+        epoch: named.epoch,
+        offset: 0,
+        data: vec![byte; 10],
+        expected_revision: None,
+    };
+    // Begun in an order unlike the sessions' order.
+    let sessions: Vec<SessionId> = [24, 21, 25, 22, 23]
+        .into_iter()
+        .map(|number| SessionId::new(epoch, number))
+        .collect();
+    let mut begun = Vec::new();
+    for (at, session) in sessions.iter().enumerate() {
+        coord.admit(*session).unwrap();
+        let Begun::Operation(operation) = coord.begin(*session, 1, RequestTag::default()).unwrap()
+        else {
+            panic!()
+        };
+        coord.stage(operation, write(at as u8)).unwrap();
+        begun.push((*session, operation));
+    }
+    // One from the middle is committed and answered; another from the middle is abandoned and
+    // begun again, so its new, higher ID now comes last.
+    let (_, committed) = begun.remove(1);
+    coord.commit(committed).unwrap();
+    let done = coord.run().unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].operation, committed);
+    let (again, abandoned) = begun.remove(1);
+    coord.abandon(abandoned).unwrap();
+    let Begun::Operation(renewed) = coord.begin(again, 1, RequestTag::default()).unwrap() else {
+        panic!()
+    };
+    coord.stage(renewed, write(9)).unwrap();
+    begun.push((again, renewed));
+    assert!(renewed > abandoned);
+    // A kind 1 record planted on the live, named file: cleanup meets it and fails closed.
+    let orphan = Orphan {
+        dataset: A,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    coord
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    let ender = SessionId::new(epoch, 30);
+    coord.admit(ender).unwrap();
+    let made = request(
+        &mut coord,
+        ender,
+        1,
+        Mutation::CreateTemporary {
+            scope: scope(),
+            folder: A,
+        },
+    );
+    assert_eq!(status(&made), STATUS_OK);
+    coord.end_session(ender).unwrap();
+    for _ in 0..4 {
+        if coord.cleanup_error().is_some() {
+            break;
+        }
+        assert!(coord.run_once().unwrap().is_empty());
+    }
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    // Unsorted: the answers come out in ascending operation ID, which is begin order here.
+    let answered = coord.run_once().unwrap();
+    let operations: Vec<_> = answered.iter().map(|c| c.operation).collect();
+    let expected: Vec<_> = begun.iter().map(|(_, operation)| *operation).collect();
+    assert_eq!(operations, expected);
+    assert!(operations.windows(2).all(|pair| pair[0] < pair[1]));
+    for (completion, (session, _)) in answered.iter().zip(&begun) {
+        assert_eq!(completion.session, *session);
+        assert_eq!(
+            completion.disposition,
+            Disposition::Refused(ObjectError::Corrupt)
+        );
+    }
+    assert_eq!(coord.held_payload(), 0);
+}
+
 /// A device whose read number `fail_at` (counted from when it is set) fails once.
 struct FlakyReads {
     inner: FaultDevice,

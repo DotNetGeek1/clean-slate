@@ -149,7 +149,7 @@
 //! `UnknownOutcome`.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+use alloc::collections::{BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -789,11 +789,63 @@ impl<D> fmt::Debug for OpenError<D> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Session {
     /// The latest recorded sequence (0: none yet).
     latest: u64,
     outstanding: Option<OperationId>,
+}
+
+/// The admitted sessions, sorted by ID with no duplicates, found by binary search (#711): a
+/// sorted `Vec` rather than a `BTreeMap`. Inserting and removing move the entries after the
+/// slot, which stays cheap while the set is small. `admit` counts a new session against
+/// `max_sessions` (at most [`MAX_SESSIONS`]) but lets in, without the count, a session that
+/// already has a durable outcome record of this boot; so the coordinator's own bound is the
+/// larger of `max_sessions` and this boot's durable sessions. The storage service caps the
+/// sessions it admits at `MAX_SESSIONS` before it calls `admit` (its `holders` check). Above
+/// the bound inserts only get slower; the result is the same.
+#[derive(Debug, Default)]
+struct Sessions(Vec<(SessionId, Session)>);
+
+impl Sessions {
+    /// The slot of `session`, or where it would go.
+    fn at(&self, session: &SessionId) -> Result<usize, usize> {
+        self.0.binary_search_by(|(id, _)| id.cmp(session))
+    }
+
+    fn get(&self, session: &SessionId) -> Option<&Session> {
+        self.at(session).ok().map(|at| &self.0[at].1)
+    }
+
+    fn get_mut(&mut self, session: &SessionId) -> Option<&mut Session> {
+        self.at(session).ok().map(|at| &mut self.0[at].1)
+    }
+
+    fn contains_key(&self, session: &SessionId) -> bool {
+        self.at(session).is_ok()
+    }
+
+    /// Adds `session`, or replaces its value if present (as `BTreeMap::insert` does).
+    fn insert(&mut self, session: SessionId, value: Session) {
+        match self.at(&session) {
+            Ok(at) => self.0[at].1 = value,
+            Err(at) => self.0.insert(at, (session, value)),
+        }
+    }
+
+    /// Removes `session`, giving spare memory back as sessions go ([`give_back_spare`]): the
+    /// removal never fails or aborts for want of memory, as a map's could not.
+    fn remove(&mut self, session: &SessionId) {
+        if let Ok(at) = self.at(session) {
+            self.0.remove(at);
+            give_back_spare(&mut self.0);
+        }
+    }
+
+    /// The sessions in ID order.
+    fn keys(&self) -> impl Iterator<Item = &SessionId> {
+        self.0.iter().map(|(id, _)| id)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -856,7 +908,7 @@ pub struct Coordinator<D, N> {
     boot_epoch: u64,
     writable: bool,
     options: CoordinatorOptions,
-    sessions: BTreeMap<SessionId, Session>,
+    sessions: Sessions,
     /// Sessions with an outcome record in the current generation.
     durable: BTreeSet<SessionId>,
     /// Ended sessions whose records the next commit removes.
@@ -869,7 +921,14 @@ pub struct Coordinator<D, N> {
     /// Ended sessions whose end is complete (abandonment durable, record removed), not yet
     /// taken by [`Coordinator::take_released`].
     released: Vec<SessionId>,
-    building: BTreeMap<OperationId, Pending>,
+    /// Begun operations, in `OperationId` order (IDs are handed out increasing and pushed at
+    /// the end, as a map keyed by ID would iterate them), found linearly (#711): at most one
+    /// per admitted session (`begin` refuses a session with one outstanding), so no more than
+    /// the admitted sessions: the larger of `max_sessions` (at most [`MAX_SESSIONS`]) and this
+    /// boot's durable sessions, which `admit` lets in without the count; the storage service
+    /// caps the sessions it admits at `MAX_SESSIONS`. Above that a find only gets slower; the
+    /// result is the same.
+    building: Vec<Pending>,
     queue: VecDeque<Pending>,
     next_operation: u64,
     poisoned: bool,
@@ -1063,23 +1122,27 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         } else {
             boot_epoch.saturating_sub(1)
         };
-        let retiring = durable
+        // Inserted one by one rather than collected: collecting into a set links a slice sort
+        // (#711).
+        let mut retiring = BTreeSet::new();
+        for session in durable
             .iter()
             .filter(|session| session.boot_epoch() < keep_from)
-            .copied()
-            .collect();
+        {
+            retiring.insert(*session);
+        }
         Ok(Self {
             volume,
             names,
             boot_epoch,
             writable,
             options,
-            sessions: BTreeMap::new(),
+            sessions: Sessions::default(),
             durable,
             retiring,
             retired: BTreeSet::new(),
             released: Vec::new(),
-            building: BTreeMap::new(),
+            building: Vec::new(),
             queue: VecDeque::new(),
             next_operation: 1,
             poisoned: false,
@@ -1133,12 +1196,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Sessions counted against the bound: with an outcome record, or admitted.
     pub fn sessions_counted(&self) -> usize {
-        self.durable
-            .iter()
-            .chain(self.sessions.keys())
-            .filter(|session| session.boot_epoch() == self.boot_epoch)
-            .collect::<BTreeSet<_>>()
-            .len()
+        // Counted without collecting a set (which links a slice sort, #711): each durable
+        // session of this boot, then each admitted one of this boot without a record.
+        let current = |session: &&SessionId| session.boot_epoch() == self.boot_epoch;
+        let durable = self.durable.iter().filter(current).count();
+        let admitted = self
+            .sessions
+            .keys()
+            .filter(current)
+            .filter(|session| !self.durable.contains(session))
+            .count();
+        durable + admitted
     }
 
     pub const fn volume(&self) -> &Volume<D> {
@@ -1358,7 +1426,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Disposition::Refused(ObjectError::Corrupt),
             ));
         }
-        let begun: Vec<Pending> = core::mem::take(&mut self.building).into_values().collect();
+        let begun: Vec<Pending> = core::mem::take(&mut self.building);
         for member in &begun {
             self.finish(member);
             self.stranded.push(completion(
@@ -1416,16 +1484,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             .next_operation
             .checked_add(1)
             .ok_or(ObjectError::NoSpace)?;
-        self.building.insert(
+        self.building.push(Pending {
             operation,
-            Pending {
-                operation,
-                session,
-                sequence,
-                tag,
-                mutations: Vec::new(),
-            },
-        );
+            session,
+            sequence,
+            tag,
+            mutations: Vec::new(),
+        });
         if let Some(entry) = self.sessions.get_mut(&session) {
             entry.outstanding = Some(operation);
         }
@@ -1438,7 +1503,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.check_live()?;
         let pending = self
             .building
-            .get_mut(&operation)
+            .iter_mut()
+            .find(|pending| pending.operation == operation)
             .ok_or(ObjectError::InvalidName)?;
         if pending.mutations.len() >= MAX_OPERATION_MUTATIONS {
             return Err(ObjectError::TooLarge);
@@ -1464,10 +1530,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// length) is dropped, its sequence unused and its payload released.
     pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         self.check_live()?;
-        let pending = self
-            .building
-            .remove(&operation)
-            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.take_begun(operation)?;
         let valid = if pending.mutations.is_empty() {
             Err(ObjectError::InvalidName)
         } else {
@@ -1486,12 +1549,23 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// begun again. The storage service's way to drop an operation without ending the session
     /// (#545; it also works on a fail-closed coordinator).
     pub fn abandon(&mut self, operation: OperationId) -> Result<(), ObjectError> {
-        let pending = self
-            .building
-            .remove(&operation)
-            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.take_begun(operation)?;
         self.finish(&pending);
         Ok(())
+    }
+
+    /// Removes the begun `operation` ([`ObjectError::InvalidName`] if there is none), keeping
+    /// the rest in order, giving spare memory back as operations go ([`give_back_spare`]):
+    /// the removal never fails or aborts for want of memory, as a map's could not.
+    fn take_begun(&mut self, operation: OperationId) -> Result<Pending, ObjectError> {
+        let at = self
+            .building
+            .iter()
+            .position(|pending| pending.operation == operation)
+            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.building.remove(at);
+        give_back_spare(&mut self.building);
+        Ok(pending)
     }
 
     /// An operation leaves the coordinator (answered durably, refused, unknown, dropped at
@@ -1687,7 +1761,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         let take = self.queue.len().min(self.options.max_group);
         let mut members: Vec<Pending> = self.queue.drain(..take).collect();
-        let mut failed: BTreeMap<usize, ObjectError> = BTreeMap::new();
+        // A member's recorded failure, by its index in `members`: at most `max_group` (at most
+        // `MAX_GROUP_OPERATIONS`, checked by `check_writer`) slots. `members` only ever shrinks
+        // from the end, so a slot past its length is never read again.
+        let mut failed: Vec<Option<ObjectError>> = alloc::vec![None; members.len()];
         let mut completions = Vec::new();
         let bound = 2 * members.len() + 2;
         for _ in 0..bound {
@@ -1726,8 +1803,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         for member in members.drain(index..).rev() {
                             self.queue.push_front(member);
                         }
-                    } else {
-                        failed.insert(index, error);
+                    } else if let Some(slot) = failed.get_mut(index) {
+                        *slot = Some(error);
                     }
                 }
                 Attempt::Refused(error) if members.len() > 1 => {
@@ -1735,12 +1812,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     for member in members.drain(keep..).rev() {
                         self.queue.push_front(member);
                     }
-                    failed.retain(|index, _| *index < keep);
+                    failed.truncate(keep);
                     let _ = error;
                 }
                 Attempt::Refused(error) | Attempt::NotOpened(error) => {
                     for (index, member) in members.iter().enumerate() {
-                        let error = failed.get(&index).copied().unwrap_or(error);
+                        let error = failed.get(index).copied().flatten().unwrap_or(error);
                         self.finish(member);
                         completions.push(completion(member, Disposition::Refused(error)));
                     }
@@ -1834,7 +1911,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut size = RETIRE_BATCH;
         while !self.retiring.is_empty() {
             let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
-            match self.attempt(&[], &BTreeMap::new(), &batch) {
+            match self.attempt(&[], &[], &batch) {
                 Attempt::Committed { .. } => {
                     for session in &batch {
                         self.retiring.remove(session);
@@ -1940,7 +2017,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     fn attempt(
         &mut self,
         members: &[Pending],
-        failed: &BTreeMap<usize, ObjectError>,
+        failed: &[Option<ObjectError>],
         retiring: &[SessionId],
     ) -> Attempt {
         let names: &dyn NameCheck = &self.names;
@@ -1963,7 +2040,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 };
                 writer.set_temporary_limit(limit);
                 for (index, member) in members.iter().enumerate() {
-                    if let Some(error) = failed.get(&index) {
+                    if let Some(error) = failed.get(index).and_then(Option::as_ref) {
                         results.push(Err(*error));
                         continue;
                     }
@@ -2155,6 +2232,27 @@ pub fn check_outcome_records<D: BlockDevice>(volume: &mut Volume<D>) -> Result<u
     durable_sessions(volume).map(|found| found.len())
 }
 
+/// Gives a vector's spare memory back after a removal, as a map's nodes would be (#711): once
+/// a quarter or less of the capacity is in use, it comes down to twice the length, the
+/// entries in the same order; an empty vector is freed outright. It never fails or aborts for
+/// want of memory: the smaller block is reserved fallibly (the service's allocator has no
+/// `realloc`, so shrinking in place would allocate), and when it cannot be had the vector and
+/// its capacity are simply kept.
+fn give_back_spare<T>(items: &mut Vec<T>) {
+    if items.len() > items.capacity() / 4 {
+        return;
+    }
+    if items.is_empty() {
+        *items = Vec::new();
+        return;
+    }
+    let mut smaller = Vec::new();
+    if smaller.try_reserve_exact(items.len() * 2).is_ok() {
+        smaller.append(items);
+        *items = smaller;
+    }
+}
+
 /// Applies an operation's mutations in order; on failure, the index of the one that failed.
 fn run_operation(
     writer: &mut ObjectWriter<'_>,
@@ -2197,5 +2295,169 @@ fn completion(member: &Pending, disposition: Disposition) -> Completion {
         session: member.session,
         sequence: member.sequence,
         disposition,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The sorted session vector (#711) against `BTreeMap`, the map it replaces.
+    use super::*;
+    use std::collections::BTreeMap;
+
+    /// A small deterministic generator (xorshift64), so the random runs repeat.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    fn value(latest: u64) -> Session {
+        Session {
+            latest,
+            outstanding: (latest % 3 == 0).then_some(OperationId(latest)),
+        }
+    }
+
+    fn same(sessions: &Sessions, model: &BTreeMap<SessionId, Session>) {
+        assert_eq!(sessions.0.len(), model.len());
+        assert!(
+            sessions.keys().eq(model.keys()),
+            "same IDs in the same order"
+        );
+        for (id, session) in model {
+            assert_eq!(sessions.get(id), Some(session));
+            assert!(sessions.contains_key(id));
+        }
+    }
+
+    #[test]
+    fn sessions_stay_sorted_without_duplicates() {
+        let mut sessions = Sessions::default();
+        for number in [5, 1, 9, 1, 3, 9, 7] {
+            sessions.insert(SessionId::new(2, number), value(number));
+        }
+        let numbers: Vec<u64> = sessions
+            .keys()
+            .map(|id| u64::from_be_bytes(id.bytes()[8..].try_into().unwrap()))
+            .collect();
+        assert_eq!(numbers, [1, 3, 5, 7, 9]);
+        // An earlier boot epoch sorts first, as the big-endian ID bytes order it.
+        sessions.insert(SessionId::new(1, 100), value(100));
+        assert_eq!(sessions.keys().next(), Some(&SessionId::new(1, 100)));
+    }
+
+    #[test]
+    fn inserting_a_present_session_replaces_its_value() {
+        let mut sessions = Sessions::default();
+        let id = SessionId::new(1, 4);
+        sessions.insert(id, value(1));
+        sessions.insert(id, value(6));
+        assert_eq!(sessions.0.len(), 1);
+        assert_eq!(sessions.get(&id), Some(&value(6)));
+        sessions.get_mut(&id).unwrap().latest = 8;
+        assert_eq!(sessions.get(&id).map(|found| found.latest), Some(8));
+    }
+
+    #[test]
+    fn removal_takes_only_the_named_session() {
+        let mut sessions = Sessions::default();
+        for number in 0..8 {
+            sessions.insert(SessionId::new(1, number), value(number));
+        }
+        sessions.remove(&SessionId::new(1, 3));
+        sessions.remove(&SessionId::new(1, 3));
+        sessions.remove(&SessionId::new(2, 3));
+        assert_eq!(sessions.0.len(), 7);
+        assert!(!sessions.contains_key(&SessionId::new(1, 3)));
+        assert!(sessions.get(&SessionId::new(1, 3)).is_none());
+        assert!(sessions.get_mut(&SessionId::new(1, 3)).is_none());
+        for number in (0..8).filter(|number| *number != 3) {
+            assert!(sessions.contains_key(&SessionId::new(1, number)));
+        }
+    }
+
+    #[test]
+    fn sessions_hold_the_bound() {
+        // MAX_SESSIONS entries, inserted in descending order (every insert at the front).
+        let mut sessions = Sessions::default();
+        let mut model = BTreeMap::new();
+        for number in (0..MAX_SESSIONS as u64).rev() {
+            let id = SessionId::new(3, number * 7);
+            sessions.insert(id, value(number));
+            model.insert(id, value(number));
+        }
+        same(&sessions, &model);
+        for number in (0..MAX_SESSIONS as u64).step_by(2) {
+            let id = SessionId::new(3, number * 7);
+            sessions.remove(&id);
+            model.remove(&id);
+        }
+        same(&sessions, &model);
+    }
+
+    #[test]
+    fn removing_sessions_gives_their_memory_back() {
+        let mut sessions = Sessions::default();
+        for number in 0..MAX_SESSIONS as u64 {
+            sessions.insert(SessionId::new(1, number), value(number));
+        }
+        for number in 0..MAX_SESSIONS as u64 - 10 {
+            sessions.remove(&SessionId::new(1, number));
+            assert!(sessions.0.capacity() < 4 * (sessions.0.len() + 1));
+            // The sessions left are still in order after each shrink.
+            assert!(sessions.keys().eq((number + 1..MAX_SESSIONS as u64)
+                .map(|left| SessionId::new(1, left))
+                .collect::<Vec<_>>()
+                .iter()));
+        }
+        for number in MAX_SESSIONS as u64 - 10..MAX_SESSIONS as u64 {
+            sessions.remove(&SessionId::new(1, number));
+        }
+        assert_eq!(
+            sessions.0.capacity(),
+            0,
+            "nothing kept once every session has gone"
+        );
+    }
+
+    #[test]
+    fn sessions_match_a_btree_map_on_random_operations() {
+        for seed in 1..=16u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut sessions = Sessions::default();
+            let mut model: BTreeMap<SessionId, Session> = BTreeMap::new();
+            for _ in 0..4_000 {
+                let roll = rng.next();
+                // A small ID space, so inserts hit present IDs and removals hit absent ones.
+                let id = SessionId::new(roll % 3, (roll >> 8) % 300);
+                let latest = rng.next() % 1_000;
+                match roll >> 60 {
+                    0..=7 => {
+                        sessions.insert(id, value(latest));
+                        model.insert(id, value(latest));
+                    }
+                    8..=12 => {
+                        sessions.remove(&id);
+                        model.remove(&id);
+                    }
+                    _ => {
+                        if let Some(found) = sessions.get_mut(&id) {
+                            found.latest = latest;
+                        }
+                        if let Some(found) = model.get_mut(&id) {
+                            found.latest = latest;
+                        }
+                    }
+                }
+                assert_eq!(sessions.contains_key(&id), model.contains_key(&id));
+                assert_eq!(sessions.get(&id), model.get(&id));
+            }
+            same(&sessions, &model);
+        }
     }
 }
