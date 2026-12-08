@@ -87,6 +87,8 @@ pub mod service;
 pub mod slatefs;
 #[cfg(feature = "slatefs-migration")]
 pub mod slatefs_migrate;
+#[cfg(feature = "slatefs-service")]
+pub mod slatefs_service;
 
 use alloc::string::String;
 use alloc::vec;

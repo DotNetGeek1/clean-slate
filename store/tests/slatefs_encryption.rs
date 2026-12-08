@@ -26,6 +26,7 @@ use clean_slate_store::slatefs::crypto::{
     open_extent, CryptoError, EntropyError, EntropySource, ExtentIdentity, ExtentPlace,
     FixtureKeyProvider, KeyProvider, KeyRecord, EXTENT_BYTES, KEY_BYTES,
 };
+use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
     check_orphan_records, check_volume_namespace, commit_objects, encode_extent, extent_key,
     fixture_secret, format, key_record_key, read_objects, rotate_key_epoch, rotate_key_epoch_step,
@@ -1058,7 +1059,10 @@ fn abandonment_removes_keys_only_after_the_fence_and_a_control_that_does_not_is_
 type Coord = Coordinator<FaultDevice, Nfc>;
 
 fn request(coord: &mut Coord, session: SessionId, sequence: u64, mutation: Mutation) -> Completion {
-    let Begun::Operation(operation) = coord.begin(session, sequence).unwrap() else {
+    let Begun::Operation(operation) = coord
+        .begin(session, sequence, RequestTag::default())
+        .unwrap()
+    else {
         panic!("duplicate");
     };
     coord.stage(operation, mutation).unwrap();

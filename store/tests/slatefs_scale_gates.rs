@@ -51,6 +51,7 @@ use std::time::{Duration, Instant};
 
 use clean_slate_block::fault_device::SplitMix64 as Rng;
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
+use clean_slate_store::slatefs::RequestTag;
 use clean_slate_store::slatefs::{
     check_volume_namespace, commit_objects, extent_key, format, free_tree_identity,
     read_deferred_list, read_free_tree, read_objects, BTree, Begun, CacheStats, Committed,
@@ -665,7 +666,7 @@ fn run_size(size: Size, seed: u64) -> Result<Report, String> {
         for session in 0..GROUP_SESSIONS {
             let id = SessionId::new(epoch, 1_000 + session);
             let begun = coordinator
-                .begin(id, round as u64 + 1)
+                .begin(id, round as u64 + 1, RequestTag::default())
                 .map_err(|error| format!("begin: {error:?}"))?;
             let Begun::Operation(operation) = begun else {
                 return Err(format!("round {round} session {session}: a duplicate"));

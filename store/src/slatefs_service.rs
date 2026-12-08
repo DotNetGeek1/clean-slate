@@ -1,0 +1,1603 @@
+//! The storage service on a SlateFS volume, slice 1 of FS3 (#550): `docs/SLATEFS-CORE.md`
+//! section 7 and the #550 slice 1 entry of its amendment log.
+//!
+//! Everything here runs on the host and is tested against the real engine; nothing here is
+//! linked into the storage service binary. The module exists only with the store's
+//! `slatefs-service` feature, which the binary does not turn on, so the shipped image is
+//! unchanged (slice 4 wires it in, after the size pass of #711). It lives outside the engine
+//! (`slatefs/`), so it may use the native ABI's v2 types; the engine is reached only through
+//! its public API.
+//!
+//! **Which engine serves a disk** ([`detect`]). Only what is on the disk decides. The v4
+//! superblock magic in either superblock block keeps the v4 path; the SlateFS selector magic
+//! in the first sector of any of the four selector copies selects this module; a disk whose
+//! v4 superblock blocks and SlateFS genesis pages (0 to 6) are all zero is blank (the v4 path
+//! formats it); anything else is unknown (the v4 path refuses it without writing). All four
+//! copies and the genesis pages are looked at because a SlateFS volume whose selector sectors
+//! were destroyed reads blank in both v4 superblock blocks, and the v4 path would format it.
+//! Detection only reads. Nothing in this module ever formats.
+//!
+//! **Mount** ([`SlateService::start`]). Every check that can refuse (normal mount itself, the
+//! record features, the boot plan) runs on a read-only mount, which never writes; only then is
+//! the volume mounted read-write (which may restore degraded selector redundancy) with the
+//! 4 MiB page cache. A volume normal mount refuses is reported as such
+//! ([`Notice::MountRefused`]) and nothing is served: no older generation is mounted, and the
+//! read-only administrative inspection is offered, not opened
+//! ([`SlateService::into_recovery_inspection`] is the explicit entry point).
+//!
+//! **Boot or restart** ([`boot_plan`]). A pure function of what the kernel hands the instance
+//! (#709) and the volume record's boot epoch: nothing handed over is a new boot
+//! (`start_boot`); an epoch equal to the volume's is a same-boot restart (`resume`); a
+//! handed-over 0, or one that differs from the volume's, is refused and nothing is served.
+//!
+//! **Requests** ([`SlateService::serve`]). The kernel-attested values ([`Attested`], from the
+//! kernel-written part of the frame, never from the client's header) give the session, the
+//! holder and the capability; a session number is bound to the holder of its first request.
+//! Once the volume has failed closed (an inconsistent orphan state, found by cleanup or, for a
+//! record already there, when the coordinator opens), every client request, reads included,
+//! answers `Corrupt` (owner ruling 2026-12-08), from the first request on. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
+//! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
+//! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
+//! names a fixed launch ID or maps one by name. Reads take no admission slot: an admitted
+//! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
+//! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
+//! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
+//! step; anything that fails before `commit` is `abandon`ed. `Denied` and out of scope answer
+//! `NotFound` with the same status, generation and length as absence; the time taken can
+//! differ (an out-of-scope object costs an ancestry walk).
+//!
+//! **Sequences and re-sends** (owner ruling 2026-12-08). Reads and `COMMIT` echo their
+//! sequence. A mutation's sequence is its session's mutation sequence (the latest recorded
+//! plus one), and its outcome is recorded with the request's tag. The completion's generation
+//! is the one that recorded the outcome, or 0 when nothing was recorded and the sequence is
+//! still free: a non-zero generation means the sequence is used, without exception. The same
+//! sequence with the identical request (through the same capability) returns the recorded
+//! outcome (or, if nothing was recorded, runs once); with a different request, or for an older
+//! sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2 has
+//! no inquiry operation: after `UnknownOutcome` the client re-sends the
+//! identical request with the same sequence, and that re-send is the inquiry.
+//!
+//! **Unknown outcomes.** Answered [`V2Status::UnknownOutcome`]; the volume is reopened and the
+//! coordinator resumed with the same boot epoch. The service never runs the operation again
+//! on its own; only the client's identical re-send can, and only if it was not recorded.
+//!
+//! **Sessions end** ([`SlateService::session_ended`]) when the kernel says so (#710): the end
+//! is queued and presented a few per step; the coordinator abandons the session's temporaries
+//! and retires its record, and the session is refused meanwhile. The end is offered for
+//! acknowledgement to the kernel ([`SlateService::take_acknowledgeable`]) only once both are
+//! durable; then the service forgets the session. After a reopen, every end still waiting for
+//! retirement is presented again.
+//!
+//! **Housekeeping** ([`SlateService::idle`], [`SlateService::after_completion`]): one
+//! `run_once` per idle call while `housekeeping_pending()` and neither `housekeeping_blocked()`
+//! nor `housekeeping_failed()`; while either is set, only after a client commit or a timer
+//! tick, once; and under sustained requests one step every [`HOUSEKEEPING_EVERY`] completions.
+//! It never loops on its own.
+//!
+//! **Encrypted volumes** (#713): a volume with encrypted extents (incompatible bit 0) is
+//! refused on the read-only probe mount with [`Notice::UnservableFeatures`]: not served, nothing
+//! written. Key attachment, a real key provider and an entropy source are slice 4 / #555.
+//!
+//! **Slice 4 blockers** (`docs/SLATEFS-CORE.md`, this slice's entry, item 16): a session end
+//! whose abandonment is refused for space on a full volume cannot be acknowledged, so the
+//! kernel's 48 pending ends fill and new v2 sessions get `EAGAIN`; and a double `start_boot` in
+//! one kernel boot retires the previous boot's outcome records one boot early.
+//!
+//! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
+//! constants, the session tables at `MAX_SESSIONS` included. An ended session is kept only
+//! until its outcome record is retired, so nothing grows with the sessions ended in a boot.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, VecDeque};
+use alloc::vec::Vec;
+use core::fmt;
+
+use clean_slate_block::{BlockDevice, BlockIoError};
+use clean_slate_native_abi::object::FolderEntryKind;
+use clean_slate_native_abi::storage_v2::{
+    decode_v2_rename, validate_v2_cursor, validate_v2_name, V2Attestation, V2Completion, V2Header,
+    V2Op, V2Record, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_ATTESTATION_BYTES,
+    V2_COMPLETION_BYTES, V2_FRAME_PAYLOAD_BYTES, V2_HEADER_BYTES, V2_MAX_SLICE_BYTES,
+    V2_NO_REVISION_CHECK,
+};
+use clean_slate_service_fixtures::{
+    ObjectServiceRequest, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES,
+    STORAGE_SERVICE_HEAP_BYTES,
+};
+
+use crate::slatefs::{
+    Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
+    MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
+    RecoveryInspection, RequestTag, ResultObject, Scope, SessionId, SlateError, Volume,
+    DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
+    MAX_SESSIONS, PAGE_SIZE, SELECTOR_MAGIC, TEMPORARY_NAME,
+};
+use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
+
+// --- Memory -------------------------------------------------------------------------------
+
+/// The service's heap: what the kernel maps for the object service.
+pub const SERVICE_HEAP_BYTES: usize = STORAGE_SERVICE_HEAP_BYTES as usize;
+/// The clean page cache (section 9: 4 MiB).
+pub const SERVICE_CACHE_BYTES: usize = DEFAULT_CACHE_BYTES;
+/// The most `Write` payload the coordinator may hold. One request runs at a time and is
+/// begun, staged and committed in one step, so it never holds more than one request's data:
+/// the 64 KiB a request carries, the least the coordinator accepts.
+pub const SERVICE_HELD_PAYLOAD_BYTES: usize = MAX_IO_BYTES;
+/// The bound on the cache's index per cached page that the #557 tests pin (125 bytes
+/// measured; 160 allowed).
+pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
+/// The bound on what one session costs in the session tables, each of which holds at most
+/// `MAX_SESSIONS` entries: the coordinator's session map (16-byte ID, 24-byte state), its
+/// durable set (16) and its set of ended sessions awaiting retirement (16); this module's
+/// holder binding (16), ended map (16), queued end (16) and acknowledgeable end (16); with
+/// ordered-map node overhead. The host measurement checks the per-session figure.
+pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
+/// Served requests between two housekeeping steps under sustained load
+/// ([`SlateService::after_completion`]).
+pub const HOUSEKEEPING_EVERY: u64 = 16;
+/// Session ends attempted per step.
+pub const ENDS_PER_STEP: usize = 4;
+
+const _: () = assert!(SERVICE_CACHE_BYTES == 4 * 1024 * 1024);
+const _: () = assert!(DIRTY_PLAN_BYTES == 5 * 256 * 1024);
+const _: () = assert!(SERVICE_HEAP_BYTES == 8 * 1024 * 1024);
+// The frame's payload is the header, then the attestation, as `decode_v2_frame` reads it.
+const _: () = assert!(V2_HEADER_BYTES + V2_ATTESTATION_BYTES == V2_FRAME_PAYLOAD_BYTES);
+
+/// How the service's heap is spent, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    pub heap: usize,
+    pub cache: usize,
+    pub dirty_plan: usize,
+    pub held_payload: usize,
+    /// The cache's index at its full page count.
+    pub cache_index: usize,
+    /// The request frame, the kernel's staging copy of a request's input and the buffer the
+    /// completion and its output are built in.
+    pub ipc: usize,
+    /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
+    pub session_tables: usize,
+    /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's own
+    /// overhead. Nothing here grows with the number of sessions ended in a boot.
+    pub remainder: usize,
+}
+
+/// Why the budget does not add up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BudgetError {
+    /// The fixed parts overflow or exceed the heap.
+    Exceeded,
+}
+
+/// The heap's split for a cache of `cache` bytes and a coordinator holding at most
+/// `held_payload` bytes of write payload, by checked arithmetic.
+pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, BudgetError> {
+    let cache_index = (cache / PAGE_SIZE)
+        .checked_mul(CACHE_INDEX_BYTES_PER_PAGE)
+        .ok_or(BudgetError::Exceeded)?;
+    let ipc = [
+        OBJECT_SERVICE_REQUEST_BYTES,
+        OBJECT_MAX_BUFFER_PAYLOAD_BYTES,
+        V2_MAX_SLICE_BYTES,
+    ]
+    .iter()
+    .try_fold(0usize, |sum, part| sum.checked_add(*part))
+    .ok_or(BudgetError::Exceeded)?;
+    let session_tables = MAX_SESSIONS
+        .checked_mul(SESSION_TABLE_BYTES_PER_SESSION)
+        .ok_or(BudgetError::Exceeded)?;
+    let fixed = [
+        cache,
+        DIRTY_PLAN_BYTES,
+        held_payload,
+        cache_index,
+        ipc,
+        session_tables,
+    ]
+    .iter()
+    .try_fold(0usize, |sum, part| sum.checked_add(*part))
+    .ok_or(BudgetError::Exceeded)?;
+    let remainder = SERVICE_HEAP_BYTES
+        .checked_sub(fixed)
+        .ok_or(BudgetError::Exceeded)?;
+    Ok(MemoryBudget {
+        heap: SERVICE_HEAP_BYTES,
+        cache,
+        dirty_plan: DIRTY_PLAN_BYTES,
+        held_payload,
+        cache_index,
+        ipc,
+        session_tables,
+        remainder,
+    })
+}
+
+/// The coordinator's bounds in the service.
+pub fn service_options() -> CoordinatorOptions {
+    CoordinatorOptions {
+        max_held_payload: SERVICE_HELD_PAYLOAD_BYTES,
+        ..CoordinatorOptions::default()
+    }
+}
+
+// --- Format -------------------------------------------------------------------------------
+
+/// The incompatible features a volume the service serves must have: outcome records (#544)
+/// and orphan records (#545).
+pub const SERVICE_INCOMPATIBLE: u64 = INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
+
+/// The format request for a volume this service will serve, for an explicit formatter (the
+/// lane's, on the host; later the authorised user interface). The service itself never
+/// formats. Only a blank target is accepted.
+pub fn service_format_request(
+    sector_size: u32,
+    page_count: u64,
+    volume_uuid: [u8; 16],
+) -> FormatRequest {
+    FormatRequest {
+        sector_size,
+        page_count,
+        volume_uuid,
+        features: Features {
+            incompatible: SERVICE_INCOMPATIBLE,
+            ..Features::default()
+        },
+        unicode_version: clean_slate_names::UNICODE_VERSION,
+        overwrite: Overwrite::BlankOnly,
+    }
+}
+
+// --- Request tags -------------------------------------------------------------------------
+
+/// The tag the coordinator records with a mutation's outcome (#550 owner ruling 2026-12-08):
+/// 64-bit FNV-1a over a versioned, length-delimited encoding of everything that makes the
+/// request what it is: the op, object ID, epoch, expected revision, `arg`, destination epoch,
+/// the capability's resource ID and the whole input (names and payload). The sequence is not in
+/// it: the record is keyed by the session and holds the sequence.
+///
+/// Its only job is to tell an identical re-send from a different request on the same sequence.
+/// The only party that can choose requests on a session is that session's client, which can at
+/// most get back its own earlier outcome, so collision resistance against an adversary is not
+/// needed and FNV gives none; accidental collisions between two different requests are about
+/// 2^-64 for unstructured inputs. Not CRC-32C twice with different prefixes: CRC is linear, so
+/// for inputs of one length two prefixed CRCs collide together, which leaves 32 bits.
+pub fn request_tag(header: &V2Header, input: &[u8], capability: u64) -> RequestTag {
+    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = OFFSET;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+    };
+    feed(b"clean-slate v2 request tag 1\0");
+    feed(&header.op.as_u16().to_le_bytes());
+    for word in [
+        header.object_id,
+        header.epoch,
+        header.expected_revision,
+        header.arg,
+        header.destination_epoch,
+        capability,
+        input.len() as u64,
+    ] {
+        feed(&word.to_le_bytes());
+    }
+    feed(input);
+    RequestTag(hash)
+}
+
+// --- Detection ----------------------------------------------------------------------------
+
+/// What the first sectors of a disk say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiskKind {
+    /// A v4 store's superblock magic: the v4 path.
+    V4,
+    /// A SlateFS selector copy's magic: this module.
+    SlateFs,
+    /// Every byte of the two v4 superblock blocks and of the pages SlateFS genesis writes
+    /// (pages 0 to 6) is zero: the v4 path, which formats it as v4.
+    Blank,
+    /// Something neither knows: the v4 path, which refuses it without writing.
+    Unknown,
+}
+
+impl DiskKind {
+    /// Whether the disk goes to the v4 engine, unchanged.
+    pub const fn is_v4_path(self) -> bool {
+        !matches!(self, Self::SlateFs)
+    }
+}
+
+/// Reads the two v4 superblock blocks and the pages SlateFS genesis writes (pages 0 to 6: the
+/// four selector copies and the first tree roots) and says which engine the disk belongs to.
+/// "Blank" is precise: every one of those bytes zero. A SlateFS volume whose selector sectors
+/// were all destroyed still has tree pages there, so it is `Unknown` (the v4 path refuses it
+/// without writing), never blank. Reads only.
+pub fn detect<D: BlockDevice>(device: &mut D) -> Result<DiskKind, BlockIoError> {
+    let geometry = device.geometry();
+    let sector = geometry.logical_block_size() as usize;
+    let mut bytes = alloc::vec![0u8; sector];
+    let mut v4 = false;
+    let mut all_zero = true;
+    for lba in 0..SUPERBLOCK_SLOTS.min(geometry.block_count()) {
+        device.read_blocks(lba, 1, &mut bytes)?;
+        v4 |= superblock_format_version(&bytes).is_some();
+        all_zero &= bytes.iter().all(|byte| *byte == 0);
+    }
+    if v4 {
+        return Ok(DiskKind::V4);
+    }
+    let mut slatefs = false;
+    if sector == 512 || sector == PAGE_SIZE {
+        let per_page = (PAGE_SIZE / sector) as u64;
+        for page in 0..GENESIS_RESERVED_PAGES {
+            for index in 0..per_page {
+                let lba = page * per_page + index;
+                if lba >= geometry.block_count() {
+                    break;
+                }
+                device.read_blocks(lba, 1, &mut bytes)?;
+                if page < 4 && index == 0 {
+                    slatefs |= bytes.starts_with(&SELECTOR_MAGIC);
+                }
+                all_zero &= bytes.iter().all(|byte| *byte == 0);
+            }
+        }
+    }
+    Ok(if slatefs {
+        DiskKind::SlateFs
+    } else if all_zero {
+        DiskKind::Blank
+    } else {
+        DiskKind::Unknown
+    })
+}
+
+// --- Boot ---------------------------------------------------------------------------------
+
+/// What an instance does with the volume's boot epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootPlan {
+    /// A new boot: `start_boot`.
+    StartBoot,
+    /// A same-boot restart: `resume` with this epoch.
+    Resume(u64),
+    /// Neither is safe: serve nothing.
+    Refuse(BootRefusal),
+}
+
+/// Why the boot plan refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootRefusal {
+    /// The kernel handed over epoch 0, which no `start_boot` produces.
+    ZeroEpoch,
+    /// The kernel handed over an epoch the volume does not hold: another instance moved the
+    /// volume on, or this is not the volume the boot started on.
+    EpochMismatch { handed_over: u64, volume: u64 },
+}
+
+/// The boot plan for an instance the kernel handed `handed_over` (#709: the epoch an earlier
+/// instance of this boot reported after its `start_boot` succeeded, or `None` for the boot's
+/// first instance) on a volume whose record holds `volume_epoch`.
+pub const fn boot_plan(handed_over: Option<u64>, volume_epoch: u64) -> BootPlan {
+    match handed_over {
+        None => BootPlan::StartBoot,
+        Some(0) => BootPlan::Refuse(BootRefusal::ZeroEpoch),
+        Some(epoch) if epoch == volume_epoch => BootPlan::Resume(epoch),
+        Some(epoch) => BootPlan::Refuse(BootRefusal::EpochMismatch {
+            handed_over: epoch,
+            volume: volume_epoch,
+        }),
+    }
+}
+
+// --- Housekeeping -------------------------------------------------------------------------
+
+/// Whether an idle call may run one housekeeping commit: work is pending, and housekeeping is
+/// neither blocked nor failed, or a client commit or a timer tick armed one more try.
+pub const fn housekeeping_may_run(pending: bool, blocked: bool, failed: bool, armed: bool) -> bool {
+    pending && (!(blocked || failed) || armed)
+}
+
+// --- Attestation and scope ----------------------------------------------------------------
+
+/// What the kernel attests about a v2 request: the frame's kernel-written fields. Nothing in it
+/// comes from the client's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Attested {
+    /// The client's pid.
+    pub holder: u64,
+    /// The client's kernel session number (its live instance generation; 0 for none).
+    pub session: u64,
+    /// The resource ID of the capability the request came through.
+    pub capability: u64,
+    /// That capability's rights bits.
+    pub rights: u64,
+    /// The slice's capacity.
+    pub capacity: u64,
+    /// The frame's epoch: the capability's when the request names the capability's own
+    /// object, else unbound.
+    pub epoch: u64,
+}
+
+/// A v2 request as the kernel hands it to the service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct V2Request {
+    pub header: V2Header,
+    pub attested: Attested,
+}
+
+/// The header and the attestation of a v2 frame (`OBJECT_OP_V2_REQUEST`), or `None` for a
+/// frame that is not one or does not decode.
+pub fn decode_v2_frame(frame: &ObjectServiceRequest) -> Option<V2Request> {
+    if frame.op != OBJECT_OP_V2_REQUEST || frame.flags != OBJECT_REQUEST_V2 {
+        return None;
+    }
+    let header = V2Header::decode(&frame.payload[..V2_HEADER_BYTES]).ok()?;
+    let attestation: V2Attestation = V2Attestation::decode(
+        &frame.payload[V2_HEADER_BYTES..V2_HEADER_BYTES + V2_ATTESTATION_BYTES],
+    )?;
+    Some(V2Request {
+        header,
+        attested: Attested {
+            holder: attestation.holder,
+            session: attestation.session,
+            capability: attestation.capability,
+            rights: attestation.rights,
+            capacity: attestation.capacity,
+            epoch: frame.epoch,
+        },
+    })
+}
+
+/// Turns a kernel capability into the engine scope it reaches. The production one is the alias
+/// record's (#706); until then the service has [`NoAliases`].
+pub trait CapabilityScopes {
+    /// The scope capability `capability` (frame epoch `epoch`, rights `rights`) reaches for
+    /// `holder`, or `None`. All four are the kernel's.
+    fn scope(&mut self, capability: u64, epoch: u64, rights: u64, holder: u64) -> Option<Scope>;
+}
+
+/// Resolves no capability: until alias records exist (#706), no fixed launch ID or folder
+/// handle names a SlateFS folder, so every request is `NotFound`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoAliases;
+
+impl CapabilityScopes for NoAliases {
+    fn scope(&mut self, _: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
+        None
+    }
+}
+
+/// The service's name check: the names crate's `validate` (NFC and the structural rules),
+/// pinned to its Unicode version. It never normalises.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ServiceNames;
+
+impl NameCheck for ServiceNames {
+    fn unicode_version(&self) -> u32 {
+        clean_slate_names::UNICODE_VERSION
+    }
+
+    fn is_nfc(&self, name: &str) -> bool {
+        clean_slate_names::validate(name.as_bytes()).is_ok()
+    }
+}
+
+// --- Notices ------------------------------------------------------------------------------
+
+/// What the service tells the person (on the console).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Notice {
+    /// Normal mount refused the volume: nothing is served and no older state is mounted.
+    MountRefused(SlateError),
+    /// The boot plan refused.
+    BootRefused(BootRefusal),
+    /// The volume lacks incompatible features the service needs (these bits).
+    MissingFeatures { missing: u64 },
+    /// The volume has features this build of the service cannot serve (these bits): today
+    /// only encrypted extents (bit 0), for which it would need keys it cannot attach yet.
+    UnservableFeatures { present: u64 },
+    /// The coordinator could not open.
+    OpenFailed(ObjectError),
+    /// Serving, with this boot epoch (for the kernel's handover, #709).
+    Serving { boot_epoch: u64, resumed: bool },
+    /// The mount found the selector copies degraded; `restored` says whether the mount put
+    /// full redundancy back.
+    DegradedRedundancy { restored: bool },
+    /// The coordinator failed closed on an inconsistent orphan state.
+    CleanupFailedClosed(ObjectError),
+    /// Housekeeping suspended after repeated failures.
+    HousekeepingSuspended(ObjectError),
+    /// A commit's outcome was unknown; the volume was reopened and the coordinator resumed.
+    Reopened,
+    /// Notices of `kind` dropped while one of that kind waited to be taken (this many).
+    Dropped { kind: &'static str, count: u64 },
+}
+
+impl Notice {
+    /// The notice's kind, as `Dropped` names it.
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::MountRefused(_) => "mount-refused",
+            Self::BootRefused(_) => "boot-refused",
+            Self::MissingFeatures { .. } => "missing-features",
+            Self::UnservableFeatures { .. } => "unservable-features",
+            Self::OpenFailed(_) => "open-failed",
+            Self::Serving { .. } => "serving",
+            Self::DegradedRedundancy { .. } => "degraded-redundancy",
+            Self::CleanupFailedClosed(_) => "cleanup-failed-closed",
+            Self::HousekeepingSuspended(_) => "housekeeping-suspended",
+            Self::Reopened => "reopened",
+            Self::Dropped { .. } => "dropped",
+        }
+    }
+}
+
+/// A session end the service may acknowledge to the kernel (#710): its temporaries'
+/// abandonment is durable and its outcome record removed, or it had nothing to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SessionEnd {
+    pub holder: u64,
+    pub session: u64,
+}
+
+impl fmt::Display for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MountRefused(error) => write!(
+                f,
+                "storage: the SlateFS volume refused normal mount ({error:?}); nothing is \
+                 served and no older state is mounted. Administrative recovery (read-only \
+                 inspection) is available on request."
+            ),
+            Self::BootRefused(refusal) => write!(
+                f,
+                "storage: the SlateFS volume was not opened ({refusal:?}); nothing is served."
+            ),
+            Self::MissingFeatures { missing } => write!(
+                f,
+                "storage: the SlateFS volume lacks incompatible features {missing:#x} the \
+                 service needs; nothing is served."
+            ),
+            Self::UnservableFeatures { present } => write!(
+                f,
+                "storage: the SlateFS volume has features {present:#x}{}; this build cannot open \
+                 it (it attaches no extent keys), so nothing is served and nothing is written.",
+                if present & INCOMPAT_ENCRYPTED_EXTENTS != 0 {
+                    " (its extents are encrypted)"
+                } else {
+                    ""
+                }
+            ),
+            Self::OpenFailed(error) => write!(
+                f,
+                "storage: the SlateFS volume could not be opened for writing ({error:?}); \
+                 nothing is served."
+            ),
+            Self::Serving {
+                boot_epoch,
+                resumed,
+            } => write!(
+                f,
+                "storage: SlateFS volume serving, boot epoch {boot_epoch}{}",
+                if *resumed { " (resumed)" } else { "" }
+            ),
+            Self::DegradedRedundancy { restored } => write!(
+                f,
+                "storage: the SlateFS volume's selector copies were degraded{}",
+                if *restored {
+                    "; full redundancy was restored"
+                } else {
+                    " and redundancy could not be restored"
+                }
+            ),
+            Self::CleanupFailedClosed(error) => write!(
+                f,
+                "storage: orphan cleanup found an inconsistent state ({error:?}); the volume \
+                 refuses every change. No repair tool exists: an administrator can inspect \
+                 it but not repair it, and a restart stops again."
+            ),
+            Self::HousekeepingSuspended(error) => write!(
+                f,
+                "storage: housekeeping suspended after repeated failures ({error:?})"
+            ),
+            Self::Reopened => write!(
+                f,
+                "storage: a commit's outcome was unknown; the volume was reopened"
+            ),
+            Self::Dropped { kind, count } => {
+                write!(f, "storage: {count} repeated {kind} notices dropped")
+            }
+        }
+    }
+}
+
+// --- The service --------------------------------------------------------------------------
+
+/// Counts kept for the service's measurements.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceStats {
+    pub requests: u64,
+    pub reads: u64,
+    pub mutations: u64,
+    /// Idle housekeeping `run_once` calls.
+    pub housekeeping_runs: u64,
+    pub sessions_ended: u64,
+    /// Session ends dropped unacknowledged: the queue was full, or the volume was not serving
+    /// or failed closed (the kernel redelivers them to the next instance, #710).
+    pub ends_dropped: u64,
+}
+
+enum State<D> {
+    Serving(Box<Coordinator<D, ServiceNames>>),
+    /// Mount refused: the device, untouched by this module after the refusal.
+    MountRefused(D),
+    /// Mounted but not opened (boot refused, or the coordinator refused to open).
+    Closed(Box<Volume<D>>),
+    /// Reopening failed after an unknown outcome.
+    Lost,
+}
+
+/// The storage service's SlateFS side (see the module notes).
+pub struct SlateService<D, R> {
+    state: State<D>,
+    scopes: R,
+    boot_epoch: u64,
+    /// Sessions whose end the coordinator took and whose outcome record waits for retirement
+    /// (session number to holder): refused meanwhile, presented again to a reopened
+    /// coordinator, and forgotten once retired. At most `MAX_SESSIONS` (they hold records).
+    ended: BTreeMap<u64, u64>,
+    /// Ends still to present, `(holder, session)`, at most `MAX_SESSIONS`.
+    pending_ends: VecDeque<(u64, u64)>,
+    /// Ends complete and not yet taken for acknowledgement.
+    acknowledgeable: Vec<SessionEnd>,
+    /// The holder each session number was first used by, until its end completes; at most
+    /// `MAX_SESSIONS`.
+    holders: BTreeMap<u64, u64>,
+    /// One housekeeping try armed by a client commit or a timer tick.
+    armed: bool,
+    /// Requests served since the last housekeeping step.
+    served_since_housekeeping: u64,
+    /// At most one notice of each kind waits; repeats are counted per kind.
+    notices: Vec<Notice>,
+    dropped_notices: Vec<(&'static str, u64)>,
+    cleanup_reported: bool,
+    suspension_reported: bool,
+    stats: ServiceStats,
+}
+
+impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
+    /// Mounts the SlateFS volume on `device` (which [`detect`] classified as SlateFS) and opens
+    /// it per [`boot_plan`] with the epoch the kernel handed over.
+    pub fn start(device: D, handed_over: Option<u64>, scopes: R) -> Self {
+        let mut service = Self {
+            state: State::Lost,
+            scopes,
+            boot_epoch: 0,
+            ended: BTreeMap::new(),
+            pending_ends: VecDeque::new(),
+            acknowledgeable: Vec::new(),
+            holders: BTreeMap::new(),
+            armed: false,
+            served_since_housekeeping: 0,
+            notices: Vec::new(),
+            dropped_notices: Vec::new(),
+            cleanup_reported: false,
+            suspension_reported: false,
+            stats: ServiceStats::default(),
+        };
+        // Every check that can refuse runs on a read-only mount first, which never writes: a
+        // read-write mount may write (it restores degraded selector redundancy) before anything
+        // else could refuse.
+        let probe = match Volume::mount_with_cache(device, MountOptions { read_only: true }, 0) {
+            Ok(volume) => volume,
+            Err(MountError { error, device }) => {
+                service.notice(Notice::MountRefused(error));
+                service.state = State::MountRefused(device);
+                return service;
+            }
+        };
+        // A volume without both record features would be refused by `start_boot` (outcome
+        // records) or would refuse every temporary (orphan records): refused here, whole.
+        let missing = SERVICE_INCOMPATIBLE & !probe.selector().features.incompatible;
+        if missing != 0 {
+            service.notice(Notice::MissingFeatures { missing });
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        // Encrypted extents need keys this service cannot attach yet (key plumbing, a key
+        // provider and an entropy source are slice 4 / #555): refused here, before the
+        // read-write mount, rather than served as names whose every read fails.
+        let unservable = probe.selector().features.incompatible & INCOMPAT_ENCRYPTED_EXTENTS;
+        if unservable != 0 {
+            service.notice(Notice::UnservableFeatures {
+                present: unservable,
+            });
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        let plan = boot_plan(handed_over, probe.volume_record().boot_epoch);
+        if let BootPlan::Refuse(refusal) = plan {
+            service.notice(Notice::BootRefused(refusal));
+            service.state = State::Closed(Box::new(probe));
+            return service;
+        }
+        let volume = match Volume::mount_with_cache(
+            probe.into_device(),
+            MountOptions::default(),
+            SERVICE_CACHE_BYTES,
+        ) {
+            Ok(volume) => volume,
+            Err(MountError { error, device }) => {
+                service.notice(Notice::MountRefused(error));
+                service.state = State::MountRefused(device);
+                return service;
+            }
+        };
+        if !volume.mount_report().is_fully_redundant() {
+            service.notice(Notice::DegradedRedundancy {
+                restored: volume.redundancy_restore_error().is_none()
+                    && volume.selector_report().is_fully_redundant(),
+            });
+        }
+        let opened = match plan {
+            BootPlan::Resume(epoch) => {
+                Coordinator::resume(volume, ServiceNames, service_options(), epoch)
+            }
+            _ => Coordinator::start_boot(volume, ServiceNames, service_options()),
+        };
+        match opened {
+            Ok(coordinator) => {
+                service.boot_epoch = coordinator.boot_epoch();
+                service.notice(Notice::Serving {
+                    boot_epoch: service.boot_epoch,
+                    resumed: handed_over.is_some(),
+                });
+                service.state = State::Serving(Box::new(coordinator));
+                service.check_health();
+            }
+            Err(error) => {
+                service.notice(Notice::OpenFailed(error.error));
+                service.state = State::Closed(error.volume);
+            }
+        }
+        service
+    }
+
+    /// Queues a notice: at most one of each kind waits; a repeat is counted.
+    fn notice(&mut self, notice: Notice) {
+        let kind = notice.kind();
+        if self.notices.iter().any(|waiting| waiting.kind() == kind) {
+            match self.dropped_notices.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, count)) => *count = count.saturating_add(1),
+                None => self.dropped_notices.push((kind, 1)),
+            }
+        } else {
+            self.notices.push(notice);
+        }
+    }
+
+    /// Whether requests are served.
+    pub fn is_serving(&self) -> bool {
+        matches!(self.state, State::Serving(_))
+    }
+
+    /// The boot epoch the service serves with (for the kernel's handover, #709); 0 when not
+    /// serving.
+    pub fn boot_epoch(&self) -> u64 {
+        if self.is_serving() {
+            self.boot_epoch
+        } else {
+            0
+        }
+    }
+
+    /// What the person must be told, in order, since the last call: the first notice of each
+    /// kind, and how many repeats of each kind were dropped.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        let mut notices = core::mem::take(&mut self.notices);
+        for (kind, count) in core::mem::take(&mut self.dropped_notices) {
+            notices.push(Notice::Dropped { kind, count });
+        }
+        notices
+    }
+
+    /// Ended sessions whose record waits for retirement, and ends still queued.
+    pub fn ended_sessions(&self) -> (usize, usize) {
+        (self.ended.len(), self.pending_ends.len())
+    }
+
+    /// Holder bindings kept.
+    pub fn holder_bindings(&self) -> usize {
+        self.holders.len()
+    }
+
+    /// The ends that are complete since the last call, for the service to acknowledge to the
+    /// kernel (#710): each session's temporaries' abandonment is durable and its outcome record
+    /// removed (or it had neither). The kernel forgets an end at its acknowledgement, so an
+    /// end is never offered before then.
+    pub fn take_acknowledgeable(&mut self) -> Vec<SessionEnd> {
+        core::mem::take(&mut self.acknowledgeable)
+    }
+
+    pub fn stats(&self) -> ServiceStats {
+        self.stats
+    }
+
+    /// The coordinator, for inspection (tests and measurements).
+    pub fn coordinator(&self) -> Option<&Coordinator<D, ServiceNames>> {
+        match &self.state {
+            State::Serving(coordinator) => Some(coordinator),
+            _ => None,
+        }
+    }
+
+    /// The coordinator, mutably (tests only: to arm faults).
+    #[cfg(feature = "test-hooks")]
+    pub fn coordinator_mut(&mut self) -> Option<&mut Coordinator<D, ServiceNames>> {
+        match &mut self.state {
+            State::Serving(coordinator) => Some(coordinator),
+            _ => None,
+        }
+    }
+
+    /// The device, giving up the service (a stop, or a restart in tests).
+    pub fn into_device(self) -> Option<D> {
+        match self.state {
+            State::Serving(coordinator) => Some(coordinator.into_parts().0.into_device()),
+            State::MountRefused(device) => Some(device),
+            State::Closed(volume) => Some(volume.into_device()),
+            State::Lost => None,
+        }
+    }
+
+    /// The administrative path for a volume normal mount refused: read-only inspection. An
+    /// explicit call; the service never makes it on its own. `None` when the mount was not
+    /// refused; `Some(Err)` when not even inspection can open a generation.
+    #[allow(clippy::type_complexity)]
+    pub fn into_recovery_inspection(self) -> Option<Result<RecoveryInspection<D>, MountError<D>>> {
+        match self.state {
+            State::MountRefused(device) => Some(RecoveryInspection::open_for_recovery(device)),
+            _ => None,
+        }
+    }
+
+    /// Serves one v2 request: `input` is the kernel's staging copy of its input, and the
+    /// completion and its output are written to the start of `out`, never past the slice's
+    /// attested capacity. Returns the bytes written.
+    pub fn serve(&mut self, request: &V2Request, input: &[u8], out: &mut [u8]) -> usize {
+        self.stats.requests = self.stats.requests.saturating_add(1);
+        self.served_since_housekeeping = self.served_since_housekeeping.saturating_add(1);
+        let capacity = usize::try_from(request.attested.capacity)
+            .unwrap_or(usize::MAX)
+            .min(out.len())
+            .min(V2_MAX_SLICE_BYTES);
+        if capacity < V2_COMPLETION_BYTES {
+            return 0;
+        }
+        let body = &mut out[V2_COMPLETION_BYTES..capacity];
+        let (status, generation, returned) = match self.answer(request, input, body) {
+            Ok((generation, returned)) => (V2Status::Ok, generation, returned),
+            Err(Answer {
+                status,
+                generation,
+                latest,
+            }) => match (latest, body.get_mut(..LATEST_SEQUENCE_BYTES)) {
+                (Some(latest), Some(output)) => {
+                    output.copy_from_slice(&latest.to_le_bytes());
+                    (status, generation, LATEST_SEQUENCE_BYTES)
+                }
+                _ => (status, generation, 0),
+            },
+        };
+        let completion = V2Completion {
+            status,
+            sequence: request.header.sequence,
+            generation,
+            returned: returned as u64,
+        };
+        out[..V2_COMPLETION_BYTES].copy_from_slice(&completion.encode());
+        V2_COMPLETION_BYTES + returned
+    }
+
+    /// The kernel says session `session` of `holder` ended (#710): its end is queued and the
+    /// next step presents it ([`ENDS_PER_STEP`] at most per step). The coordinator abandons its
+    /// temporaries and later retires its record; the session is refused meanwhile, and once
+    /// the record is retired the end is acknowledgeable ([`SlateService::take_acknowledgeable`])
+    /// and the service forgets the session (the kernel's contract keeps it out from then on).
+    /// A number the coordinator never admitted and holds no record for is acknowledgeable at
+    /// once. Not serving, or failed closed, nothing can run: the end is dropped
+    /// unacknowledged, for the kernel to redeliver to the next instance.
+    pub fn session_ended(&mut self, holder: u64, session: u64) {
+        let failed_closed = match &self.state {
+            State::Serving(coordinator) => coordinator.cleanup_error().is_some(),
+            _ => true,
+        };
+        if session == 0 || self.ended.contains_key(&session) {
+            return;
+        }
+        if failed_closed || self.pending_ends.len() >= MAX_SESSIONS {
+            self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(1);
+            return;
+        }
+        if !self
+            .pending_ends
+            .iter()
+            .any(|(_, queued)| *queued == session)
+        {
+            self.pending_ends.push_back((holder, session));
+        }
+        self.step_ends();
+    }
+
+    /// A timer tick: arms one more housekeeping try while housekeeping is blocked or failed.
+    pub fn timer_tick(&mut self) {
+        self.armed = true;
+    }
+
+    /// One idle step, when no request waits: queued session ends, else at most one
+    /// housekeeping commit (see [`housekeeping_may_run`]). Returns whether another idle step
+    /// may do more now; the caller calls again only while it does, and otherwise waits for a
+    /// request, a session end or a timer tick. It never loops on its own.
+    pub fn idle(&mut self) -> bool {
+        if !self.pending_ends.is_empty() && self.step_ends() {
+            return true;
+        }
+        let armed = core::mem::take(&mut self.armed);
+        self.housekeeping_step(armed)
+    }
+
+    /// Called after each completion has been handed back (slice 4: after
+    /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
+    /// [`HOUSEKEEPING_EVERY`] served requests, one step of queued ends or one housekeeping
+    /// commit while housekeeping may run unarmed (not blocked, not failed). Under requests
+    /// that never let the queue empty, `idle` never runs; this keeps retirement and cleanup
+    /// moving. Returns whether it did a step.
+    pub fn after_completion(&mut self) -> bool {
+        if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
+            return false;
+        }
+        self.served_since_housekeeping = 0;
+        if !self.pending_ends.is_empty() && self.step_ends() {
+            return true;
+        }
+        self.housekeeping_step(false);
+        true
+    }
+
+    /// At most one housekeeping `run_once`, if [`housekeeping_may_run`].
+    fn housekeeping_step(&mut self, armed: bool) -> bool {
+        let State::Serving(coordinator) = &mut self.state else {
+            return false;
+        };
+        let may = housekeeping_may_run(
+            coordinator.housekeeping_pending(),
+            coordinator.housekeeping_blocked().is_some(),
+            coordinator.housekeeping_failed().is_some(),
+            armed,
+        );
+        if !may {
+            return false;
+        }
+        self.served_since_housekeeping = 0;
+        self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
+        let ran = coordinator.run_once().is_ok();
+        let more = ran
+            && housekeeping_may_run(
+                coordinator.housekeeping_pending(),
+                coordinator.housekeeping_blocked().is_some(),
+                coordinator.housekeeping_failed().is_some(),
+                false,
+            );
+        self.check_health();
+        more && self.is_serving()
+    }
+
+    /// Presents at most [`ENDS_PER_STEP`] queued ends. An end that cannot run now goes to the
+    /// back of the queue and the step goes on with the next. Returns whether any end was
+    /// taken or dropped.
+    fn step_ends(&mut self) -> bool {
+        let mut progressed = false;
+        for _ in 0..ENDS_PER_STEP {
+            let State::Serving(coordinator) = &mut self.state else {
+                self.drop_pending_ends();
+                return progressed;
+            };
+            if coordinator.cleanup_error().is_some() {
+                self.drop_pending_ends();
+                return true;
+            }
+            let Some((holder, session)) = self.pending_ends.pop_front() else {
+                break;
+            };
+            let id = SessionId::new(coordinator.boot_epoch(), session);
+            match coordinator.end_session(id) {
+                Ok(()) => {
+                    // Complete once the coordinator releases it (`release_ended`).
+                    self.ended.insert(session, holder);
+                    self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
+                    progressed = true;
+                }
+                // Never admitted here and holding no record (or, re-presented after a reopen,
+                // its record already removed): nothing to end.
+                Err(ObjectError::InvalidName) => {
+                    self.ended.remove(&session);
+                    self.holders.remove(&session);
+                    self.acknowledgeable.push(SessionEnd { holder, session });
+                    progressed = true;
+                }
+                Err(_) => {
+                    self.pending_ends.push_back((holder, session));
+                    let poisoned = coordinator.is_poisoned();
+                    if poisoned {
+                        self.check_health();
+                    }
+                }
+            }
+        }
+        self.check_health();
+        progressed
+    }
+
+    fn drop_pending_ends(&mut self) {
+        let dropped = self.pending_ends.len() as u64;
+        self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(dropped);
+        self.pending_ends.clear();
+    }
+
+    /// Reports a fail-closed cleanup or suspended housekeeping once, and reopens after a
+    /// poisoned commit.
+    fn check_health(&mut self) {
+        let State::Serving(coordinator) = &mut self.state else {
+            return;
+        };
+        let released = coordinator.take_released();
+        let cleanup = coordinator.cleanup_error();
+        let failed = coordinator.housekeeping_failed();
+        let poisoned = coordinator.is_poisoned();
+        if let Some(error) = cleanup {
+            if !self.cleanup_reported {
+                self.cleanup_reported = true;
+                self.notice(Notice::CleanupFailedClosed(error));
+            }
+        }
+        match failed {
+            Some(error) if !self.suspension_reported => {
+                self.suspension_reported = true;
+                self.notice(Notice::HousekeepingSuspended(error));
+            }
+            None => self.suspension_reported = false,
+            Some(_) => {}
+        }
+        for id in released {
+            let session = id.kernel_session();
+            if let Some(holder) = self.ended.remove(&session) {
+                self.holders.remove(&session);
+                self.acknowledgeable.push(SessionEnd { holder, session });
+            }
+        }
+        if poisoned {
+            self.reopen();
+        }
+    }
+
+    /// After a poisoned commit: reopen the volume and resume with the same boot epoch. The
+    /// coordinator's operations are gone and the service runs none of them again; a client's
+    /// identical re-send is what finds out (its recorded outcome, or one run if it was not
+    /// durable). The resumed coordinator has forgotten which sessions ended, so every ended
+    /// session still waiting for retirement is presented again; holder bindings stay (kernel
+    /// session numbers do not change when the coordinator reopens).
+    fn reopen(&mut self) {
+        let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
+            return;
+        };
+        let (volume, names) = coordinator.into_parts();
+        let volume = match volume.reopen() {
+            Ok(volume) => volume,
+            Err(MountError { error, device }) => {
+                self.notice(Notice::MountRefused(error));
+                self.state = State::MountRefused(device);
+                self.drop_pending_ends();
+                return;
+            }
+        };
+        match Coordinator::resume(volume, names, service_options(), self.boot_epoch) {
+            Ok(coordinator) => {
+                self.notice(Notice::Reopened);
+                // Copied, not taken: the sessions stay refused until their ends complete again.
+                for (session, holder) in self.ended.clone() {
+                    if !self
+                        .pending_ends
+                        .iter()
+                        .any(|(_, queued)| *queued == session)
+                    {
+                        self.pending_ends.push_front((holder, session));
+                    }
+                }
+                self.state = State::Serving(Box::new(coordinator));
+            }
+            Err(error) => {
+                self.notice(Notice::OpenFailed(error.error));
+                self.state = State::Closed(error.volume);
+                self.drop_pending_ends();
+            }
+        }
+    }
+
+    fn answer(
+        &mut self,
+        request: &V2Request,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<(u64, usize), Answer> {
+        let header = &request.header;
+        let attested = &request.attested;
+        // Not serving, or failed closed (owner ruling 2026-12-08): nothing of the volume is
+        // served to clients, reads included; the same answer for every request.
+        match &self.state {
+            State::Serving(coordinator) if coordinator.cleanup_error().is_none() => {}
+            _ => return Err(Answer::status(V2Status::Corrupt)),
+        }
+        if header.validate().is_err() || input.len() as u64 != header.copy_in_len() {
+            return Err(Answer::status(V2Status::Invalid));
+        }
+        match header.op {
+            // The kernel mints no capability from a v2 completion yet.
+            V2Op::OpenFolder => return Err(Answer::status(V2Status::Unsupported)),
+            // The header cannot carry the replaced incarnation a replacing link names.
+            V2Op::Link if header.expected_revision != V2_NO_REVISION_CHECK => {
+                return Err(Answer::status(V2Status::Unsupported))
+            }
+            _ => {}
+        }
+        // The session is the kernel's; an ended one is not presented again while its record
+        // waits, and a session number is bound to the holder of its first request.
+        if attested.session == 0
+            || self.ended.contains_key(&attested.session)
+            || self
+                .holders
+                .get(&attested.session)
+                .is_some_and(|holder| *holder != attested.holder)
+        {
+            return Err(Answer::status(V2Status::Invalid));
+        }
+        if !self.holders.contains_key(&attested.session) {
+            if self.holders.len() >= MAX_SESSIONS {
+                return Err(Answer::status(V2Status::NoSpace));
+            }
+            self.holders.insert(attested.session, attested.holder);
+        }
+        let scope = self
+            .scopes
+            .scope(
+                attested.capability,
+                attested.epoch,
+                attested.rights,
+                attested.holder,
+            )
+            .ok_or(Answer::status(V2Status::NotFound))?;
+        let State::Serving(coordinator) = &mut self.state else {
+            return Err(Answer::status(V2Status::Corrupt));
+        };
+        let session = SessionId::new(coordinator.boot_epoch(), attested.session);
+        let revision =
+            (header.expected_revision != V2_NO_REVISION_CHECK).then_some(header.expected_revision);
+        let result = match header.op {
+            // Every mutation is durable when it completes: nothing is pending.
+            V2Op::Commit => Ok((coordinator.volume().generation(), 0)),
+            V2Op::Lookup | V2Op::List | V2Op::ReadAt => {
+                self.stats.reads = self.stats.reads.saturating_add(1);
+                // Reads take no admission slot. An admitted session reads as itself (its
+                // temporaries); any other reads plainly, which reaches no temporary.
+                let as_session = coordinator.is_admitted(&session).then_some(session);
+                read(
+                    coordinator,
+                    as_session,
+                    &scope,
+                    header,
+                    input,
+                    revision,
+                    out,
+                )
+            }
+            _ => {
+                self.stats.mutations = self.stats.mutations.saturating_add(1);
+                let latest = coordinator.admit(session).map_err(Answer::error)?;
+                let tag = request_tag(header, input, attested.capability);
+                let result = mutate(
+                    coordinator,
+                    latest,
+                    session,
+                    &scope,
+                    header,
+                    input,
+                    revision,
+                    tag,
+                    out,
+                );
+                if result
+                    .as_ref()
+                    .is_ok_and(|(generation, _)| *generation != 0)
+                {
+                    // A client commit published: housekeeping may try again.
+                    self.armed = true;
+                }
+                result
+            }
+        };
+        self.check_health();
+        result
+    }
+}
+
+/// A failed request's answer: its status, and the generation that recorded the failure (0:
+/// not recorded).
+#[derive(Clone, Copy, Debug)]
+struct Answer {
+    status: V2Status,
+    generation: u64,
+    /// The session's latest recorded sequence, returned as the output (8 bytes, little
+    /// endian) of a gap (`Invalid`) and of `SequenceUsed`, so the client can resynchronise.
+    latest: Option<u64>,
+}
+
+/// Bytes of the output of a gap or `SequenceUsed`: the session's latest recorded sequence,
+/// u64 little-endian.
+pub const LATEST_SEQUENCE_BYTES: usize = 8;
+
+impl Answer {
+    const fn status(status: V2Status) -> Self {
+        Self {
+            status,
+            generation: 0,
+            latest: None,
+        }
+    }
+
+    fn error(error: ObjectError) -> Self {
+        Self::status(status_of(error))
+    }
+}
+
+/// The v2 status of an engine error: `Denied` is `NotFound`, indistinguishable from absence.
+pub fn status_of(error: ObjectError) -> V2Status {
+    V2Status::from_u16(error.status()).unwrap_or(V2Status::Corrupt)
+}
+
+fn kind_of(kind: ObjectKind) -> FolderEntryKind {
+    match kind {
+        ObjectKind::File => FolderEntryKind::File,
+        ObjectKind::Folder => FolderEntryKind::Folder,
+    }
+}
+
+/// Writes one record at the start of `out`; `TooLarge` when it does not fit.
+fn put_record(out: &mut [u8], object: &ResultObject, name: &[u8]) -> Result<usize, Answer> {
+    V2Record {
+        dataset: object.dataset,
+        id: object.id,
+        epoch: object.epoch,
+        size: object.length,
+        revision: object.revision,
+        kind: kind_of(object.kind),
+        name,
+    }
+    .encode_into(out)
+    .ok_or(Answer::status(V2Status::TooLarge))
+}
+
+fn result_of(info: &ObjectInfo) -> ResultObject {
+    ResultObject {
+        dataset: info.dataset,
+        id: info.id,
+        epoch: info.epoch,
+        parent: info.parent,
+        revision: info.revision,
+        length: info.length,
+        kind: info.kind,
+    }
+}
+
+/// One read: as `session` when given (it reaches that session's temporaries), else plainly.
+fn read_with<D: BlockDevice, T>(
+    coordinator: &mut Coordinator<D, ServiceNames>,
+    session: Option<SessionId>,
+    read: impl FnOnce(&mut crate::slatefs::ObjectReader<'_>) -> Result<T, ObjectError>,
+) -> Result<T, ObjectError> {
+    match session {
+        Some(session) => coordinator.read_as(session, read),
+        None => coordinator.read(read),
+    }
+}
+
+fn read<D: BlockDevice>(
+    coordinator: &mut Coordinator<D, ServiceNames>,
+    session: Option<SessionId>,
+    scope: &Scope,
+    header: &V2Header,
+    input: &[u8],
+    revision: Option<u64>,
+    out: &mut [u8],
+) -> Result<(u64, usize), Answer> {
+    let generation = coordinator.volume().generation();
+    let written = match header.op {
+        V2Op::Lookup => {
+            validate_v2_name(input).map_err(|_| Answer::status(V2Status::Invalid))?;
+            let info = read_with(coordinator, session, |reader| {
+                reader.open(scope, header.object_id, header.epoch)?;
+                reader.lookup(scope, header.object_id, input)
+            })
+            .map_err(Answer::error)?;
+            put_record(out, &result_of(&info), &info.name)?
+        }
+        V2Op::List => {
+            validate_v2_cursor(input).map_err(|_| Answer::status(V2Status::Invalid))?;
+            let limit = usize::try_from(header.arg)
+                .unwrap_or(MAX_LIST_ENTRIES)
+                .min(MAX_LIST_ENTRIES);
+            let after = (!input.is_empty()).then_some(input);
+            let entries = read_with(coordinator, session, |reader| {
+                reader.open(scope, header.object_id, header.epoch)?;
+                reader.list(scope, header.object_id, after, limit, revision)
+            })
+            .map_err(Answer::error)?;
+            // Only whole records that fit; a name is never cut short.
+            let mut at = 0;
+            for info in &entries {
+                match put_record(&mut out[at..], &result_of(info), &info.name) {
+                    Ok(len) => at += len,
+                    Err(_) => break,
+                }
+            }
+            if at == 0 && !entries.is_empty() {
+                return Err(Answer::status(V2Status::TooLarge));
+            }
+            at
+        }
+        V2Op::ReadAt => {
+            let wanted = usize::try_from(header.input_len)
+                .map_err(|_| Answer::status(V2Status::TooLarge))?;
+            if wanted > out.len() {
+                return Err(Answer::status(V2Status::TooLarge));
+            }
+            let buffer = &mut out[..wanted];
+            read_with(coordinator, session, |reader| {
+                reader.read_at(scope, header.object_id, header.epoch, header.arg, buffer)
+            })
+            .map_err(Answer::error)?
+        }
+        _ => return Err(Answer::status(V2Status::Invalid)),
+    };
+    Ok((generation, written))
+}
+
+/// The mutation a request asks for, and the name its record carries.
+fn mutation_of<'a>(
+    scope: &Scope,
+    header: &V2Header,
+    input: &'a [u8],
+    revision: Option<u64>,
+) -> Result<(Mutation, &'a [u8]), Answer> {
+    let invalid = || Answer::status(V2Status::Invalid);
+    let name = || -> Result<&'a [u8], Answer> {
+        validate_v2_name(input).map_err(|_| invalid())?;
+        Ok(input)
+    };
+    Ok(match header.op {
+        V2Op::CreateFile | V2Op::CreateFolder => {
+            let name = name()?;
+            let kind = if header.op == V2Op::CreateFile {
+                ObjectKind::File
+            } else {
+                ObjectKind::Folder
+            };
+            (
+                Mutation::Create {
+                    scope: *scope,
+                    folder: header.object_id,
+                    name: name.to_vec(),
+                    kind,
+                    expected_revision: revision,
+                },
+                name,
+            )
+        }
+        V2Op::Remove => {
+            let name = name()?;
+            (
+                Mutation::Remove {
+                    scope: *scope,
+                    folder: header.object_id,
+                    name: name.to_vec(),
+                    expected_revision: revision,
+                },
+                &[],
+            )
+        }
+        V2Op::Rename => {
+            let (from, to) = decode_v2_rename(input).map_err(|_| invalid())?;
+            (
+                Mutation::Rename {
+                    from: *scope,
+                    from_parent: header.object_id,
+                    from_name: from.to_vec(),
+                    to: *scope,
+                    to_parent: header.arg,
+                    to_name: to.to_vec(),
+                    replace: false,
+                    expected_revision: revision,
+                },
+                to,
+            )
+        }
+        V2Op::WriteAt => (
+            Mutation::Write {
+                scope: *scope,
+                file: header.object_id,
+                epoch: header.epoch,
+                offset: header.arg,
+                data: input.to_vec(),
+                expected_revision: revision,
+            },
+            &[],
+        ),
+        V2Op::Truncate => (
+            Mutation::Truncate {
+                scope: *scope,
+                file: header.object_id,
+                epoch: header.epoch,
+                length: header.arg,
+                expected_revision: revision,
+            },
+            &[],
+        ),
+        V2Op::CreateTemporary => (
+            Mutation::CreateTemporary {
+                scope: *scope,
+                folder: header.object_id,
+            },
+            TEMPORARY_NAME,
+        ),
+        V2Op::Link => {
+            let name = name()?;
+            (
+                Mutation::Link {
+                    scope: *scope,
+                    file: header.object_id,
+                    epoch: header.epoch,
+                    folder: header.arg,
+                    name: name.to_vec(),
+                    expected_replaced: None,
+                },
+                name,
+            )
+        }
+        _ => return Err(invalid()),
+    })
+}
+
+/// Opens every object the mutation names through the capability's scope: the folder (and its
+/// epoch) of a child op, both folders of a rename, the file of a write, truncate or link and a
+/// link's folder. `Denied` comes back as `NotFound`.
+fn check_targets<D: BlockDevice>(
+    coordinator: &mut Coordinator<D, ServiceNames>,
+    session: SessionId,
+    scope: &Scope,
+    header: &V2Header,
+) -> Result<(), ObjectError> {
+    coordinator.read_as(session, |reader| {
+        reader.open(scope, header.object_id, header.epoch)?;
+        match header.op {
+            V2Op::Rename => {
+                reader.open(scope, header.arg, header.destination_epoch)?;
+            }
+            V2Op::Link => {
+                reader.inspect(scope, header.arg)?;
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mutate<D: BlockDevice>(
+    coordinator: &mut Coordinator<D, ServiceNames>,
+    latest: u64,
+    session: SessionId,
+    scope: &Scope,
+    header: &V2Header,
+    input: &[u8],
+    revision: Option<u64>,
+    tag: RequestTag,
+    out: &mut [u8],
+) -> Result<(u64, usize), Answer> {
+    let (mutation, name) = mutation_of(scope, header, input, revision)?;
+    let resynchronise = |status, generation| Answer {
+        status,
+        generation,
+        latest: Some(latest),
+    };
+    // The same sequence again is answered from its record only if it is the same request
+    // (the tag); a different request on it is refused, nothing run.
+    let begun = match coordinator.begin(session, header.sequence, tag) {
+        Ok(begun) => begun,
+        // A gap (or sequence 0): nothing recorded; the latest recorded sequence comes back.
+        Err(ObjectError::InvalidName) => {
+            return Err(resynchronise(V2Status::Invalid, 0));
+        }
+        Err(error) => return Err(Answer::error(error)),
+    };
+    let operation = match begun {
+        Begun::Duplicate(outcome) => return answer_outcome(&outcome, name, out),
+        // Used by another request (or older than the latest): this one did not run; the
+        // non-zero generation says the sequence is used, and the latest comes back.
+        Begun::Used { generation } => {
+            return Err(resynchronise(V2Status::SequenceUsed, generation));
+        }
+        Begun::Operation(operation) => operation,
+    };
+    // Everything before `commit` either succeeds or abandons the operation, so no operation
+    // outlives this request.
+    if let Err(error) = check_targets(coordinator, session, scope, header) {
+        let _ = coordinator.abandon(operation);
+        return Err(Answer::error(error));
+    }
+    if let Err(error) = coordinator.stage(operation, mutation) {
+        let _ = coordinator.abandon(operation);
+        return Err(Answer::error(error));
+    }
+    // A refused commit drops the operation itself.
+    coordinator.commit(operation).map_err(Answer::error)?;
+    // Only this operation is queued (or answers a fail-closed coordinator stranded): a few
+    // runs find it. Anything else is an unknown outcome, never a retry.
+    for _ in 0..3 {
+        let done = match coordinator.run() {
+            Ok(done) => done,
+            Err(_) => return Err(Answer::status(V2Status::UnknownOutcome)),
+        };
+        if let Some(completion) = done.into_iter().find(|c| c.operation == operation) {
+            return match completion.disposition {
+                Disposition::Durable(outcome) => answer_outcome(&outcome, name, out),
+                Disposition::Refused(error) => Err(Answer::error(error)),
+                Disposition::Unknown => Err(Answer::status(V2Status::UnknownOutcome)),
+            };
+        }
+        if coordinator.queued() == 0 {
+            break;
+        }
+    }
+    Err(Answer::status(V2Status::UnknownOutcome))
+}
+
+/// A recorded outcome as the client's answer: its status and generation, and for a success
+/// whose request named something, the object's record under that name.
+fn answer_outcome(outcome: &Outcome, name: &[u8], out: &mut [u8]) -> Result<(u64, usize), Answer> {
+    if let Some(status) = outcome.failure() {
+        return Err(Answer {
+            status: V2Status::from_u16(status).unwrap_or(V2Status::Corrupt),
+            generation: outcome.generation,
+            latest: None,
+        });
+    }
+    if name.is_empty() {
+        return Ok((outcome.generation, 0));
+    }
+    let object = ResultObject::decode(&outcome.result).ok_or(Answer {
+        status: V2Status::Corrupt,
+        generation: outcome.generation,
+        latest: None,
+    })?;
+    let written = put_record(out, &object, name).map_err(|answer| Answer {
+        generation: outcome.generation,
+        ..answer
+    })?;
+    Ok((outcome.generation, written))
+}

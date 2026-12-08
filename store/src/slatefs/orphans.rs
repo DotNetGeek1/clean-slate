@@ -69,8 +69,8 @@ use super::geometry::PageStore;
 use super::keys::key_record_key;
 use super::objects::{
     check_name, child_key, commit_objects, decode_child, decode_object, encode_child, object_key,
-    tombstone_key, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter,
-    Renamed, Scope, MAX_FOLDER_DEPTH,
+    read_objects, tombstone_key, NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectReader,
+    ObjectWriter, Renamed, Scope, MAX_FOLDER_DEPTH,
 };
 use super::planner::MAX_PAYLOAD_PAGES;
 use super::scrub::{DATA_EXTENT_TAG, RECORD_VERSION};
@@ -1064,6 +1064,81 @@ pub fn check_orphan_records<D: BlockDevice>(
         usize::MAX,
         &mut false,
     )
+}
+
+/// The open-time consistency pass (#550, owner ruling 2026-12-08): every orphan record of the
+/// current generation checked as cleanup would check it before writing, so a coordinator can
+/// fail closed before it admits anyone instead of when housekeeping first trips over the record.
+/// Each record must decode; [`ObjectReader::check_orphan`]'s namespace cross-checks must hold
+/// (its object record exists with its epoch and is a file, no child entry names it, a kind 1
+/// incarnation is fenced); a temporary's object must have no unlinked record as well (the pair
+/// `put_orphan` refuses); and a kind 1 record must have no extent left below its cursor (the
+/// check cleanup's final batch makes). `Ok(Some(Corrupt))` is the orphan state's inconsistency;
+/// an `Err` is the device's (or the volume's) and is not turned into one, as cleanup classifies
+/// it. A volume without the orphan feature is not looked at (`has_eligible_orphans` refuses a
+/// record there).
+///
+/// Cost: every orphan record is read once, with three to four tree lookups each (object record,
+/// child entry, tombstone or unlinked key, an extent probe), through the page cache. Records
+/// are streamed, never collected. With none it is one empty range probe of the security tree.
+pub(super) fn check_orphan_state<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    names: &dyn NameCheck,
+) -> Result<Option<ObjectError>, ObjectError> {
+    if volume.selector().features.incompatible & INCOMPAT_ORPHAN_RECORDS == 0 {
+        return Ok(None);
+    }
+    read_objects(volume, names, |reader| {
+        let security = reader.security;
+        let start = [SECURITY_ORPHAN_TAG];
+        let end = [SECURITY_ORPHAN_TAG + 1];
+        let Some(mut cursor) = sorted(security.range(
+            &mut *reader.store,
+            Bound::Included(&start[..]),
+            Bound::Excluded(&end[..]),
+        ))?
+        else {
+            return Ok(Some(ObjectError::Corrupt));
+        };
+        loop {
+            let record = match sorted(cursor.next(&mut *reader.store))? {
+                Some(Some(record)) => record,
+                Some(None) => break,
+                None => return Ok(Some(ObjectError::Corrupt)),
+            };
+            let Ok(orphan) = decode_orphan_record(&record.key, &record.value) else {
+                return Ok(Some(ObjectError::Corrupt));
+            };
+            let Some((data, _)) = reader.check_orphan(&orphan)? else {
+                return Ok(Some(ObjectError::Corrupt));
+            };
+            let consistent = match orphan.kind {
+                OrphanKind::Temporary => {
+                    let key = unlinked_key(orphan.dataset, orphan.object);
+                    matches!(sorted(security.get(&mut *reader.store, &key))?, Some(None))
+                }
+                OrphanKind::Unlinked if orphan.cursor > 0 => {
+                    let low = extent_key(orphan.object, 0);
+                    let high = extent_key(orphan.object, orphan.cursor);
+                    match sorted(data.range(
+                        &mut *reader.store,
+                        Bound::Included(&low[..]),
+                        Bound::Excluded(&high[..]),
+                    ))? {
+                        Some(mut below) => {
+                            matches!(sorted(below.next(&mut *reader.store))?, Some(None))
+                        }
+                        None => false,
+                    }
+                }
+                OrphanKind::Unlinked => true,
+            };
+            if !consistent {
+                return Ok(Some(ObjectError::Corrupt));
+            }
+        }
+        Ok(None)
+    })
 }
 
 /// Whether `extent` of an unlinked file lies below its orphan record's cursor: cleanup freed

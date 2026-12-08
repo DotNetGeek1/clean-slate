@@ -777,7 +777,8 @@ mod tests {
         let mut wrong_version = good.encode();
         wrong_version[0] = 1;
         let mut unknown_status = good.encode();
-        unknown_status[2] = 12;
+        // 12 is `SequenceUsed` since #550 slice 1; 13 is the first status no version defines.
+        unknown_status[2] = 13;
         let counted = V2Completion {
             returned: 4,
             ..good

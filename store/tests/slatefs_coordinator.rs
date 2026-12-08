@@ -26,6 +26,10 @@ use clean_slate_store::slatefs::{
     MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES, MAX_SESSIONS, OBJECT_ID_BASE, OUTCOME_KEY_BYTES,
     RETIRE_BATCH, SECURITY_OUTCOME_TAG, STATUS_OK, UNMOUNTABLE_INCOMPATIBLE,
 };
+use clean_slate_store::slatefs::{
+    ObjectReader, Orphan, OrphanKind, RequestTag, INCOMPAT_ORPHAN_RECORDS,
+    OUTCOME_VALUE_FIXED_BYTES,
+};
 use slatefs_testkit::{check_scrub, Disk};
 
 const DISK: Disk = Disk::new(512, 512, 1024);
@@ -98,7 +102,10 @@ fn create(name: &str) -> Mutation {
 
 /// Begins, stages and commits one operation without running the queue.
 fn submit(coord: &mut Coord, session: SessionId, sequence: u64, mutations: Vec<Mutation>) {
-    let Begun::Operation(operation) = coord.begin(session, sequence).unwrap() else {
+    let Begun::Operation(operation) = coord
+        .begin(session, sequence, RequestTag::default())
+        .unwrap()
+    else {
         panic!("sequence {sequence} of {session:?} is a duplicate");
     };
     for mutation in mutations {
@@ -251,7 +258,7 @@ fn one_invalid_request_in_a_group_fails_alone() {
     let bad = SessionId::new(1, 202);
     assert_eq!(coord.inquire(bad, 1).unwrap(), durable(&done[2]));
     assert_eq!(
-        coord.begin(bad, 1).unwrap(),
+        coord.begin(bad, 1, RequestTag::default()).unwrap(),
         Begun::Duplicate(durable(&done[2]))
     );
 }
@@ -320,16 +327,28 @@ fn a_duplicate_sequence_returns_the_original_result_after_a_service_restart() {
     let mut coord = restart(coord);
     assert_eq!(coord.admit(client).unwrap(), 1, "the sequence continues");
     assert_eq!(
-        coord.begin(client, 1).unwrap(),
+        coord.begin(client, 1, RequestTag::default()).unwrap(),
         Begun::Duplicate(original.clone())
     );
     assert_eq!(coord.volume().generation(), generation, "nothing ran again");
     // Older, gap, and the next sequence.
-    assert_eq!(coord.begin(client, 0), Err(ObjectError::InvalidName));
-    assert_eq!(coord.begin(client, 3), Err(ObjectError::InvalidName));
+    assert_eq!(
+        coord.begin(client, 0, RequestTag::default()),
+        Err(ObjectError::InvalidName)
+    );
+    assert_eq!(
+        coord.begin(client, 3, RequestTag::default()),
+        Err(ObjectError::InvalidName)
+    );
     let next = request(&mut coord, client, 2, vec![create("twice")]);
     assert_eq!(next.status, STATUS_OK);
-    assert_eq!(coord.begin(client, 1), Err(ObjectError::Stale));
+    // An older sequence is used (#550): nothing run, the record's generation returned.
+    assert_eq!(
+        coord.begin(client, 1, RequestTag::default()),
+        Ok(Begun::Used {
+            generation: next.generation
+        })
+    );
     assert_eq!(coord.inquire(client, 1), Err(ObjectError::Stale));
     assert_eq!(coord.inquire(client, 2).unwrap(), next);
     let found = coord
@@ -351,7 +370,10 @@ fn negative_control_without_outcome_records_a_duplicate_runs_again() {
     let mut coord = restart(coord);
     coord.admit(client).unwrap();
     // The request is not recognised: it would be run a second time.
-    assert!(matches!(coord.begin(client, 1), Ok(Begun::Operation(_))));
+    assert!(matches!(
+        coord.begin(client, 1, RequestTag::default()),
+        Ok(Begun::Operation(_))
+    ));
 }
 
 #[test]
@@ -359,14 +381,20 @@ fn one_outstanding_request_per_session() {
     let (_, mut coord) = setup(CoordinatorOptions::default());
     let client = SessionId::new(1, 500);
     assert_eq!(
-        coord.begin(client, 1),
+        coord.begin(client, 1, RequestTag::default()),
         Err(ObjectError::InvalidName),
         "not admitted"
     );
     coord.admit(client).unwrap();
     submit(&mut coord, client, 1, vec![create("a")]);
-    assert_eq!(coord.begin(client, 2), Err(ObjectError::InvalidName));
-    assert_eq!(coord.begin(client, 1), Err(ObjectError::InvalidName));
+    assert_eq!(
+        coord.begin(client, 2, RequestTag::default()),
+        Err(ObjectError::InvalidName)
+    );
+    assert_eq!(
+        coord.begin(client, 1, RequestTag::default()),
+        Err(ObjectError::InvalidName)
+    );
     assert_eq!(
         coord.end_session(client),
         Err(ObjectError::InvalidName),
@@ -377,16 +405,19 @@ fn one_outstanding_request_per_session() {
     coord.run().unwrap();
     assert_eq!(coord.inquire(client, 1).unwrap().status, STATUS_OK);
     // A refused commit leaves the sequence unused.
-    let Begun::Operation(empty) = coord.begin(client, 2).unwrap() else {
+    let Begun::Operation(empty) = coord.begin(client, 2, RequestTag::default()).unwrap() else {
         panic!()
     };
     assert_eq!(coord.commit(empty), Err(ObjectError::InvalidName));
-    let Begun::Operation(long) = coord.begin(client, 2).unwrap() else {
+    let Begun::Operation(long) = coord.begin(client, 2, RequestTag::default()).unwrap() else {
         panic!()
     };
     coord.stage(long, create(&"x".repeat(256))).unwrap();
     assert_eq!(coord.commit(long), Err(ObjectError::InvalidName));
-    assert!(matches!(coord.begin(client, 2), Ok(Begun::Operation(_))));
+    assert!(matches!(
+        coord.begin(client, 2, RequestTag::default()),
+        Ok(Begun::Operation(_))
+    ));
 }
 
 #[test]
@@ -464,7 +495,10 @@ fn a_read_only_mount_does_not_advance_the_boot_epoch_and_admits_no_mutating_sess
     let mut coord = Coordinator::read_only(*refused.volume, Nfc).unwrap();
     assert!(!coord.is_writable());
     assert_eq!(coord.admit(client), Err(ObjectError::Unsupported));
-    assert_eq!(coord.begin(client, 1), Err(ObjectError::Unsupported));
+    assert_eq!(
+        coord.begin(client, 1, RequestTag::default()),
+        Err(ObjectError::Unsupported)
+    );
     assert_eq!(coord.run_once(), Err(ObjectError::Unsupported));
     // Reads work. An inquiry cannot be answered: a read-only mount does not flush, so it
     // cannot tell what is durable, and never reports a recorded success, even for a request
@@ -524,7 +558,10 @@ fn session_admission_is_bounded_and_refused_before_overflow() {
         Err(ObjectError::UnknownOutcome),
         "the record is gone"
     );
-    assert_eq!(coord.admit(SessionId::new(1, 1)), Err(ObjectError::Stale));
+    // Its record removed, the coordinator forgets the ended session (#550): the caller's
+    // contract (never presented again) keeps it out from here.
+    assert_eq!(coord.ended_waiting(), 0);
+    assert_eq!(coord.take_released(), vec![SessionId::new(1, 1)]);
     coord.admit(SessionId::new(1, 4)).unwrap();
     // Records on disk count after a restart too.
     let s2 = SessionId::new(1, 2);
@@ -559,24 +596,28 @@ fn session_admission_is_bounded_and_refused_before_overflow() {
 fn outcome_records_round_trip_and_refuse_what_they_do_not_know() {
     let outcome = Outcome {
         sequence: 9,
+        tag: RequestTag(0x1122_3344_5566_7788),
         status: STATUS_OK,
         result: vec![0xAB; MAX_RESULT_BYTES],
         generation: 44,
     };
     let bytes = outcome.encode().unwrap();
-    assert_eq!(bytes.len(), 27 + MAX_RESULT_BYTES);
+    assert_eq!(bytes.len(), 35 + MAX_RESULT_BYTES);
+    assert_eq!(OUTCOME_VALUE_FIXED_BYTES, 35);
     assert_eq!(Outcome::decode(&bytes).unwrap(), outcome);
-    // Field order: version, sequence, status, length, result, generation.
+    // Field order: version, sequence, request tag, status, length, result, generation.
     assert_eq!(bytes[0], 1);
     assert_eq!(&bytes[1..9], &9u64.to_le_bytes());
-    assert_eq!(&bytes[17..19], &(MAX_RESULT_BYTES as u16).to_le_bytes());
+    assert_eq!(&bytes[9..17], &0x1122_3344_5566_7788u64.to_le_bytes());
+    assert_eq!(&bytes[17..25], &0u64.to_le_bytes());
+    assert_eq!(&bytes[25..27], &(MAX_RESULT_BYTES as u16).to_le_bytes());
     assert_eq!(&bytes[bytes.len() - 8..], &44u64.to_le_bytes());
 
     let mut version = bytes.clone();
     version[0] = 2;
     assert_eq!(Outcome::decode(&version), Err(ObjectError::Unsupported));
     let mut status = bytes.clone();
-    status[9] = 12;
+    status[17] = 12;
     assert_eq!(Outcome::decode(&status), Err(ObjectError::Unsupported));
     assert_eq!(
         Outcome::decode(&bytes[..bytes.len() - 1]),
@@ -595,9 +636,11 @@ fn outcome_records_round_trip_and_refuse_what_they_do_not_know() {
     .encode()
     .is_err());
 
-    // Monotonic: sequence and generation strictly rise; status and result are free.
+    // Monotonic: sequence and generation strictly rise; tag, status and result are free across
+    // sequences (and fixed within one, since a record never replaces one of its sequence).
     let later = Outcome {
         sequence: 10,
+        tag: RequestTag(5),
         generation: 45,
         status: 3,
         result: Vec::new(),
@@ -612,6 +655,11 @@ fn outcome_records_round_trip_and_refuse_what_they_do_not_know() {
     assert!(Outcome {
         sequence: 9,
         ..later.clone()
+    }
+    .rewinds(&outcome));
+    assert!(Outcome {
+        tag: RequestTag(6),
+        ..outcome.clone()
     }
     .rewinds(&outcome));
 
@@ -725,7 +773,10 @@ fn kernel_contract_an_ended_session_is_forgotten_after_a_same_boot_restart() {
         Ok(0),
         "nothing durable remembers the session"
     );
-    assert!(matches!(coord.begin(ended, 1), Ok(Begun::Operation(_))));
+    assert!(matches!(
+        coord.begin(ended, 1, RequestTag::default()),
+        Ok(Begun::Operation(_))
+    ));
 }
 
 #[test]
@@ -745,9 +796,11 @@ fn end_session_refuses_sessions_neither_admitted_nor_recorded() {
         Ok(0),
         "not marked ended"
     );
-    // Admitted without a record: ends, never readmitted in this life, not ended twice.
+    // Admitted without a record: ends and is released at once; nothing is kept for it (#550),
+    // so it is not ended twice.
     coord.end_session(SessionId::new(1, 77)).unwrap();
-    assert_eq!(coord.admit(SessionId::new(1, 77)), Err(ObjectError::Stale));
+    assert_eq!(coord.take_released(), vec![SessionId::new(1, 77)]);
+    assert_eq!(coord.ended_waiting(), 0);
     assert_eq!(
         coord.end_session(SessionId::new(1, 77)),
         Err(ObjectError::InvalidName)
@@ -780,6 +833,7 @@ fn a_commit_that_would_lower_an_outcome_record_is_refused_and_writes_nothing() {
     let generation = coord.volume().generation() + 1;
     let planted = Outcome {
         sequence: 9,
+        tag: RequestTag::default(),
         status: STATUS_OK,
         result: Vec::new(),
         generation,
@@ -790,7 +844,7 @@ fn a_commit_that_would_lower_an_outcome_record_is_refused_and_writes_nothing() {
         &planted.encode().unwrap(),
     );
     let writes = device.write_count();
-    let Begun::Operation(operation) = coord.begin(client, 2).unwrap() else {
+    let Begun::Operation(operation) = coord.begin(client, 2, RequestTag::default()).unwrap() else {
         panic!("sequence 2 is new to the coordinator")
     };
     coord.stage(operation, create("two")).unwrap();
@@ -821,6 +875,7 @@ fn an_outcome_record_newer_than_the_volume_refuses_the_coordinator() {
     let (mut volume, _) = coord.into_parts();
     let future = Outcome {
         sequence: 1,
+        tag: RequestTag::default(),
         status: STATUS_OK,
         result: Vec::new(),
         generation: volume.generation() + 100,
@@ -845,6 +900,7 @@ fn an_outcome_record_on_a_volume_without_the_feature_is_refused() {
     let mut volume = mount(formatted(0));
     let outcome = Outcome {
         sequence: 1,
+        tag: RequestTag::default(),
         status: STATUS_OK,
         result: Vec::new(),
         generation: volume.generation() + 1,
@@ -1538,7 +1594,9 @@ fn check_extent_removals(replace: bool) {
     // A retry of the same sequence returns the original success.
     let (session, sequence) = (second[0].session, second[0].sequence);
     assert_eq!(
-        coord.begin(session, sequence).unwrap(),
+        coord
+            .begin(session, sequence, RequestTag::default())
+            .unwrap(),
         Begun::Duplicate(outcome)
     );
     let (mut volume, _) = coord.into_parts();
@@ -1553,4 +1611,176 @@ fn two_extent_file_removals_in_one_group_both_end_durable() {
 #[test]
 fn a_rename_replacing_an_extent_file_after_a_removal_ends_durable() {
     check_extent_removals(true);
+}
+
+/// One tagged request, run alone; its durable outcome.
+fn tagged(coord: &mut Coord, session: SessionId, sequence: u64, tag: u64, name: &str) -> Outcome {
+    let Begun::Operation(operation) = coord.begin(session, sequence, RequestTag(tag)).unwrap()
+    else {
+        panic!("sequence {sequence} is a duplicate");
+    };
+    coord.stage(operation, create(name)).unwrap();
+    coord.commit(operation).unwrap();
+    let done = coord.run().unwrap();
+    durable(&done[0])
+}
+
+/// #550 owner ruling 2026-12-08: a recorded outcome answers only the request it recorded. The
+/// same sequence with the recorded tag returns it; with another tag it is `Used` (the record's
+/// generation), nothing run and nothing written; the binding holds across a same-boot `resume`.
+#[test]
+fn a_recorded_outcome_answers_only_the_request_it_recorded() {
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    let client = SessionId::new(1, 900);
+    coord.admit(client).unwrap();
+    let first = tagged(&mut coord, client, 1, 0xA1, "tagged");
+    assert_eq!(first.tag, RequestTag(0xA1));
+    assert_eq!(
+        coord.begin(client, 1, RequestTag(0xA1)).unwrap(),
+        Begun::Duplicate(first.clone())
+    );
+    let writes = device.write_count();
+    let generation = coord.volume().generation();
+    assert_eq!(
+        coord.begin(client, 1, RequestTag(0xB2)),
+        Ok(Begun::Used {
+            generation: first.generation
+        }),
+        "another request on a used sequence"
+    );
+    assert_eq!(device.write_count(), writes, "nothing written");
+    assert_eq!(coord.volume().generation(), generation);
+    // The session is not left with a request outstanding: the next sequence runs.
+    let second = tagged(&mut coord, client, 2, 0xB2, "second");
+    assert_eq!(second.tag, RequestTag(0xB2));
+    // Across a same-boot restart, from the durable record.
+    let mut coord = restart(coord);
+    coord.admit(client).unwrap();
+    assert_eq!(
+        coord.begin(client, 2, RequestTag(0xB2)).unwrap(),
+        Begun::Duplicate(second.clone())
+    );
+    assert_eq!(
+        coord.begin(client, 2, RequestTag(0xA1)),
+        Ok(Begun::Used {
+            generation: second.generation
+        })
+    );
+    assert_eq!(coord.inquire(client, 2).unwrap().tag, RequestTag(0xB2));
+    assert_eq!(coord.volume().generation(), generation + 1);
+}
+
+/// `is_admitted`: admitted sessions only, never an ended one.
+#[test]
+fn is_admitted_names_admitted_sessions_that_have_not_ended() {
+    let (_, mut coord) = setup(CoordinatorOptions::default());
+    let client = SessionId::new(1, 901);
+    assert!(!coord.is_admitted(&client));
+    coord.admit(client).unwrap();
+    assert!(coord.is_admitted(&client));
+    coord.end_session(client).unwrap();
+    assert!(!coord.is_admitted(&client));
+}
+
+/// An ended session with a record is kept out only until its record is removed, then released
+/// (#550): the ended set never grows with every session ended in a boot.
+#[test]
+fn an_ended_session_is_kept_only_until_its_record_is_removed() {
+    let (_, mut coord) = setup(CoordinatorOptions::default());
+    let _ = coord.take_released();
+    for number in 0..300u64 {
+        let session = SessionId::new(1, 2_000 + number);
+        coord.admit(session).unwrap();
+        request(&mut coord, session, 1, vec![create(&format!("e{number}"))]);
+        coord.end_session(session).unwrap();
+        assert_eq!(coord.admit(session), Err(ObjectError::Stale), "kept out");
+    }
+    assert_eq!(coord.ended_waiting(), 300);
+    assert!(coord.take_released().is_empty(), "records still there");
+    while coord.housekeeping_pending() {
+        coord.run_once().unwrap();
+    }
+    assert_eq!(coord.ended_waiting(), 0);
+    assert_eq!(coord.take_released().len(), 300);
+    assert_eq!(coord.sessions_counted(), 1, "the admin session only");
+}
+
+/// Owner ruling 2026-12-08: once failed closed, client reads and inquiries answer `Corrupt`;
+/// `read_for_inspection` still reads, for administration. An inconsistent orphan record already
+/// on the volume fails the coordinator closed at open (`start_boot` and `resume`), before any
+/// write.
+#[test]
+fn a_failed_closed_coordinator_refuses_client_reads_and_inquiries() {
+    let device = formatted(INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS);
+    let mut coord = boot(device.clone(), CoordinatorOptions::default());
+    let admin = SessionId::new(1, 1);
+    coord.admit(admin).unwrap();
+    request(
+        &mut coord,
+        admin,
+        1,
+        vec![Mutation::CreateDataset {
+            class: DatasetClass::User,
+            owner: 7,
+        }],
+    );
+    let client = SessionId::new(1, 3_000);
+    coord.admit(client).unwrap();
+    request(&mut coord, client, 1, vec![create("kept")]);
+    let named = coord
+        .read(|r| r.lookup(&Scope::dataset(A), A, b"kept"))
+        .unwrap();
+    // A kind 1 record planted on the live, named file: cleanup finds it inconsistent.
+    let orphan = Orphan {
+        dataset: A,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    plant(coord.volume_mut(), &orphan.key(), &orphan.encode());
+    let generation = coord.volume().generation();
+    let epoch = coord.boot_epoch();
+    drop(coord);
+    // The open-time pass (#550) finds it: failed closed before anyone is admitted, with no
+    // boot-epoch commit and nothing written.
+    let writes = device.write_count();
+    let mut coord = boot(device.clone(), CoordinatorOptions::default());
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert_eq!(coord.volume().generation(), generation);
+    assert_eq!(coord.boot_epoch(), epoch, "no epoch advanced");
+    assert_eq!(device.write_count(), writes, "nothing written");
+    let client = SessionId::new(coord.boot_epoch(), 3_000);
+    assert_eq!(coord.admit(client), Err(ObjectError::Corrupt));
+    assert!(!coord.orphans_waiting());
+    // The same on a same-boot resume.
+    let (volume, names) = coord.into_parts();
+    let resumed = Coordinator::resume(
+        mount(volume.into_device()),
+        names,
+        CoordinatorOptions::default(),
+        epoch,
+    )
+    .unwrap();
+    assert_eq!(resumed.cleanup_error(), Some(ObjectError::Corrupt));
+    let (volume, names) = resumed.into_parts();
+    let mut coord = Coordinator::resume(
+        mount(volume.into_device()),
+        names,
+        CoordinatorOptions::default(),
+        epoch,
+    )
+    .unwrap();
+    let lookup = |r: &mut ObjectReader<'_>| r.lookup(&Scope::dataset(A), A, b"kept");
+    assert_eq!(coord.read(lookup).map(|i| i.id), Err(ObjectError::Corrupt));
+    assert_eq!(
+        coord.read_as(client, lookup).map(|i| i.id),
+        Err(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.inquire(client, 1), Err(ObjectError::Corrupt));
+    assert_eq!(
+        coord.read_for_inspection(lookup).map(|i| i.id),
+        Ok(named.id)
+    );
 }
