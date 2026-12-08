@@ -295,10 +295,10 @@ impl ObjectReader<'_> {
             Some(last + 1),
             MAX_IO_BYTES / PAGE_SIZE + 1,
         )?;
-        let mut present: BTreeMap<u64, Extent> = BTreeMap::new();
-        for extent in extents {
-            present.insert(extent.index, extent);
-        }
+        // Found linearly (#711): `extents_in` returns at most `MAX_IO_BYTES / PAGE_SIZE + 1`
+        // (17) extents, one per page index, since the tree's keys strictly increase (a node's
+        // keys are checked increasing and within its parent's bounds when it is loaded).
+        let present = extents;
         let mut page = PlainPage::new();
         for index in first..=last {
             let page_start = index * PAGE;
@@ -308,7 +308,7 @@ impl ObjectReader<'_> {
             let target = out
                 .get_mut(span(from - offset, to - offset)?)
                 .ok_or(ObjectError::Corrupt)?;
-            match present.get(&index) {
+            match present.iter().find(|extent| extent.index == index) {
                 Some(extent) => {
                     load_plain(
                         self.store,
@@ -515,10 +515,10 @@ impl ObjectWriter<'_> {
             MAX_IO_BYTES / PAGE_SIZE + 1,
         )?;
         self.check_budget(count, count_u64(old.len())?)?;
-        let mut replaced: BTreeMap<u64, Extent> = BTreeMap::new();
-        for extent in old {
-            replaced.insert(extent.index, extent);
-        }
+        // Found linearly (#711): `extents_in` returns at most `MAX_IO_BYTES / PAGE_SIZE + 1`
+        // (17) extents, one per page index, since the tree's keys strictly increase (a node's
+        // keys are checked increasing and within its parent's bounds when it is loaded).
+        let replaced = old;
         // Every new page is built and sealed, and every old page it keeps bytes of is read,
         // checked and opened, before the first write: a damaged old page (or a key provider
         // that fails) refuses the write without poisoning the transaction. At most 17 pages.
@@ -530,7 +530,10 @@ impl ObjectWriter<'_> {
             // The last logical page ends past u64::MAX; no byte there is ever inside a file.
             let to = end.min(page_start.saturating_add(PAGE));
             let mut page = PlainPage::new();
-            let old = replaced.get(&index).copied();
+            let old = replaced
+                .iter()
+                .find(|extent| extent.index == index)
+                .copied();
             if let Some(extent) = &old {
                 if to - from < PAGE {
                     self.load_old(dataset.dataset, file, extent, newest, &mut page)?;
