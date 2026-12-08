@@ -869,7 +869,11 @@ pub struct Coordinator<D, N> {
     /// Ended sessions whose end is complete (abandonment durable, record removed), not yet
     /// taken by [`Coordinator::take_released`].
     released: Vec<SessionId>,
-    building: BTreeMap<OperationId, Pending>,
+    /// Begun operations, in `OperationId` order (IDs are handed out increasing and pushed at
+    /// the end, as a map keyed by ID would iterate them), found linearly (#711): at most one
+    /// per admitted session (`begin` refuses a session with one outstanding), so at most
+    /// `max_sessions`, at most [`MAX_SESSIONS`], the count `admit` enforces.
+    building: Vec<Pending>,
     queue: VecDeque<Pending>,
     next_operation: u64,
     poisoned: bool,
@@ -1083,7 +1087,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             retiring,
             retired: BTreeSet::new(),
             released: Vec::new(),
-            building: BTreeMap::new(),
+            building: Vec::new(),
             queue: VecDeque::new(),
             next_operation: 1,
             poisoned: false,
@@ -1367,7 +1371,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Disposition::Refused(ObjectError::Corrupt),
             ));
         }
-        let begun: Vec<Pending> = core::mem::take(&mut self.building).into_values().collect();
+        let begun: Vec<Pending> = core::mem::take(&mut self.building);
         for member in &begun {
             self.finish(member);
             self.stranded.push(completion(
@@ -1425,16 +1429,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             .next_operation
             .checked_add(1)
             .ok_or(ObjectError::NoSpace)?;
-        self.building.insert(
+        self.building.push(Pending {
             operation,
-            Pending {
-                operation,
-                session,
-                sequence,
-                tag,
-                mutations: Vec::new(),
-            },
-        );
+            session,
+            sequence,
+            tag,
+            mutations: Vec::new(),
+        });
         if let Some(entry) = self.sessions.get_mut(&session) {
             entry.outstanding = Some(operation);
         }
@@ -1447,7 +1448,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.check_live()?;
         let pending = self
             .building
-            .get_mut(&operation)
+            .iter_mut()
+            .find(|pending| pending.operation == operation)
             .ok_or(ObjectError::InvalidName)?;
         if pending.mutations.len() >= MAX_OPERATION_MUTATIONS {
             return Err(ObjectError::TooLarge);
@@ -1473,10 +1475,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// length) is dropped, its sequence unused and its payload released.
     pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         self.check_live()?;
-        let pending = self
-            .building
-            .remove(&operation)
-            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.take_begun(operation)?;
         let valid = if pending.mutations.is_empty() {
             Err(ObjectError::InvalidName)
         } else {
@@ -1495,12 +1494,25 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// begun again. The storage service's way to drop an operation without ending the session
     /// (#545; it also works on a fail-closed coordinator).
     pub fn abandon(&mut self, operation: OperationId) -> Result<(), ObjectError> {
-        let pending = self
-            .building
-            .remove(&operation)
-            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.take_begun(operation)?;
         self.finish(&pending);
         Ok(())
+    }
+
+    /// Removes the begun `operation` ([`ObjectError::InvalidName`] if there is none), keeping
+    /// the rest in order. Memory is given back as the entries go (once a quarter of the
+    /// capacity is in use, it shrinks to twice the length), as a map's nodes would be.
+    fn take_begun(&mut self, operation: OperationId) -> Result<Pending, ObjectError> {
+        let at = self
+            .building
+            .iter()
+            .position(|pending| pending.operation == operation)
+            .ok_or(ObjectError::InvalidName)?;
+        let pending = self.building.remove(at);
+        if self.building.len() <= self.building.capacity() / 4 {
+            self.building.shrink_to(self.building.len() * 2);
+        }
+        Ok(pending)
     }
 
     /// An operation leaves the coordinator (answered durably, refused, unknown, dropped at
