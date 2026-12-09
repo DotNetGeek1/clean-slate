@@ -1098,14 +1098,15 @@ impl Categories {
     }
 }
 
-/// A regression pin: a group's or a request's own measured figures at its peak. Pins are not
-/// budgets (the budget lines are checked separately): they make the test sensitive to changes
-/// far smaller than the margins to the lines. They are two-sided: a figure that rises past
-/// its slack is a regression; one that falls past it is not a defect but a re-baseline
-/// trigger, since a lower figure would silently widen what the pin lets through. The runs
-/// are deterministic (identical figures run to run). To re-baseline, re-measure (the test
-/// prints every figure in the pins' form), change the measured figures and justify the
-/// change in the PR. Never widen a slack to make a run pass.
+/// A regression pin: a group's or a request's own measured figures, at its peak and at the
+/// highs of its run (memory that rises and is freed before the peak is seen only in the
+/// highs). Pins are not budgets (the budget lines are checked separately): they make the test
+/// sensitive to changes far smaller than the margins to the lines. They are two-sided: a
+/// figure that rises past its slack is a regression; one that falls past it is not a defect
+/// but a re-baseline trigger, since a lower figure would silently widen what the pin lets
+/// through. The runs are deterministic (identical figures run to run). To re-baseline,
+/// re-measure (the test prints every figure in the pins' form), change the measured figures
+/// and justify the change in the PR. Never widen a slack to make a run pass.
 ///
 /// PR #730 (#718, bounded outcome-record open; not merged when these were measured) changes
 /// the allocation patterns these depend on: it replaces the coordinator's session B-tree
@@ -1115,17 +1116,21 @@ impl Categories {
 #[derive(Clone, Copy, Debug)]
 struct Pin {
     what: &'static str,
+    /// At the peak.
     transient: isize,
     pages: isize,
     payload: isize,
     working: isize,
+    /// The highs of the run (`Categories::max_pages`, `max_working`).
+    max_pages: isize,
+    max_working: isize,
 }
 
 /// How far a pinned transient may move: 16 KiB.
 const PIN_TRANSIENT_SLACK: isize = 16 * 1024;
-/// How far pinned page buffers may move: 4 pages (5 fail).
+/// How far pinned page buffers (at the peak or the high) may move: 4 pages (5 fail).
 const PIN_PAGES_SLACK: isize = 4 * PAGE_SIZE as isize;
-/// How far pinned working memory may move: 16 KiB.
+/// How far pinned working memory (at the peak or the high) may move: 16 KiB.
 const PIN_WORKING_SLACK: isize = 16 * 1024;
 /// How far the largest service call's pinned transient may move.
 const PIN_CALL_SLACK: usize = 16 * 1024;
@@ -1134,49 +1139,92 @@ const PIN_CALL_SLACK: usize = 16 * 1024;
 const UNCLAIMED_PAGE_BLOCKS_MAX: isize = 4;
 
 impl Pin {
-    /// Whether `categories` rose past this pin: transient, pages or working past their
-    /// slack, or payload different at all.
-    fn exceeded(&self, categories: &Categories) -> bool {
-        categories.transient > self.transient + PIN_TRANSIENT_SLACK
-            || categories.pages > self.pages + PIN_PAGES_SLACK
-            || categories.payload != self.payload
-            || categories.working > self.working + PIN_WORKING_SLACK
+    /// Each pinned figure with its measured value, its slack and its name.
+    fn figures(&self, c: &Categories) -> [(isize, isize, isize, &'static str); 5] {
+        [
+            (
+                c.transient,
+                self.transient,
+                PIN_TRANSIENT_SLACK,
+                "transient",
+            ),
+            (
+                c.pages,
+                self.pages,
+                PIN_PAGES_SLACK,
+                "page buffers at the peak",
+            ),
+            (
+                c.working,
+                self.working,
+                PIN_WORKING_SLACK,
+                "working memory at the peak",
+            ),
+            (
+                c.max_pages,
+                self.max_pages,
+                PIN_PAGES_SLACK,
+                "page buffers' high",
+            ),
+            (
+                c.max_working,
+                self.max_working,
+                PIN_WORKING_SLACK,
+                "working memory's high",
+            ),
+        ]
     }
 
-    /// Whether `categories` fell below this pin past the slack: a re-baseline trigger.
-    fn undershot(&self, categories: &Categories) -> bool {
-        categories.transient < self.transient - PIN_TRANSIENT_SLACK
-            || categories.pages < self.pages - PIN_PAGES_SLACK
-            || categories.working < self.working - PIN_WORKING_SLACK
+    /// The figures that rose past this pin (payload: any difference).
+    fn exceeded(&self, categories: &Categories) -> Vec<&'static str> {
+        let mut rose: Vec<&'static str> = self
+            .figures(categories)
+            .into_iter()
+            .filter(|(measured, pinned, slack, _)| measured > &(pinned + slack))
+            .map(|(_, _, _, name)| name)
+            .collect();
+        if categories.payload != self.payload {
+            rose.push("payload");
+        }
+        rose
+    }
+
+    /// The figures that fell below this pin past the slack: a re-baseline trigger.
+    fn undershot(&self, categories: &Categories) -> Vec<&'static str> {
+        self.figures(categories)
+            .into_iter()
+            .filter(|(measured, pinned, slack, _)| measured < &(pinned - slack))
+            .map(|(_, _, _, name)| name)
+            .collect()
     }
 }
 
 /// The groups' pins, alone and in the combined run (the maximum coordinator workload), in
-/// the order of `Groups::each`: bytes at the peak by owner, measured 2026-12-09 in release
-/// (identical in two release runs).
+/// the order of `Groups::each`: bytes by owner, measured 2026-12-09 in release (identical in
+/// two release runs and in debug).
 #[rustfmt::skip]
 const GROUP_PINS: [Pin; 8] = [
-    Pin { what: "alone, one-page", transient: 1_715_682, pages: 659_456, payload: 65_536, working: 96_802 },
-    Pin { what: "alone, straddling", transient: 970_274, pages: 491_520, payload: 32_768, working: 69_602 },
-    Pin { what: "alone, 8 mutations", transient: 4_541_021, pages: 1_089_536, payload: 36_864, working: 152_349 },
-    Pin { what: "alone, joint", transient: 2_508_535, pages: 1_257_472, payload: 65_536, working: 171_767 },
-    Pin { what: "all five, one-page", transient: 1_053_192, pages: 884_736, payload: 65_536, working: 99_976 },
-    Pin { what: "all five, straddling", transient: 756_918, pages: 598_016, payload: 65_536, working: 90_902 },
-    Pin { what: "all five, 8 mutations", transient: 1_303_885, pages: 1_101_824, payload: 65_536, working: 138_253 },
-    Pin { what: "all five, joint", transient: 1_485_447, pages: 1_253_376, payload: 65_536, working: 163_271 },
+    Pin { what: "alone, one-page", transient: 1_715_682, pages: 659_456, payload: 65_536, working: 96_802, max_pages: 663_552, max_working: 99_755 },
+    Pin { what: "alone, straddling", transient: 970_274, pages: 491_520, payload: 32_768, working: 69_602, max_pages: 495_616, max_working: 97_383 },
+    Pin { what: "alone, 8 mutations", transient: 4_541_021, pages: 1_089_536, payload: 36_864, working: 152_349, max_pages: 1_105_920, max_working: 164_532 },
+    Pin { what: "alone, joint", transient: 2_508_535, pages: 1_257_472, payload: 65_536, working: 171_767, max_pages: 1_261_568, max_working: 171_767 },
+    Pin { what: "all five, one-page", transient: 1_053_192, pages: 884_736, payload: 65_536, working: 99_976, max_pages: 888_832, max_working: 99_976 },
+    Pin { what: "all five, straddling", transient: 756_918, pages: 598_016, payload: 65_536, working: 90_902, max_pages: 606_208, max_working: 98_067 },
+    Pin { what: "all five, 8 mutations", transient: 1_303_885, pages: 1_101_824, payload: 65_536, working: 138_253, max_pages: 1_105_920, max_working: 146_653 },
+    Pin { what: "all five, joint", transient: 1_485_447, pages: 1_253_376, payload: 65_536, working: 163_271, max_pages: 1_257_472, max_working: 163_271 },
 ];
 
 /// The service-reachable workload's largest requests' pins, in the order of
 /// `service_max_requests`, measured as `GROUP_PINS`.
 #[rustfmt::skip]
 const REQUEST_PINS: [Pin; SERVICE_MAX_REQUESTS] = [
-    Pin { what: "write 64 KiB, 17 new pages", transient: 226_148, pages: 131_072, payload: 65_536, working: 29_188 },
-    Pin { what: "overwrite 64 KiB, 17 pages", transient: 224_378, pages: 131_072, payload: 65_536, working: 28_506 },
-    Pin { what: "write 64 KiB at 1 GiB", transient: 227_864, pages: 135_168, payload: 65_536, working: 27_352 },
-    Pin { what: "truncate to 0", transient: 80_330, pages: 57_344, payload: 0, working: 23_722 },
-    Pin { what: "create, 255-byte name", transient: 98_211, pages: 73_728, payload: 0, working: 24_675 },
-    Pin { what: "rename, 255-byte names", transient: 91_439, pages: 65_536, payload: 0, working: 25_359 },
-    Pin { what: "remove", transient: 93_609, pages: 69_632, payload: 0, working: 23_977 },
+    Pin { what: "write 64 KiB, 17 new pages", transient: 226_148, pages: 131_072, payload: 65_536, working: 29_188, max_pages: 135_168, max_working: 106_440 },
+    Pin { what: "overwrite 64 KiB, 17 pages", transient: 224_378, pages: 131_072, payload: 65_536, working: 28_506, max_pages: 135_168, max_working: 107_961 },
+    Pin { what: "write 64 KiB at 1 GiB", transient: 227_864, pages: 135_168, payload: 65_536, working: 27_352, max_pages: 139_264, max_working: 110_108 },
+    Pin { what: "truncate to 0", transient: 80_330, pages: 57_344, payload: 0, working: 23_722, max_pages: 61_440, max_working: 39_864 },
+    Pin { what: "create, 255-byte name", transient: 98_211, pages: 73_728, payload: 0, working: 24_675, max_pages: 77_824, max_working: 42_033 },
+    Pin { what: "rename, 255-byte names", transient: 91_439, pages: 65_536, payload: 0, working: 25_359, max_pages: 69_632, max_working: 42_612 },
+    Pin { what: "remove", transient: 93_609, pages: 69_632, payload: 0, working: 23_977, max_pages: 73_728, max_working: 35_428 },
 ];
 
 /// The largest service call's transient (a session end in both), pinned two-sided, in the
@@ -2501,11 +2549,13 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             )
         }));
     for (pin, what, categories) in pinned {
-        check(&mut failed, !pin.exceeded(categories), || {
-            format!("{what}: rose past its pin {pin:?}: {categories:?}")
+        let rose = pin.exceeded(categories);
+        check(&mut failed, rose.is_empty(), || {
+            format!("{what}: {rose:?} rose past its pin {pin:?}: {categories:?}")
         });
-        check(&mut failed, !pin.undershot(categories), || {
-            format!("{what}: {rebaseline}: pin {pin:?}: {categories:?}")
+        let fell = pin.undershot(categories);
+        check(&mut failed, fell.is_empty(), || {
+            format!("{what}: {fell:?} {rebaseline}: pin {pin:?}: {categories:?}")
         });
     }
     for max in &service_max {

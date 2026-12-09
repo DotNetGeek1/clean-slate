@@ -154,14 +154,25 @@ pub const ENDS_PER_STEP: usize = 4;
 /// ([`DIRTY_PLAN_BYTES`]), the write data the `held_payload` line's, and the cache's frames
 /// and index nodes the cache's lines; the stress test measures each apart, by the owner of
 /// each heap block (the engine marks those allocations under `test-hooks`), and checks each
-/// against its own line and against per-group regression pins. Sized for the maximum
-/// coordinator workload's largest transaction, the joint 64-member group as the
-/// transactions-alone run builds it (64 payload pages and 158 extra truncates, 318 pages
-/// newly held): its working memory at its peak is 171,767 B by owner, 24,841 B under the
-/// line (the combined run's joint group, 102 truncates, 163,271 B; the 128 KiB of the line's
-/// first version would have covered neither). The largest request the service itself accepts
-/// needs far less (one operation a transaction, about 29 KB; the service-reachable workload
-/// of `slatefs_service_memory_stress.rs`).
+/// against its own line and against per-group regression pins.
+///
+/// What it covers, as measured by `slatefs_service_memory_stress.rs`: the service-reachable
+/// workload (one operation a transaction; the largest request's working memory is about
+/// 29 KB at its peak and 110 KB at its high), and the coordinator group shapes that test
+/// builds, 64 members of one-page or straddling writes, writes with up to seven extending
+/// truncates each, and the joint group of 64 writes with as many truncates as fit one
+/// transaction. Of those, the largest committed transaction (the transactions-alone run's
+/// joint group: 158 extra truncates, 318 pages newly held) holds 171,767 B of working
+/// memory, and the highest during any attempt (a cut try of that search, 224 extra truncates
+/// queued) is 182,404 B, 14,204 B under the line. The 128 KiB of the line's first version
+/// would not have covered them.
+///
+/// What it does not cover: groups whose mutations carry names (create, remove, rename,
+/// link) up to the group bound. The coordinator counts only `Write` data as held payload, so
+/// a full queue of 512 renames with two 255-byte names each would hold 261,120 B of name data
+/// alone (arithmetic, not measured), above this line. The service cannot form such a group;
+/// bounding queued name bytes in the coordinator is tracked as #731 (owner decision,
+/// 2026-12-09).
 pub const TRANSACTION_WORKING_BYTES: usize = 192 * 1024;
 /// The least of the heap that must stay untouched above the service's high-water mark: the
 /// headroom gate (owner decision 1, 2026-12-09, #719: 1 MiB, adopted subject to production
@@ -195,7 +206,8 @@ pub struct MemoryBudget {
     /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
     pub session_tables: usize,
     /// [`TRANSACTION_WORKING_BYTES`]: what a committing transaction holds beyond its dirty
-    /// pages and its held payload.
+    /// pages and its held payload, for the workloads that constant's comment names (not
+    /// name-heavy coordinator groups, #731).
     pub transaction_working: usize,
     /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's own
     /// overhead. Nothing here grows with the number of sessions ended in a boot.
