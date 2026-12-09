@@ -212,6 +212,9 @@ static OWNED: [AtomicUsize; OWNERS] = [const { AtomicUsize::new(0) }; OWNERS];
 static OTHER_PAGE_SIZED: AtomicUsize = AtomicUsize::new(0);
 /// Dirty pages and cache frames allocated with a size other than `PAGE_SIZE` (must stay 0).
 static MISSIZED: AtomicUsize = AtomicUsize::new(0);
+/// The highest dirty-page, payload and working-memory bytes (owned, absolute) since the last
+/// `start_phase`, whenever they occurred, not only at the phase's peak.
+static PHASE_MAX: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 /// What each owner holds: requested bytes live. The owners partition the live bytes, so
 /// `total` is the live figure at the same instant.
@@ -369,6 +372,24 @@ unsafe impl GlobalAlloc for ServiceHeap {
                 }
                 _ => {}
             }
+            // The categories' own highest figures in the phase: a category grows only when
+            // one of its blocks is allocated, so taking the maximum here sees every high.
+            match owner {
+                Owner::DirtyPage => PHASE_MAX[0].fetch_max(
+                    OWNED[Owner::DirtyPage as usize].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                ),
+                Owner::Payload => PHASE_MAX[1].fetch_max(
+                    OWNED[Owner::Payload as usize].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                ),
+                Owner::Other | Owner::NodeEncode => PHASE_MAX[2].fetch_max(
+                    OWNED[Owner::Other as usize].load(Ordering::Relaxed)
+                        + OWNED[Owner::NodeEncode as usize].load(Ordering::Relaxed),
+                    Ordering::Relaxed,
+                ),
+                Owner::CacheFrame | Owner::CacheIndex => 0,
+            };
             let live = REQUESTED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             REQUESTED_PEAK.fetch_max(live, Ordering::Relaxed);
             if PHASE_PEAK.fetch_max(live, Ordering::Relaxed) < live {
@@ -483,6 +504,9 @@ fn start_phase() {
     let owned = Owned::load();
     // SAFETY: under `LOCK`.
     unsafe { *PHASE_OWNED.0.get() = (owned, owned) };
+    PHASE_MAX[0].store(owned.dirty, Ordering::Relaxed);
+    PHASE_MAX[1].store(owned.payload, Ordering::Relaxed);
+    PHASE_MAX[2].store(owned.other + owned.node_encode, Ordering::Relaxed);
     unlock();
 }
 
@@ -1006,7 +1030,8 @@ impl GroupRun {
 
 /// A transaction's memory at its peak (the phase's peak), in the owner decision's three
 /// categories and the cache's two lines, each the owner's bytes at the peak less at the
-/// phase's start, all from one snapshot taken at the allocation that set the peak.
+/// phase's start, all from one snapshot taken at the allocation that set the peak; and the
+/// three categories' own highest figures in the phase, whenever they occurred.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Categories {
     /// The transient: the snapshot's live bytes at the peak less at the start.
@@ -1027,12 +1052,19 @@ struct Categories {
     /// cache's lines; negative when the commit evicted entries it had not refilled.
     cache: isize,
     cache_index: isize,
+    /// The highest page buffers, payload and working memory at any moment of the phase (less
+    /// at the start), for every generation a group took: what the budget lines are checked
+    /// against. At least the figures at the peak.
+    max_pages: isize,
+    max_payload: isize,
+    max_working: isize,
 }
 
 impl Categories {
-    /// From the phase's start and peak snapshots.
+    /// From the phase's start and peak snapshots and its maxima.
     fn of_phase() -> Self {
         let (start, peak) = phase_owned();
+        let max = |n: usize| PHASE_MAX[n].load(Ordering::Relaxed) as isize;
         let delta = |at: fn(&Owned) -> usize| at(&peak) as isize - at(&start) as isize;
         Self {
             transient: delta(Owned::total),
@@ -1043,6 +1075,9 @@ impl Categories {
             unclaimed_page_sized: delta(|o| o.other_page_sized),
             cache: delta(|o| o.cache),
             cache_index: delta(|o| o.cache_index),
+            max_pages: max(0) - start.dirty as isize,
+            max_payload: max(1) - start.payload as isize,
+            max_working: max(2) - (start.other + start.node_encode) as isize,
         }
     }
 
@@ -1053,79 +1088,102 @@ impl Categories {
         self.transient - self.pages - self.payload
     }
 
-    /// The owners add up to the transient, from the same snapshot.
+    /// The owners add up to the transient, from the same snapshot, and the maxima are at
+    /// least the figures at the peak.
     fn partition_holds(&self) -> bool {
         self.working_by_difference() == self.working + self.cache + self.cache_index
+            && self.max_pages >= self.pages
+            && self.max_payload >= self.payload
+            && self.max_working >= self.working
     }
 }
 
-/// A regression pin: a group's or a request's own measured figures at its peak, and how far
-/// each may rise. Pins are not budgets: the budget lines are checked separately. They make
-/// the test sensitive to a change smaller than the margin to a line. The runs are
-/// deterministic (identical figures run to run and in debug and release); to re-baseline,
-/// re-measure, change the measured figures and justify the change in the PR. Never widen a
-/// slack to make a run pass.
+/// A regression pin: a group's or a request's own measured figures at its peak. Pins are not
+/// budgets (the budget lines are checked separately): they make the test sensitive to changes
+/// far smaller than the margins to the lines. They are two-sided: a figure that rises past
+/// its slack is a regression; one that falls past it is not a defect but a re-baseline
+/// trigger, since a lower figure would silently widen what the pin lets through. The runs
+/// are deterministic (identical figures run to run). To re-baseline, re-measure (the test
+/// prints every figure in the pins' form), change the measured figures and justify the
+/// change in the PR. Never widen a slack to make a run pass.
+///
+/// PR #730 (#718, bounded outcome-record open; not merged when these were measured) changes
+/// the allocation patterns these depend on: it replaces the coordinator's session B-tree
+/// sets with reserved vectors (recorded sessions cost 73 B each against 108, and the
+/// combined peak moves). Whichever of #728 and #730 merges second must re-measure and
+/// re-baseline these pins explicitly in that PR, with the figures and the reason.
 #[derive(Clone, Copy, Debug)]
 struct Pin {
     what: &'static str,
+    transient: isize,
     pages: isize,
     payload: isize,
     working: isize,
 }
 
-/// How far page buffers may rise above a pin: 4 pages (5 extra fail).
+/// How far a pinned transient may move: 16 KiB.
+const PIN_TRANSIENT_SLACK: isize = 16 * 1024;
+/// How far pinned page buffers may move: 4 pages (5 fail).
 const PIN_PAGES_SLACK: isize = 4 * PAGE_SIZE as isize;
-/// How far working memory may rise above a pin: 16 KiB (more than 16,384 B fails).
+/// How far pinned working memory may move: 16 KiB.
 const PIN_WORKING_SLACK: isize = 16 * 1024;
-/// How far the largest service call's transient may rise above its pin.
+/// How far the largest service call's pinned transient may move.
 const PIN_CALL_SLACK: usize = 16 * 1024;
 /// The most page-sized blocks no marker claims at a transaction's peak (the measured
 /// maximum).
 const UNCLAIMED_PAGE_BLOCKS_MAX: isize = 4;
 
 impl Pin {
-    /// Whether `categories` are within this pin: pages and working within their slack,
-    /// payload exact.
-    fn holds(&self, categories: &Categories) -> bool {
-        categories.pages <= self.pages + PIN_PAGES_SLACK
-            && categories.payload == self.payload
-            && categories.working <= self.working + PIN_WORKING_SLACK
+    /// Whether `categories` rose past this pin: transient, pages or working past their
+    /// slack, or payload different at all.
+    fn exceeded(&self, categories: &Categories) -> bool {
+        categories.transient > self.transient + PIN_TRANSIENT_SLACK
+            || categories.pages > self.pages + PIN_PAGES_SLACK
+            || categories.payload != self.payload
+            || categories.working > self.working + PIN_WORKING_SLACK
+    }
+
+    /// Whether `categories` fell below this pin past the slack: a re-baseline trigger.
+    fn undershot(&self, categories: &Categories) -> bool {
+        categories.transient < self.transient - PIN_TRANSIENT_SLACK
+            || categories.pages < self.pages - PIN_PAGES_SLACK
+            || categories.working < self.working - PIN_WORKING_SLACK
     }
 }
 
 /// The groups' pins, alone and in the combined run (the maximum coordinator workload), in
-/// the order of `Groups::each`: measured 2026-12-09 (identical in two release runs and in
-/// debug), bytes at the peak by owner.
+/// the order of `Groups::each`: bytes at the peak by owner, measured 2026-12-09 in release
+/// (identical in two release runs).
 #[rustfmt::skip]
 const GROUP_PINS: [Pin; 8] = [
-    Pin { what: "alone, one-page", pages: 659_456, payload: 65_536, working: 96_802 },
-    Pin { what: "alone, straddling", pages: 491_520, payload: 32_768, working: 69_602 },
-    Pin { what: "alone, 8 mutations", pages: 1_089_536, payload: 36_864, working: 152_349 },
-    Pin { what: "alone, joint", pages: 1_257_472, payload: 65_536, working: 171_767 },
-    Pin { what: "all five, one-page", pages: 884_736, payload: 65_536, working: 99_976 },
-    Pin { what: "all five, straddling", pages: 598_016, payload: 65_536, working: 90_902 },
-    Pin { what: "all five, 8 mutations", pages: 1_101_824, payload: 65_536, working: 138_253 },
-    Pin { what: "all five, joint", pages: 1_253_376, payload: 65_536, working: 163_271 },
+    Pin { what: "alone, one-page", transient: 1_715_682, pages: 659_456, payload: 65_536, working: 96_802 },
+    Pin { what: "alone, straddling", transient: 970_274, pages: 491_520, payload: 32_768, working: 69_602 },
+    Pin { what: "alone, 8 mutations", transient: 4_541_021, pages: 1_089_536, payload: 36_864, working: 152_349 },
+    Pin { what: "alone, joint", transient: 2_508_535, pages: 1_257_472, payload: 65_536, working: 171_767 },
+    Pin { what: "all five, one-page", transient: 1_053_192, pages: 884_736, payload: 65_536, working: 99_976 },
+    Pin { what: "all five, straddling", transient: 756_918, pages: 598_016, payload: 65_536, working: 90_902 },
+    Pin { what: "all five, 8 mutations", transient: 1_303_885, pages: 1_101_824, payload: 65_536, working: 138_253 },
+    Pin { what: "all five, joint", transient: 1_485_447, pages: 1_253_376, payload: 65_536, working: 163_271 },
 ];
 
 /// The service-reachable workload's largest requests' pins, in the order of
 /// `service_max_requests`, measured as `GROUP_PINS`.
 #[rustfmt::skip]
 const REQUEST_PINS: [Pin; SERVICE_MAX_REQUESTS] = [
-    Pin { what: "write 64 KiB, 17 new pages", pages: 131_072, payload: 65_536, working: 29_188 },
-    Pin { what: "overwrite 64 KiB, 17 pages", pages: 131_072, payload: 65_536, working: 28_506 },
-    Pin { what: "write 64 KiB at 1 GiB", pages: 135_168, payload: 65_536, working: 27_352 },
-    Pin { what: "truncate to 0", pages: 57_344, payload: 0, working: 23_722 },
-    Pin { what: "create, 255-byte name", pages: 73_728, payload: 0, working: 24_675 },
-    Pin { what: "rename, 255-byte names", pages: 65_536, payload: 0, working: 25_359 },
-    Pin { what: "remove", pages: 69_632, payload: 0, working: 23_977 },
+    Pin { what: "write 64 KiB, 17 new pages", transient: 226_148, pages: 131_072, payload: 65_536, working: 29_188 },
+    Pin { what: "overwrite 64 KiB, 17 pages", transient: 224_378, pages: 131_072, payload: 65_536, working: 28_506 },
+    Pin { what: "write 64 KiB at 1 GiB", transient: 227_864, pages: 135_168, payload: 65_536, working: 27_352 },
+    Pin { what: "truncate to 0", transient: 80_330, pages: 57_344, payload: 0, working: 23_722 },
+    Pin { what: "create, 255-byte name", transient: 98_211, pages: 73_728, payload: 0, working: 24_675 },
+    Pin { what: "rename, 255-byte names", transient: 91_439, pages: 65_536, payload: 0, working: 25_359 },
+    Pin { what: "remove", transient: 93_609, pages: 69_632, payload: 0, working: 23_977 },
 ];
 
-/// The largest service call's transient (a session end in both), pinned, in the
+/// The largest service call's transient (a session end in both), pinned two-sided, in the
 /// service-reachable run and the combined run, measured as `GROUP_PINS`.
 const LARGEST_CALL_PINS: [usize; 2] = [324_997, 343_666];
 
-// The joint group: at the payload budget and as near the metadata budget as one more
+/// The joint group: at the payload budget and as near the metadata budget as one more
 /// mutation allows.
 #[derive(Clone, Copy, Debug, Default)]
 struct Joint {
@@ -2155,16 +2213,46 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     ) {
         let c = &group.categories;
         eprintln!(
-            "  measured for the pin \"{}\" (group {label}, {kind}): pages {}, payload {}, working {}",
-            pin.what, c.pages, c.payload, c.working
+            "  measured for the pin \"{}\" (group {label}, {kind}): transient {}, pages {}, payload \
+             {}, working {}; highest in the phase: pages {}, payload {}, working {}",
+            pin.what,
+            c.transient,
+            c.pages,
+            c.payload,
+            c.working,
+            c.max_pages,
+            c.max_payload,
+            c.max_working
         );
     }
     for (pin, max) in REQUEST_PINS.iter().zip(&service_max) {
         let c = &max.categories;
         eprintln!(
-            "  measured for the pin \"{}\" ({}): pages {}, payload {}, working {}",
-            pin.what, max.what, c.pages, c.payload, c.working
+            "  measured for the pin \"{}\" ({}): transient {}, pages {}, payload {}, working {}; \
+             highest in the phase: pages {}, payload {}, working {}",
+            pin.what,
+            max.what,
+            c.transient,
+            c.pages,
+            c.payload,
+            c.working,
+            c.max_pages,
+            c.max_payload,
+            c.max_working
         );
+    }
+    for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
+        for (n, tried) in groups.joint.tries[..groups.joint.attempts]
+            .iter()
+            .enumerate()
+        {
+            let c = &tried.categories;
+            eprintln!(
+                "  joint try {n} ({label}): {} generation(s); highest in the try: pages {}, \
+                 payload {}, working {}",
+                tried.generations, c.max_pages, c.max_payload, c.max_working
+            );
+        }
     }
     let churns = [
         ("alone", &churn_alone),
@@ -2347,15 +2435,17 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         }
     }
     // Each category against its own budget line (owner decision on PR #728), every group alone
-    // and in the combined run, and page buffers and payload for every try of the joint group's
-    // search too. The aggregate against the three lines together only where the cache was
-    // full before each group (the combined run, the maximum coordinator workload): alone, the
-    // transient is mostly the cache filling from the group's reads (its own lines).
+    // and in the combined run and every try of the joint group's search: each category's
+    // highest figure in the phase (whatever generation it fell in), and the unclaimed
+    // page-sized blocks at the peak. The aggregate against the three lines together only where
+    // the cache was full before each group (the combined run, the maximum coordinator
+    // workload): alone, the transient is mostly the cache filling from the group's reads (the
+    // cache's own lines).
     let within_lines = |categories: &Categories, held: usize| {
-        categories.pages <= DIRTY_PLAN_BYTES as isize
-            && categories.payload <= held as isize
+        categories.max_pages <= DIRTY_PLAN_BYTES as isize
+            && categories.max_payload <= held as isize
             && held <= SERVICE_HELD_PAYLOAD_BYTES
-            && categories.working <= TRANSACTION_WORKING_BYTES as isize
+            && categories.max_working <= TRANSACTION_WORKING_BYTES as isize
             && categories.unclaimed_page_sized <= UNCLAIMED_PAGE_BLOCKS_MAX * PAGE_SIZE as isize
     };
     for (label, kind, group) in every_group.clone() {
@@ -2365,6 +2455,8 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             || format!("group {label}, {kind}: a category over its line: {group:?}"),
         );
     }
+    // Every try of each joint search, cut ones (two generations) included: all three
+    // categories at their highest in the try.
     for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
         for (n, tried) in groups.joint.tries[..groups.joint.attempts]
             .iter()
@@ -2372,11 +2464,8 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         {
             check(
                 &mut failed,
-                tried.categories.pages <= DIRTY_PLAN_BYTES as isize
-                    && tried.categories.payload <= tried.held as isize
-                    && tried.payload_queued == tried.held
-                    && tried.held <= SERVICE_HELD_PAYLOAD_BYTES,
-                || format!("group {label}, joint try {n}: page buffers or payload: {tried:?}"),
+                within_lines(&tried.categories, tried.held) && tried.payload_queued == tried.held,
+                || format!("group {label}, joint try {n}: a category over its line: {tried:?}"),
             );
         }
     }
@@ -2392,33 +2481,42 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             },
         );
     }
-    // The regression pins: each group's own figures (`GROUP_PINS`).
-    for (pin, (label, kind, group)) in GROUP_PINS.iter().zip(every_group) {
-        check(&mut failed, pin.holds(&group.categories), || {
-            format!(
-                "group {label}, {kind}: off its pin {pin:?}: {:?}",
-                group.categories
+    // The regression pins, two-sided: each group's own figures (`GROUP_PINS`), then the
+    // service-reachable workload's largest requests (`REQUEST_PINS`; also against the lines,
+    // with the payload exactly the request's data).
+    let rebaseline = "fell below its pin by more than the slack: not a defect but a re-baseline \
+                      trigger (a lower figure widens what the pin lets through); re-measure and \
+                      update the pin in the PR, with the reason";
+    let pinned = GROUP_PINS
+        .iter()
+        .zip(every_group)
+        .map(|(pin, (label, kind, group))| {
+            (pin, format!("group {label}, {kind}"), &group.categories)
+        })
+        .chain(REQUEST_PINS.iter().zip(&service_max).map(|(pin, max)| {
+            (
+                pin,
+                format!("service-reachable, {}", max.what),
+                &max.categories,
             )
+        }));
+    for (pin, what, categories) in pinned {
+        check(&mut failed, !pin.exceeded(categories), || {
+            format!("{what}: rose past its pin {pin:?}: {categories:?}")
+        });
+        check(&mut failed, !pin.undershot(categories), || {
+            format!("{what}: {rebaseline}: pin {pin:?}: {categories:?}")
         });
     }
-    // The service-reachable workload's largest requests: each category against its line, the
-    // payload exactly the request's data, and their pins.
-    for (pin, max) in REQUEST_PINS.iter().zip(&service_max) {
+    for max in &service_max {
         let categories = &max.categories;
         check(
             &mut failed,
-            within_lines(categories, max.data_len)
-                && categories.payload == max.data_len as isize
-                && pin.holds(categories),
-            || {
-                format!(
-                    "service-reachable, {}: categories {categories:?}, pin {pin:?}",
-                    max.what
-                )
-            },
+            within_lines(categories, max.data_len) && categories.payload == max.data_len as isize,
+            || format!("service-reachable, {}: categories {categories:?}", max.what),
         );
     }
-    // The largest service call of each run that sends them, pinned.
+    // The largest service call of each run that sends them, pinned two-sided.
     for (pin, (label, largest)) in LARGEST_CALL_PINS.iter().zip([
         ("service-reachable", &largest_service),
         ("all five", &largest_combined),
@@ -2426,7 +2524,12 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         check(
             &mut failed,
             largest.transient <= pin + PIN_CALL_SLACK,
-            || format!("{label}: largest call over its pin {pin} B: {largest:?}"),
+            || format!("{label}: largest call rose past its pin {pin} B: {largest:?}"),
+        );
+        check(
+            &mut failed,
+            largest.transient + PIN_CALL_SLACK >= *pin,
+            || format!("{label}: largest call {rebaseline}: pin {pin} B: {largest:?}"),
         );
     }
     // The budget lines sized for the maximum also cover every call the service can be sent.
