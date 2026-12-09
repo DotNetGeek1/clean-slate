@@ -824,6 +824,9 @@ pub struct CoordinatorFaults {
     /// Negative control (#718): the open also reads every outcome record's session into
     /// memory, as the open before #718 did (held until the open returns).
     pub load_every_outcome_record: bool,
+    /// The heap cannot give the session sets' room (#718): the open is refused `NoSpace`, as a
+    /// failed reservation is.
+    pub refuse_session_room: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -865,6 +868,9 @@ impl CoordinatorFaults {
     const fn loads_every_record(self) -> bool {
         self.load_every_outcome_record
     }
+    const fn refuses_session_room(self) -> bool {
+        self.refuse_session_room
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -900,6 +906,9 @@ impl CoordinatorFaults {
         false
     }
     const fn loads_every_record(self) -> bool {
+        false
+    }
+    const fn refuses_session_room(self) -> bool {
         false
     }
 }
@@ -1002,8 +1011,8 @@ impl Sessions {
 /// Session IDs, sorted with no duplicates, found by binary search (#718, as [`Sessions`] for
 /// #711): the coordinator's sets of recorded and of ended sessions, which were `BTreeSet`s.
 /// Each is reserved once at its bound when the coordinator opens ([`SessionSet::reserved`])
-/// and never grows or shrinks after: inserting never allocates (its callers keep it within the
-/// bound) and removing never allocates or frees. Growing and shrinking them as sessions came
+/// and never grows or shrinks after: inserting never allocates (a full set refuses) and
+/// removing never allocates or frees. A read-only coordinator's sets have no room at all. Growing and shrinking them as sessions came
 /// and went left more holes in the service's first-fit heap than the sets they replace (the
 /// #719 stress test's churn), so their capacity is fixed: 16 bytes an entry.
 #[derive(Debug, Default)]
@@ -1034,16 +1043,23 @@ impl SessionSet {
         self.0.iter()
     }
 
-    /// Adds `session` (nothing if present), into the room reserved for it: its callers keep the
-    /// set within its bound, so this never allocates.
-    fn insert(&mut self, session: SessionId) {
-        if let Err(at) = self.0.binary_search(&session) {
-            debug_assert!(
-                self.0.len() < self.0.capacity(),
-                "a session set past its bound"
-            );
-            self.0.insert(at, session);
+    /// Adds `session` (nothing if present) into the room reserved for it; never allocates. A
+    /// full set, and a set with no room (a read-only coordinator's), refuses
+    /// ([`ObjectError::NoSpace`]) and is left as it was: the bound holds in every build.
+    fn insert(&mut self, session: SessionId) -> Result<(), ObjectError> {
+        match self.0.binary_search(&session) {
+            Ok(_) => Ok(()),
+            Err(_) if self.is_full() => Err(ObjectError::NoSpace),
+            Err(at) => {
+                self.0.insert(at, session);
+                Ok(())
+            }
         }
+    }
+
+    /// Whether one more session would not fit the reserved room.
+    fn is_full(&self) -> bool {
+        self.0.len() >= self.0.capacity()
     }
 
     /// Removes `session`; whether it was there. The room stays reserved: nothing is allocated
@@ -1232,7 +1248,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let record = volume.volume_record();
         if inconsistent.is_some() {
             let epoch = record.boot_epoch;
-            let scan = match scan_for_open(&mut volume, epoch, faults) {
+            let scan = match scan_for_open(&mut volume, epoch, faults, true) {
                 Ok(scan) => scan,
                 Err(error) => return Err(OpenError::new(error, volume)),
             };
@@ -1258,6 +1274,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             &mut volume,
             if keep { record.boot_epoch } else { next },
             faults,
+            true,
         ) {
             Ok(scan) => scan,
             Err(error) => return Err(OpenError::new(error, volume)),
@@ -1330,7 +1347,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
-        let scan = match scan_for_open(&mut volume, boot_epoch, faults) {
+        let scan = match scan_for_open(&mut volume, boot_epoch, faults, true) {
             Ok(scan) => scan,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
@@ -1372,7 +1389,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
-        let scan = match scan_for_open(&mut volume, boot_epoch, faults) {
+        let scan = match scan_for_open(&mut volume, boot_epoch, faults, false) {
             Ok(scan) => scan,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
@@ -1390,7 +1407,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Opens on a volume whose orphan state `check_orphan_state` judged (`inconsistent` opens
     /// it failed closed, [`Coordinator::cleanup_error`], before anyone is admitted) and whose
-    /// outcome records `scan_for_open` passed, for `boot_epoch`.
+    /// outcome records `scan_for_open` passed, for `boot_epoch`, with the session sets it
+    /// reserved and filled before anything was written: only this boot's recorded sessions
+    /// are held (#718), at most `MAX_SESSIONS` (the pass refused more).
     #[allow(clippy::too_many_arguments)]
     fn open(
         mut volume: Volume<D>,
@@ -1402,12 +1421,6 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         inconsistent: Option<ObjectError>,
         scan: OpenScan,
     ) -> Result<Self, OpenError<D>> {
-        // Only this boot's recorded sessions are held (#718), at most `MAX_SESSIONS` (the
-        // pass refused more), in room reserved once at that bound (`SessionSet`).
-        let durable = match current_sessions(&mut volume, boot_epoch, scan.current) {
-            Ok(durable) => durable,
-            Err(error) => return Err(OpenError::new(error, volume)),
-        };
         // Negative control only: what the open before #718 held, every record's session.
         if faults.loads_every_record() {
             match every_session(&mut volume) {
@@ -1425,11 +1438,6 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(error) => return Err(OpenError::new(error, volume)),
             }
         };
-        // The ended sessions' room, at its bound, once (`SessionSet`).
-        let retired = match SessionSet::reserved(MAX_ENDED) {
-            Ok(retired) => retired,
-            Err(error) => return Err(OpenError::new(error, volume)),
-        };
         Ok(Self {
             volume,
             names,
@@ -1437,8 +1445,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             writable,
             options,
             sessions: Sessions::default(),
-            durable,
-            retired,
+            durable: scan.durable,
+            retired: scan.retired,
             backlog: scan.backlog,
             keep_from: scan.keep_from,
             released: Vec::new(),
@@ -1515,6 +1523,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// service reports it above [`BACKLOG_NOTICE_RECORDS`].
     pub const fn retirement_backlog(&self) -> usize {
         self.backlog
+    }
+
+    /// Fills the recorded set's remaining room with sessions no request uses (epoch
+    /// `u64::MAX`), so the next commit finds it full (tests only, #718: no production path can
+    /// fill it past the sessions `admit` counted).
+    #[cfg(feature = "test-hooks")]
+    pub fn fill_recorded_set(&mut self) {
+        let mut number = 0;
+        while !self.durable.is_full() {
+            let _ = self.durable.insert(SessionId::new(u64::MAX, number));
+            number += 1;
+        }
     }
 
     /// The session vectors' lengths and capacities, `(name, length, capacity)` (tests only,
@@ -1688,15 +1708,22 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         {
             return Err(ObjectError::NoSpace);
         }
+        // The ended set's room is checked before anything is written (#718). By the bound it
+        // cannot be full: this boot's ends are recorded sessions (at most `MAX_SESSIONS`) and
+        // earlier boots' are capped just above, so at most `MAX_ENDED`; a full set (or none,
+        // on a read-only coordinator, which `check_live` already refused) is `NoSpace`.
+        if recorded && !self.retired.contains(&session) && self.retired.is_full() {
+            return Err(ObjectError::NoSpace);
+        }
         self.abandon_temporaries(&session)?;
-        self.sessions.remove(&session);
         if recorded {
-            // Kept out until its record is removed by a later retirement commit.
-            // Within `MAX_ENDED`: this boot's are recorded, earlier boots' capped above.
-            self.retired.insert(session);
+            // Kept out until its record is removed by a later retirement commit. Room was
+            // checked above and nothing since has inserted, so this cannot be refused.
+            self.retired.insert(session)?;
         } else {
             self.released.push(session);
         }
+        self.sessions.remove(&session);
         Ok(())
     }
 
@@ -2199,17 +2226,32 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     // A published client group resets the housekeeping failure count: a
                     // suspended housekeeping is tried again on the next idle call.
                     self.housekeeping_failures = 0;
+                    // The commit is durable: every member is answered as committed, whatever
+                    // follows. The recorded set cannot be full here: a member's session is in
+                    // the set already, or `admit` let it in only while `sessions_counted` (the
+                    // set's length plus the admitted sessions without a record, each of which
+                    // takes at most one slot) was below `max_sessions` <= `MAX_SESSIONS`, the
+                    // set's room. Were it full (an invariant broken), the set neither grows
+                    // nor silently drops the session: the coordinator fails closed (#718), so
+                    // no admission, end or count relies on the incomplete set; the outcome on
+                    // the volume stays authoritative for every exactly-once answer.
+                    let mut overfull = false;
                     for (member, result) in members.iter().zip(results) {
                         let outcome = outcome_of(member.sequence, member.tag, result, generation);
-                        if recorded {
-                            // Within `MAX_SESSIONS`: `admit` counted the session.
-                            self.durable.insert(member.session);
+                        if recorded && self.durable.insert(member.session).is_err() {
+                            overfull = true;
                         }
                         if let Some(entry) = self.sessions.get_mut(&member.session) {
                             entry.latest = member.sequence;
                         }
                         self.finish(member);
                         completions.push(completion(member, Disposition::Durable(outcome)));
+                    }
+                    if overfull {
+                        // Operations still queued or begun are refused `Corrupt` (nothing of
+                        // them was written), answered by the next `run` or `run_once`; this
+                        // group's completions stay `Durable`.
+                        self.fail_closed(ObjectError::Corrupt);
                     }
                     return Ok(completions);
                 }
@@ -2373,6 +2415,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// still there when the batch commits), then the ended sessions of the kept boots. When the
     /// volume holds fewer backlog records than a batch, the count is corrected to what it holds.
     fn retirement_batch(&mut self) -> Result<(Vec<SessionId>, usize), ObjectError> {
+        // Nothing to retire: no batch, and nothing allocated for one.
+        if self.retiring() == 0 {
+            return Ok((Vec::new(), 0));
+        }
         let mut batch = Vec::with_capacity(RETIRE_BATCH);
         if self.backlog > 0 {
             let security = self.volume.security()?;
@@ -2864,21 +2910,28 @@ fn scan_outcomes<D: BlockDevice>(
     Ok(scanned)
 }
 
-/// What the open needs from the pass.
+/// What the open needs, all of it found or reserved before anything is written.
 struct OpenScan {
-    /// Records of the epoch being opened.
-    current: usize,
     /// Records below `keep_from`: the retirement backlog.
     backlog: usize,
     keep_from: u64,
+    /// The current boot's recorded sessions, in their reserved room (no room when read-only).
+    durable: SessionSet,
+    /// The ended sessions' room (none when read-only).
+    retired: SessionSet,
 }
 
 /// The open-time pass for a coordinator of `boot_epoch` (#718), before anything is written:
-/// a record that cannot be served refuses the open with its error.
+/// a record that cannot be served refuses the open with its error. A writable coordinator's
+/// two session sets are reserved here too, and the current boot's recorded sessions read into
+/// the first, so a heap that cannot give the room refuses the open ([`ObjectError::NoSpace`])
+/// before `start_boot`'s epoch commit. A read-only coordinator admits and ends nothing: its
+/// sets have no room and nothing is read into them.
 fn scan_for_open<D: BlockDevice>(
     volume: &mut Volume<D>,
     boot_epoch: u64,
     faults: CoordinatorFaults,
+    writable: bool,
 ) -> Result<OpenScan, ObjectError> {
     // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
     // removed in batches by later commits; until then they are refused like any session of
@@ -2898,10 +2951,20 @@ fn scan_for_open<D: BlockDevice>(
     if let Some(problem) = scanned.report.first_problem {
         return Err(problem.fault.error());
     }
+    let (durable, retired) = if writable {
+        if faults.refuses_session_room() {
+            return Err(ObjectError::NoSpace);
+        }
+        let durable = current_sessions(volume, boot_epoch, scanned.current)?;
+        (durable, SessionSet::reserved(MAX_ENDED)?)
+    } else {
+        (SessionSet::default(), SessionSet::default())
+    };
     Ok(OpenScan {
-        current: scanned.current,
         backlog: scanned.below,
         keep_from,
+        durable,
+        retired,
     })
 }
 
@@ -3272,7 +3335,7 @@ mod tests {
                 let id = SessionId::new(roll % 3, (roll >> 8) % 100);
                 // Inserts dominate in bursts, so the set fills to the bound and empties again.
                 if (roll >> 59) < 18 || (model.contains(&id) && (roll >> 59) < 22) {
-                    set.insert(id);
+                    set.insert(id).unwrap();
                     model.insert(id);
                 } else {
                     assert_eq!(set.remove(&id), model.remove(&id));
@@ -3283,6 +3346,29 @@ mod tests {
             }
             assert!(set.iter().eq(model.iter()));
         }
+    }
+
+    /// #718 review L1 and L3: a full set refuses a new session and stays as it was, in every
+    /// build (no reallocation past its room); a present session is still accepted; a set with
+    /// no room (a read-only coordinator's) refuses every session.
+    #[test]
+    fn a_full_session_set_refuses_and_never_grows() {
+        let mut set = SessionSet::reserved(4).unwrap();
+        for number in 0..4 {
+            set.insert(SessionId::new(1, number)).unwrap();
+        }
+        assert!(set.is_full());
+        assert_eq!(set.insert(SessionId::new(1, 99)), Err(ObjectError::NoSpace));
+        assert_eq!(set.0.capacity(), 4);
+        assert_eq!(set.len(), 4);
+        assert!(!set.contains(&SessionId::new(1, 99)));
+        assert_eq!(set.insert(SessionId::new(1, 2)), Ok(()), "already present");
+        assert!(set.remove(&SessionId::new(1, 0)));
+        assert_eq!(set.insert(SessionId::new(1, 99)), Ok(()));
+        assert_eq!(set.0.capacity(), 4);
+        let mut none = SessionSet::default();
+        assert_eq!(none.insert(SessionId::new(1, 1)), Err(ObjectError::NoSpace));
+        assert_eq!(none.0.capacity(), 0);
     }
 
     #[test]
