@@ -13,14 +13,20 @@
 
 mod outcome_backlog;
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
+use clean_slate_native_abi::storage_v2::{
+    V2Completion, V2Header, V2Op, V2Status, V2_MAX_SLICE_BYTES,
+};
 use clean_slate_store::slatefs::{
-    inspect_outcome_records, outcome_key, Coordinator, CoordinatorFaults, CoordinatorOptions,
-    MountOptions, Outcome, RequestTag, SessionId, Volume, MAX_SESSIONS, PAGE_SIZE, STATUS_OK,
+    commit_objects, inspect_outcome_records, outcome_key, Coordinator, CoordinatorFaults,
+    CoordinatorOptions, DatasetClass, MountOptions, ObjectKind, Outcome, RequestTag, Scope,
+    SessionId, Volume, MAX_SESSIONS, PAGE_SIZE, SESSION_ID_BYTES, STATUS_OK,
 };
 use clean_slate_store::slatefs_service::{
-    NoAliases, Notice, ServiceNames, SlateService, CACHE_INDEX_BYTES_PER_PAGE,
+    Attested, CapabilityScopes, NoAliases, Notice, ServiceNames, SlateService, V2Request,
+    CACHE_INDEX_BYTES_PER_PAGE, SESSION_TABLE_BYTES_PER_SESSION,
 };
 use outcome_backlog::{backlog_volumes, measure, record_sessions, Coord, Counting, Ram};
 
@@ -100,7 +106,8 @@ fn the_open_s_peak_does_not_grow_with_the_backlog() {
             "{entry:?}: peaks {peaks:?} differ by more than {OPEN_BOUND} B"
         );
     }
-    // What the open keeps: the current boot's recorded sessions, exactly, and nothing else.
+    // What the open keeps: the current boot's recorded sessions in room reserved at the bound,
+    // the ended sessions' room at twice it, and nothing else.
     for (epoch, disk) in volumes() {
         for entry in ENTRIES {
             let (coord, _) = measured_open(disk, entry, CoordinatorFaults::default());
@@ -112,8 +119,8 @@ fn the_open_s_peak_does_not_grow_with_the_backlog() {
                 coord.session_vectors(),
                 [
                     ("sessions", 0, 0),
-                    ("durable", current, current),
-                    ("ended", 0, 0)
+                    ("durable", current, MAX_SESSIONS),
+                    ("ended", 0, 2 * MAX_SESSIONS)
                 ],
                 "{entry:?} at epoch {epoch}"
             );
@@ -136,17 +143,18 @@ fn negative_control_loading_every_record_makes_the_open_s_peak_grow() {
     }
 }
 
-/// Every session vector within its bound, in length and capacity: the admitted sessions and
-/// the durable set at most `MAX_SESSIONS`, the ended set at most twice that.
+/// Every session vector within its bound: the admitted sessions at most `MAX_SESSIONS` in
+/// length and capacity; the durable and ended sets exactly their reserved room
+/// (`MAX_SESSIONS` and twice it), never regrown or shrunk, holding at most that.
 fn assert_within_bounds(coord: &Coord<Ram>, context: &str) {
     for (name, len, capacity) in coord.session_vectors() {
-        let bound = if name == "ended" {
-            2 * MAX_SESSIONS
-        } else {
-            MAX_SESSIONS
+        let (bound, fixed) = match name {
+            "ended" => (2 * MAX_SESSIONS, true),
+            "durable" => (MAX_SESSIONS, true),
+            _ => (MAX_SESSIONS, false),
         };
         assert!(
-            len <= capacity && capacity <= bound,
+            len <= capacity && capacity <= bound && (!fixed || capacity == bound),
             "{context}: {name} holds {len} in {capacity}, bound {bound}"
         );
     }
@@ -178,8 +186,8 @@ fn session_vectors_stay_within_their_bounds_in_length_and_capacity() {
         assert_within_bounds(&coord, "this boot ending");
     }
     assert_eq!(coord.session_vectors()[2].1, 2 * MAX_SESSIONS);
-    // Retirement half-way, then sessions again: the vectors shrink, and grow back within
-    // their bounds.
+    // Retirement half-way, then sessions again: the admitted sessions shrink and grow back
+    // within their bound; the two sets keep their room.
     for _ in 0..16 {
         coord.run_once().unwrap();
         coord.take_released();
@@ -192,7 +200,11 @@ fn session_vectors_stay_within_their_bounds_in_length_and_capacity() {
     }
     assert_eq!(
         coord.session_vectors(),
-        [("sessions", 0, 0), ("durable", 0, 0), ("ended", 0, 0)]
+        [
+            ("sessions", 0, 0),
+            ("durable", 0, MAX_SESSIONS),
+            ("ended", 0, 2 * MAX_SESSIONS)
+        ]
     );
     record_sessions(&mut coord, 5000, 300);
     assert_within_bounds(&coord, "300 more");
@@ -205,6 +217,115 @@ fn session_vectors_stay_within_their_bounds_in_length_and_capacity() {
     }
     record_sessions(&mut coord, 6000, MAX_SESSIONS as u64);
     assert_within_bounds(&coord, "1,024 after shrinking");
+}
+
+struct Scopes(BTreeMap<u64, Scope>);
+
+impl CapabilityScopes for Scopes {
+    fn scope(&mut self, capability: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
+        self.0.get(&capability).copied()
+    }
+}
+
+const CAP: u64 = 0x718_0003;
+
+/// The session structures at `MAX_SESSIONS` sessions, through the service, stay within the
+/// service's `session_tables` line (`MAX_SESSIONS * SESSION_TABLE_BYTES_PER_SESSION`). Counted:
+/// the coordinator's two reserved sets (their whole room, from the open), plus what 1,024
+/// sessions each recording a create, and then all ending, add to what the service holds,
+/// counting the highest point, less the page bytes the cache gained and the cache's index for
+/// them at the service's pinned bound a page (the cache has its own budget lines).
+#[test]
+fn session_structures_at_max_sessions_fit_the_session_tables_line() {
+    let mut volume = Volume::mount(Ram::formatted(), MountOptions::default()).unwrap();
+    let (home, _) = commit_objects(&mut volume, &ServiceNames, |w| {
+        let root = w.create_dataset(DatasetClass::User, 1)?;
+        w.create(
+            &Scope::dataset(root.dataset),
+            root.id,
+            b"home",
+            ObjectKind::Folder,
+            None,
+        )
+    })
+    .unwrap();
+    let scopes = Scopes(BTreeMap::from([(
+        CAP,
+        Scope::folder(home.dataset, home.id, home.epoch),
+    )]));
+    let mut service = SlateService::start(volume.into_device(), None, scopes);
+    assert!(service.is_serving());
+    let reserved: usize = service
+        .coordinator()
+        .unwrap()
+        .session_vectors()
+        .iter()
+        .filter(|(name, _, _)| *name != "sessions")
+        .map(|(_, _, capacity)| capacity * SESSION_ID_BYTES)
+        .sum();
+    assert_eq!(
+        reserved,
+        3 * MAX_SESSIONS * SESSION_ID_BYTES,
+        "16 KiB and 32 KiB"
+    );
+    let resident = |service: &SlateService<Ram, Scopes>| {
+        service
+            .coordinator()
+            .unwrap()
+            .volume()
+            .cache_stats()
+            .resident_bytes as isize
+    };
+    let beside_cache = |kept: isize, gained: isize| {
+        kept - gained - gained.max(0) / PAGE_SIZE as isize * CACHE_INDEX_BYTES_PER_PAGE as isize
+    };
+    let mut out = vec![0u8; V2_MAX_SLICE_BYTES];
+    let before = resident(&service);
+    let ((), recorded) = measure(|| {
+        for session in 1..=MAX_SESSIONS as u64 {
+            let name = format!("s{session}");
+            let header = V2Header {
+                sequence: 1,
+                object_id: home.id,
+                epoch: home.epoch,
+                input_len: name.len() as u64,
+                ..V2Header::new(V2Op::CreateFile)
+            };
+            let attested = Attested {
+                holder: session,
+                session,
+                capability: CAP,
+                rights: 0,
+                capacity: V2_MAX_SLICE_BYTES as u64,
+                epoch: 0,
+            };
+            let written = service.serve(&V2Request { header, attested }, name.as_bytes(), &mut out);
+            let status = V2Completion::decode(&out[..written]).unwrap().status;
+            assert_eq!(status, V2Status::Ok);
+        }
+    });
+    let after_recorded = resident(&service);
+    assert_eq!(
+        service.coordinator().unwrap().sessions_counted(),
+        MAX_SESSIONS
+    );
+    let ((), ended) = measure(|| {
+        for session in 1..=MAX_SESSIONS as u64 {
+            service.session_ended(session, session);
+        }
+    });
+    let after_ended = resident(&service);
+    assert_eq!(service.ended_sessions(), (MAX_SESSIONS, 0));
+    let at_recorded = beside_cache(recorded.kept, after_recorded - before);
+    let at_ended = beside_cache(recorded.kept + ended.kept, after_ended - before);
+    let total = reserved as isize + at_recorded.max(at_ended);
+    let line = (MAX_SESSIONS * SESSION_TABLE_BYTES_PER_SESSION) as isize;
+    eprintln!(
+        "MEASURED session structures at {MAX_SESSIONS} sessions: {reserved} B reserved + \
+         {at_recorded} B with all recorded, {at_ended} B with all ended (beside the cache) = \
+         {total} B of the {line} B session_tables line"
+    );
+    assert!(total <= line, "{total} B > {line} B");
 }
 
 /// A volume that refuses to open with its one impossible record last in key order (epoch
