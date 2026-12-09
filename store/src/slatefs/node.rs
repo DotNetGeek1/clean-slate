@@ -225,6 +225,10 @@ pub fn encode_node(
         .filter(|start| *start >= slot_end)
         .ok_or(invalid(Corruption::BadRecordStart))?;
 
+    #[cfg(feature = "test-hooks")]
+    let mut bytes =
+        super::alloc_purpose::during(super::alloc_purpose::NODE_ENCODE, || vec![0u8; PAGE_SIZE]);
+    #[cfg(not(feature = "test-hooks"))]
     let mut bytes = vec![0u8; PAGE_SIZE];
     write_bytes(&mut bytes, 0, &NODE_MAGIC)?;
     write_bytes(&mut bytes, OFF_TYPE, &[node_type as u8, level])?;

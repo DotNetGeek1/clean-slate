@@ -90,6 +90,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "test-hooks")]
+pub mod alloc_purpose;
 mod banks;
 mod cache;
 mod codec;

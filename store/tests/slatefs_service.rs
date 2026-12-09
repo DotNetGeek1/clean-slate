@@ -32,7 +32,7 @@ use clean_slate_store::slatefs_service::{
     service_format_request, Attested, BootPlan, BootRefusal, CapabilityScopes, DiskKind, NoAliases,
     Notice, ServiceNames, SessionEnd, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE,
     ENDS_PER_STEP, HOUSEKEEPING_EVERY, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES,
-    SERVICE_HELD_PAYLOAD_BYTES, SERVICE_INCOMPATIBLE,
+    SERVICE_HELD_PAYLOAD_BYTES, SERVICE_INCOMPATIBLE, TRANSACTION_WORKING_BYTES,
 };
 use clean_slate_store::ObjectStore;
 use slatefs_testkit::{Disk, UUID};
@@ -1303,11 +1303,21 @@ fn the_memory_budget_adds_up_within_eight_mib() {
             + budget.cache_index
             + budget.ipc
             + budget.session_tables
+            + budget.transaction_working
             + budget.remainder,
         SERVICE_HEAP_BYTES
     );
     eprintln!("service budget: {budget:?}");
-    assert!(budget.remainder >= 2 * 1024 * 1024, "{budget:?}");
+    // Owner decision 2026-12-09 (#719): the transaction working memory was carved out of the
+    // remainder as its own line; the line plus the remainder keep the old floor.
+    assert!(
+        budget.remainder >= 2 * 1024 * 1024 - TRANSACTION_WORKING_BYTES,
+        "{budget:?}"
+    );
+    assert!(
+        budget.remainder + budget.transaction_working >= 2 * 1024 * 1024,
+        "{budget:?}"
+    );
     // The coordinator's default held payload (1 MiB) still fits; a heap-sized cache does not.
     assert!(memory_budget(SERVICE_CACHE_BYTES, 1 << 20).is_ok());
     assert!(memory_budget(SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES).is_err());

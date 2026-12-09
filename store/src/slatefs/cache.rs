@@ -250,22 +250,45 @@ impl<S: PageStore> PageCache<S> {
                 }
             }
         }
-        let mut frame = frame.unwrap_or_else(|| alloc::vec![0u8; PAGE_SIZE].into_boxed_slice());
+        #[cfg(feature = "test-hooks")]
+        let new_frame = || {
+            super::alloc_purpose::during(super::alloc_purpose::CACHE_FRAME, || {
+                alloc::vec![0u8; PAGE_SIZE].into_boxed_slice()
+            })
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let new_frame = || alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
+        let mut frame = frame.unwrap_or_else(new_frame);
         frame.copy_from_slice(bytes);
         let tick = self.next_tick();
-        self.order.insert(tick, at.page);
-        self.entries.insert(
-            at.page,
-            Entry {
-                bytes: frame,
-                generation: at.generation,
-                checksum: at.checksum,
-                tick,
-            },
-        );
+        indexing(|| self.order.insert(tick, at.page));
+        indexing(|| {
+            self.entries.insert(
+                at.page,
+                Entry {
+                    bytes: frame,
+                    generation: at.generation,
+                    checksum: at.checksum,
+                    tick,
+                },
+            )
+        });
         self.stats.resident_bytes = self.entries.len() * PAGE_SIZE;
         self.stats.peak_bytes = self.stats.peak_bytes.max(self.stats.resident_bytes);
     }
+}
+
+/// An insertion into the cache's index (its entry and recency maps), marked for a test's
+/// counting allocator under `test-hooks` (#719); otherwise just the insertion.
+#[cfg(feature = "test-hooks")]
+fn indexing<T>(insert: impl FnOnce() -> T) -> T {
+    super::alloc_purpose::during(super::alloc_purpose::CACHE_INDEX, insert)
+}
+
+#[cfg(not(feature = "test-hooks"))]
+#[inline(always)]
+fn indexing<T>(insert: impl FnOnce() -> T) -> T {
+    insert()
 }
 
 impl<S: PageStore> PageStore for PageCache<S> {
@@ -292,7 +315,7 @@ impl<S: PageStore> PageStore for PageCache<S> {
                 self.order.remove(&old);
                 if let Some(entry) = self.entries.get_mut(&at.page) {
                     entry.tick = tick;
-                    self.order.insert(tick, at.page);
+                    indexing(|| self.order.insert(tick, at.page));
                 }
                 self.stats.hits += 1;
                 return Ok(());
