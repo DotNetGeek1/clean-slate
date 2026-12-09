@@ -156,9 +156,10 @@ pub const ENDS_PER_STEP: usize = 4;
 /// dirty page and cache frame allocations under `test-hooks`; the test marks the payload it
 /// builds), and checks each against its own line. Sized for the maximum coordinator
 /// workload: the joint 64-member group (64 payload pages, 317 pages newly held), whose
-/// working memory at its peak is about 153 KB. The largest request the service itself
-/// accepts needs far less (one operation a transaction; the service-reachable workload of
-/// `slatefs_service_memory_stress.rs`).
+/// working memory at its peak is 166,535 B by owner (30,073 B under the line; the 128 KiB
+/// of the line's first version would not have covered it). The largest request the service
+/// itself accepts needs far less (one operation a transaction; the service-reachable workload
+/// of `slatefs_service_memory_stress.rs`).
 pub const TRANSACTION_WORKING_BYTES: usize = 192 * 1024;
 /// The least of the heap that must stay untouched above the service's high-water mark: the
 /// headroom gate (owner decision 1, 2026-12-09, #719: 1 MiB, adopted subject to production
