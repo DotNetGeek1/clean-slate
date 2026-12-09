@@ -83,7 +83,8 @@
 //! a record of epoch 0, one of an epoch above the volume record's boot epoch, and an epoch
 //! (any, the oldest included) with more than [`MAX_SESSIONS`] records, none of which this
 //! engine writes. Only the current boot's recorded sessions are then held, in a sorted vector
-//! of at most [`MAX_SESSIONS`] entries (length and capacity). Records of boots older than the
+//! reserved once at [`MAX_SESSIONS`] entries (the ended sessions likewise, at twice that), so
+//! the open's memory is fixed whatever the volume holds. Records of boots older than the
 //! previous one are not loaded: the pass counts them ([`Coordinator::retirement_backlog`]), and
 //! each retirement batch reads the first [`RETIRE_BATCH`] of them from the volume; above
 //! [`BACKLOG_NOTICE_RECORDS`] the storage service reports the backlog. Every exactly-once
@@ -1000,13 +1001,26 @@ impl Sessions {
 
 /// Session IDs, sorted with no duplicates, found by binary search (#718, as [`Sessions`] for
 /// #711): the coordinator's sets of recorded and of ended sessions, which were `BTreeSet`s.
-/// Each has a bound its callers keep (stated where it is held), and its capacity grows within
-/// that bound ([`grow_within`]); removal gives memory back and never fails
-/// ([`give_back_spare`]).
+/// Each is reserved once at its bound when the coordinator opens ([`SessionSet::reserved`])
+/// and never grows or shrinks after: inserting never allocates (its callers keep it within the
+/// bound) and removing never allocates or frees. Growing and shrinking them as sessions came
+/// and went left more holes in the service's first-fit heap than the sets they replace (the
+/// #719 stress test's churn), so their capacity is fixed: 16 bytes an entry.
 #[derive(Debug, Default)]
 struct SessionSet(Vec<SessionId>);
 
 impl SessionSet {
+    /// An empty set holding room for exactly `bound` sessions, reserved fallibly: refused
+    /// ([`ObjectError::NoSpace`]) when the heap cannot give it, so the coordinator does not
+    /// open.
+    fn reserved(bound: usize) -> Result<Self, ObjectError> {
+        let mut set = Self::default();
+        set.0
+            .try_reserve_exact(bound)
+            .map_err(|_| ObjectError::NoSpace)?;
+        Ok(set)
+    }
+
     fn contains(&self, session: &SessionId) -> bool {
         self.0.binary_search(session).is_ok()
     }
@@ -1020,21 +1034,24 @@ impl SessionSet {
         self.0.iter()
     }
 
-    /// Adds `session` (nothing if present). Its callers keep the set within `bound`.
-    fn insert(&mut self, session: SessionId, bound: usize) {
+    /// Adds `session` (nothing if present), into the room reserved for it: its callers keep the
+    /// set within its bound, so this never allocates.
+    fn insert(&mut self, session: SessionId) {
         if let Err(at) = self.0.binary_search(&session) {
-            debug_assert!(self.0.len() < bound, "a session set past its bound");
-            grow_within(&mut self.0, bound);
+            debug_assert!(
+                self.0.len() < self.0.capacity(),
+                "a session set past its bound"
+            );
             self.0.insert(at, session);
         }
     }
 
-    /// Removes `session`; whether it was there.
+    /// Removes `session`; whether it was there. The room stays reserved: nothing is allocated
+    /// or freed.
     fn remove(&mut self, session: &SessionId) -> bool {
         match self.0.binary_search(session) {
             Ok(at) => {
                 self.0.remove(at);
-                give_back_spare(&mut self.0);
                 true
             }
             Err(_) => false,
@@ -1104,15 +1121,16 @@ pub struct Coordinator<D, N> {
     options: CoordinatorOptions,
     sessions: Sessions,
     /// This boot's sessions with an outcome record in the current generation (#718: no other
-    /// boot's): at most [`MAX_SESSIONS`], length and capacity, since the open-time pass
-    /// refuses an epoch with more and `admit` counts every one of them.
+    /// boot's): at most [`MAX_SESSIONS`], since the open-time pass refuses an epoch with more
+    /// and `admit` counts every one of them; reserved at that bound when the coordinator opens
+    /// (16,384 bytes) and never regrown or shrunk.
     durable: SessionSet,
     /// Sessions ended in this coordinator's life whose outcome record is not removed yet:
     /// never admitted again meanwhile. A session leaves when its record is removed (and one
     /// without a record never enters); after that the kernel's contract (a session number is
     /// never reused and an ended session sends nothing) is what keeps it out (#550). At most
-    /// `MAX_ENDED` (length and capacity): this boot's are recorded sessions, and earlier
-    /// boots' are capped by `end_session`.
+    /// `MAX_ENDED`: this boot's are recorded sessions, and earlier boots' are capped by
+    /// `end_session`; reserved at that bound when the coordinator opens (32,768 bytes).
     retired: SessionSet,
     /// Records of boots older than the kept ones still on the volume (#718): counted by the
     /// open-time pass, lowered by each published retirement batch, which reads them from the
@@ -1385,7 +1403,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         scan: OpenScan,
     ) -> Result<Self, OpenError<D>> {
         // Only this boot's recorded sessions are held (#718), at most `MAX_SESSIONS` (the
-        // pass refused more), with exactly the capacity they need.
+        // pass refused more), in room reserved once at that bound (`SessionSet`).
         let durable = match current_sessions(&mut volume, boot_epoch, scan.current) {
             Ok(durable) => durable,
             Err(error) => return Err(OpenError::new(error, volume)),
@@ -1407,6 +1425,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(error) => return Err(OpenError::new(error, volume)),
             }
         };
+        // The ended sessions' room, at its bound, once (`SessionSet`).
+        let retired = match SessionSet::reserved(MAX_ENDED) {
+            Ok(retired) => retired,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
         Ok(Self {
             volume,
             names,
@@ -1415,7 +1438,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             options,
             sessions: Sessions::default(),
             durable,
-            retired: SessionSet::default(),
+            retired,
             backlog: scan.backlog,
             keep_from: scan.keep_from,
             released: Vec::new(),
@@ -1495,8 +1518,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// The session vectors' lengths and capacities, `(name, length, capacity)` (tests only,
-    /// #718): the admitted sessions and the durable set at most [`MAX_SESSIONS`] each, the
-    /// ended set at most twice that.
+    /// #718): the admitted sessions grow within [`MAX_SESSIONS`]; the durable set holds
+    /// exactly [`MAX_SESSIONS`] of room and the ended set twice that, from the open on.
     #[cfg(feature = "test-hooks")]
     pub fn session_vectors(&self) -> [(&'static str, usize, usize); 3] {
         [
@@ -1669,7 +1692,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.sessions.remove(&session);
         if recorded {
             // Kept out until its record is removed by a later retirement commit.
-            self.retired.insert(session, MAX_ENDED);
+            // Within `MAX_ENDED`: this boot's are recorded, earlier boots' capped above.
+            self.retired.insert(session);
         } else {
             self.released.push(session);
         }
@@ -2179,7 +2203,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         let outcome = outcome_of(member.sequence, member.tag, result, generation);
                         if recorded {
                             // Within `MAX_SESSIONS`: `admit` counted the session.
-                            self.durable.insert(member.session, MAX_SESSIONS);
+                            self.durable.insert(member.session);
                         }
                         if let Some(entry) = self.sessions.get_mut(&member.session) {
                             entry.latest = member.sequence;
@@ -2889,20 +2913,16 @@ fn session_of(key: &[u8]) -> Option<SessionId> {
 }
 
 /// The recorded sessions of `epoch`, `count` of them as the pass found (at most
-/// [`MAX_SESSIONS`]), read in key order into a vector of exactly that capacity.
+/// [`MAX_SESSIONS`]), read in key order into a set reserved at [`MAX_SESSIONS`].
 fn current_sessions<D: BlockDevice>(
     volume: &mut Volume<D>,
     epoch: u64,
     count: usize,
 ) -> Result<SessionSet, ObjectError> {
-    let mut found = SessionSet::default();
+    let mut found = SessionSet::reserved(MAX_SESSIONS)?;
     if count == 0 {
         return Ok(found);
     }
-    found
-        .0
-        .try_reserve_exact(count)
-        .map_err(|_| ObjectError::NoSpace)?;
     let security: BTree = volume.security()?;
     let mut pages = volume.reader()?;
     let start = outcome_key(&SessionId::new(epoch, 0));
@@ -3237,26 +3257,28 @@ mod tests {
         }
     }
 
-    /// #718: the session sets match `BTreeSet`, the set they replace, and their capacity
-    /// never passes their bound, through growth after shrinking too.
+    /// #718: the session sets match `BTreeSet`, the set they replace, and keep exactly the room
+    /// reserved at their bound, filled to it and emptied again.
     #[test]
-    fn session_sets_match_a_btree_set_and_keep_capacity_within_the_bound() {
+    fn session_sets_match_a_btree_set_and_keep_their_reserved_capacity() {
         const BOUND: usize = 300;
         for seed in 1..=16u64 {
             let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-            let mut set = SessionSet::default();
+            let mut set = SessionSet::reserved(BOUND).unwrap();
             let mut model = std::collections::BTreeSet::new();
             for _ in 0..6_000 {
                 let roll = rng.next();
+                // At most `BOUND` distinct IDs, so the callers' bound holds.
                 let id = SessionId::new(roll % 3, (roll >> 8) % 100);
-                // Inserts dominate in bursts, so the set fills to the bound, shrinks and grows.
+                // Inserts dominate in bursts, so the set fills to the bound and empties again.
                 if (roll >> 59) < 18 || (model.contains(&id) && (roll >> 59) < 22) {
-                    set.insert(id, BOUND);
+                    set.insert(id);
                     model.insert(id);
                 } else {
                     assert_eq!(set.remove(&id), model.remove(&id));
                 }
-                assert!(set.len() <= set.0.capacity() && set.0.capacity() <= BOUND);
+                assert!(set.len() <= BOUND);
+                assert_eq!(set.0.capacity(), BOUND);
                 assert_eq!(set.contains(&id), model.contains(&id));
             }
             assert!(set.iter().eq(model.iter()));
