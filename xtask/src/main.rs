@@ -66,7 +66,9 @@ mod system_uncounted_lane;
 mod system_apps_lane;
 mod system_packages;
 
-use marker_spec::{unexpected_guest_failure, MarkerSet, MarkerStep, MarkerTracker};
+use marker_spec::{
+    rescan_from, unexpected_guest_failure, GuestFailureScan, MarkerSet, MarkerStep, MarkerTracker,
+};
 use ovmf_vars::RuntimeVarsCopy;
 
 use m10_framebuffer_validate::validate_m10_framebuffer_serial;
@@ -508,6 +510,12 @@ const M9_STACK_GUARD_ACCEPTANCE_MARKERS: [&str; 7] = [
     "[KSTK] caught via=double-fault on_ist=true expected_slot=true",
     "[KSTK] PASS",
 ];
+/// One boot: the setup probes and all nine cycles. The guest is done in about 95 s on a fast
+/// host (13 s to the end of cycle 1, then about 10.4 s a cycle, 6 s of it the three busy probes'
+/// 2,000-tick bounds). On the slowest CI runners seen (#720) cycle 1 ended at 14.5 s, which puts
+/// the boot near 110 s; even if every cycle's non-sleep work ran 3.3 times slower (the ratio of
+/// their busy-wait step counts to this host's) it ends near 180 s, so 300 s keeps at least
+/// 120 s of margin while still ending a hung guest within five minutes.
 const M9_USERSPACE_ACCEPTANCE_TIMEOUT: Duration = Duration::from_secs(300);
 /// `wget-fixture-http` runs once per cycle (`USERSPACE_CYCLES` in
 /// `kernel/src/selftest/m9_userspace.rs`), each a `GET /` the fixture must receive.
@@ -4740,6 +4748,87 @@ fn timeout_context(output: &str, pending_marker: Option<&str>) -> String {
     context
 }
 
+/// What an acceptance loop that has not passed yet handles next.
+enum NextEvent {
+    Event(OutputEvent),
+    /// Nothing arrived within the poll interval.
+    Idle,
+    /// Every sender is gone.
+    Disconnected,
+    /// The deadline has passed and no output read before it is left. Holds the first output
+    /// read at or after the deadline, if one was taken.
+    Deadline(Option<OutputChunk>),
+}
+
+/// The next event for an acceptance loop that has not passed. The deadline bounds QEMU, not the
+/// loop (#720): one rule decides, before and after the deadline, that output read before it is
+/// matched and output read at or after it is not, so an awaited marker that arrived in time is
+/// never reported as missing however far behind the loop runs, and a guest that keeps printing
+/// still times out. Past the deadline the loop drains only what is already queued: a reader's
+/// end is still admitted (it follows that reader's last output), and a driver wake is dropped
+/// without running the driver, which does not act after the deadline.
+fn next_acceptance_event(rx: &mpsc::Receiver<OutputEvent>, deadline: Instant) -> NextEvent {
+    let now = Instant::now();
+    let event = if now < deadline {
+        match rx.recv_timeout((deadline - now).min(Duration::from_millis(50))) {
+            Ok(event) => event,
+            Err(mpsc::RecvTimeoutError::Timeout) => return NextEvent::Idle,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return NextEvent::Disconnected,
+        }
+    } else {
+        loop {
+            match rx.try_recv() {
+                Ok(OutputEvent::DriverWake) => {}
+                Ok(event) => break event,
+                Err(_) => return NextEvent::Deadline(None),
+            }
+        }
+    };
+    match event {
+        OutputEvent::Chunk(chunk) if chunk.received_at >= deadline => {
+            NextEvent::Deadline(Some(chunk))
+        }
+        event => NextEvent::Event(event),
+    }
+}
+
+/// Whether `pass_marker` is in the text `output` gained since the previous call, `scanned`
+/// being how much of it that call saw. A marker split across reads is found once complete.
+fn pass_marker_arrived(output: &str, scanned: &mut usize, pass_marker: &str) -> bool {
+    let from = rescan_from(output, *scanned, pass_marker.len());
+    *scanned = output.len();
+    output[from..].contains(pass_marker)
+}
+
+/// When an acceptance loop matched one marker step, from QEMU's start.
+struct MarkerSeen {
+    step: usize,
+    /// When the read holding the marker's last byte arrived.
+    read: Duration,
+    /// When the loop matched it; later than `read` by how far the loop ran behind.
+    matched: Duration,
+}
+
+/// One line per matched marker step, so a slow run's timeline can be read from its log (#720).
+fn print_markers_seen(tracker: &MarkerTracker<'_>, seen: &[MarkerSeen]) {
+    if !seen.is_empty() {
+        // The guest's last line may be unterminated.
+        println!();
+    }
+    for marker in seen {
+        // The marker is quoted so its tag (`[M9.8] PASS`, `[FAIL] …`) never starts a line or
+        // stands as a bare token of xtask's own output.
+        println!(
+            "[XTASK] marker {}/{} read at {:.1}s, matched at {:.1}s: marker={:?}",
+            marker.step + 1,
+            tracker.step_count(),
+            marker.read.as_secs_f64(),
+            marker.matched.as_secs_f64(),
+            tracker.step_label(marker.step)
+        );
+    }
+}
+
 /// Mid-run hooks for [`run_driven_acceptance_command`]. Every hook runs on
 /// the acceptance loop's thread, so serial capture keeps buffering in the
 /// reader threads while a hook blocks on a bounded QMP call.
@@ -4889,29 +4978,82 @@ fn run_driven_acceptance_command(
     }
 
     let mut tracker = MarkerTracker::from_set(marker_set);
+    let mut failure_scan = GuestFailureScan::default();
+    let mut pass_marker_scanned = 0usize;
+    let mut markers_seen = Vec::new();
     let mut readers_finished = 0usize;
     let mut authoritative_pass = false;
     let mut child_status = None;
 
     loop {
-        if start.elapsed() >= timeout && !authoritative_pass {
-            terminate_child(&mut child)?;
-            let _ = child.wait();
-            join_output_reader(stdout_handle);
-            join_output_reader(stderr_handle);
-            drain_output_events(&rx, &mut output);
-            let mut context = timeout_context(&output, Some(&tracker.pending_label()));
-            if let Some(pending) = driver.0.pending() {
-                context.push_str(&format!("; {pending}"));
+        let event = if authoritative_pass {
+            rx.recv_timeout(Duration::from_millis(50))
+        } else {
+            match next_acceptance_event(&rx, deadline) {
+                NextEvent::Event(event) => Ok(event),
+                NextEvent::Idle => Err(mpsc::RecvTimeoutError::Timeout),
+                NextEvent::Disconnected => Err(mpsc::RecvTimeoutError::Disconnected),
+                NextEvent::Deadline(late) => {
+                    let exited = match child_status {
+                        Some(status) => Some(status),
+                        None => child.try_wait()?,
+                    };
+                    terminate_child(&mut child)?;
+                    let _ = child.wait();
+                    join_output_reader(stdout_handle);
+                    join_output_reader(stderr_handle);
+                    // What reached the loop only now, split by when each read arrived: a reader
+                    // can stamp a read just before the deadline and queue it just after.
+                    let mut in_time = output.clone();
+                    let rest =
+                        std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|event| match event {
+                            OutputEvent::Chunk(chunk) => Some(chunk),
+                            _ => None,
+                        });
+                    for chunk in late.into_iter().chain(rest) {
+                        if chunk.is_stderr {
+                            eprint!("{}", chunk.text);
+                        } else {
+                            print!("{}", chunk.text);
+                        }
+                        if chunk.received_at < deadline {
+                            in_time.push_str(&chunk.text);
+                        }
+                        output.push_str(&chunk.text);
+                    }
+                    print_markers_seen(&tracker, &markers_seen);
+                    let mut context = timeout_context(&output, Some(&tracker.pending_label()));
+                    let awaited = tracker.next_step_index();
+                    let reaches = |text: &str| {
+                        let mut fresh = MarkerTracker::from_set(marker_set);
+                        fresh.consume(text);
+                        fresh.next_step_index() > awaited
+                    };
+                    context.push_str(if reaches(&in_time) {
+                        "; the awaited marker was read before the deadline but reached the loop after it"
+                    } else if reaches(&output) {
+                        "; the awaited marker is in output read after the deadline"
+                    } else {
+                        "; the awaited marker is not in the output"
+                    });
+                    match exited {
+                        Some(status) => context.push_str(&format!("; QEMU had exited: {status}")),
+                        None => context.push_str("; QEMU was still running"),
+                    }
+                    context.push_str(&format!("; elapsed {:.1}s", start.elapsed().as_secs_f64()));
+                    if let Some(pending) = driver.0.pending() {
+                        context.push_str(&format!("; {pending}"));
+                    }
+                    return Err(XtaskError::CommandTimedOut {
+                        command: command_display,
+                        timeout: timeout.as_secs(),
+                        context,
+                    });
+                }
             }
-            return Err(XtaskError::CommandTimedOut {
-                command: command_display,
-                timeout: timeout.as_secs(),
-                context,
-            });
-        }
+        };
 
-        match rx.recv_timeout(Duration::from_millis(50)) {
+        match event {
             Ok(OutputEvent::DriverWake) => {
                 if !authoritative_pass {
                     if let Err(error) = driver.0.on_wake(deadline) {
@@ -4945,7 +5087,7 @@ fn run_driven_acceptance_command(
                             status: format!("{reboot}; transcript: {}", transcript.display()),
                         });
                     }
-                    if let Some(fail_line) = unexpected_guest_failure(&output, marker_set, false) {
+                    if let Some(fail_line) = failure_scan.next_unexpected_in(&output, marker_set) {
                         terminate_child(&mut child)?;
                         let _ = child.wait();
                         join_output_reader(stdout_handle);
@@ -4977,7 +5119,16 @@ fn run_driven_acceptance_command(
                         ));
                     }
                 }
-                if tracker.consume(&output) && !authoritative_pass {
+                let reached = tracker.next_step_index();
+                let complete = tracker.consume(&output);
+                for step in reached..tracker.next_step_index() {
+                    markers_seen.push(MarkerSeen {
+                        step,
+                        read: chunk.received_at.saturating_duration_since(start),
+                        matched: start.elapsed(),
+                    });
+                }
+                if complete && !authoritative_pass {
                     if let Some(fail_line) = unexpected_guest_failure(&output, marker_set, true) {
                         terminate_child(&mut child)?;
                         let _ = child.wait();
@@ -5089,7 +5240,7 @@ fn run_driven_acceptance_command(
                         )));
                     }
                     if let Some(pass_marker) = final_guest_marker(marker_set) {
-                        if output.contains(pass_marker) {
+                        if pass_marker_arrived(&output, &mut pass_marker_scanned, pass_marker) {
                             terminate_child(&mut child)?;
                             let _ = child.wait();
                             join_output_reader(stdout_handle);
@@ -5118,7 +5269,10 @@ fn run_driven_acceptance_command(
             }
         }
 
-        if child_status.is_none() {
+        // Only an exit seen before the deadline can end the session as QEMU's own: past it the
+        // loop only matches what was read in time, and a pass by exit status would need QEMU to
+        // have exited in time too.
+        if child_status.is_none() && (authoritative_pass || Instant::now() < deadline) {
             child_status = child.try_wait()?;
         }
 
@@ -5141,6 +5295,7 @@ fn run_driven_acceptance_command(
     let boots_kernel = driver.0.boots_kernel();
 
     if authoritative_pass {
+        print_markers_seen(&tracker, &markers_seen);
         if let Some(fail_line) = unexpected_guest_failure(&output, marker_set, true) {
             return Err(XtaskError::CommandFailed {
                 command: command_display,
@@ -5172,6 +5327,7 @@ fn run_driven_acceptance_command(
         });
     }
 
+    print_markers_seen(&tracker, &markers_seen);
     validate_output_markers(&output, marker_set)?;
     require_kernel_banner(&reboot_detector, boots_kernel)?;
     Ok(output)
@@ -6760,6 +6916,332 @@ mod tests {
             timeout_context(&long, None).len(),
             "; last output: ``".len() + TIMEOUT_TAIL_LINE_CHARS
         );
+    }
+
+    /// #720: the loop fell behind QEMU, so at the deadline the awaited markers were already read
+    /// but not yet matched. They must be matched, not reported as a timeout; output read after
+    /// the deadline must not be.
+    #[test]
+    fn output_read_before_the_deadline_is_matched_after_it() {
+        let deadline = Instant::now();
+        let chunk = |text: &str, received_at: Instant| {
+            OutputEvent::Chunk(OutputChunk {
+                is_stderr: false,
+                text: text.to_owned(),
+                received_at,
+            })
+        };
+        let early = deadline - Duration::from_secs(5);
+        let (tx, rx) = mpsc::channel();
+        for text in ["[M9  ] cyc", "le=9\n[M9.8] PA", "SS\n"] {
+            tx.send(chunk(text, early)).unwrap();
+        }
+        tx.send(OutputEvent::Finished).unwrap();
+        tx.send(chunk("[M9  ] after the deadline\n", deadline))
+            .unwrap();
+
+        let markers = ["[M9  ] cycle=9", "[M9.8] PASS", "[M9  ] after the deadline"];
+        let mut tracker = MarkerTracker::from_ordered(&markers);
+        let mut output = String::new();
+        let mut finished = 0;
+        let late = loop {
+            match next_acceptance_event(&rx, deadline) {
+                NextEvent::Event(OutputEvent::Chunk(chunk)) => {
+                    output.push_str(&chunk.text);
+                    tracker.consume(&output);
+                }
+                NextEvent::Event(OutputEvent::Finished) => finished += 1,
+                NextEvent::Deadline(late) => break late,
+                _ => panic!("only chunks and the readers' end are admitted"),
+            }
+        };
+        assert_eq!(tracker.next_step_index(), 2, "{output:?}");
+        assert_eq!(finished, 1);
+        assert!(
+            matches!(late, Some(ref chunk) if chunk.received_at == deadline),
+            "output read at the deadline ends the loop"
+        );
+        assert!(matches!(
+            next_acceptance_event(&rx, deadline),
+            NextEvent::Deadline(None)
+        ));
+    }
+
+    /// A driver wake queued between reads does not end the drain past the deadline: the final
+    /// marker read in time behind it is still matched, and the driver is not run.
+    #[test]
+    fn a_driver_wake_in_the_backlog_does_not_end_it_after_the_deadline() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        let chunk = |text: &str| {
+            OutputEvent::Chunk(OutputChunk {
+                is_stderr: false,
+                text: text.to_owned(),
+                received_at: early,
+            })
+        };
+        let (tx, rx) = mpsc::channel();
+        tx.send(chunk("[QMPFIX] aux fa\n")).unwrap();
+        tx.send(OutputEvent::DriverWake).unwrap();
+        tx.send(chunk("[QMPFIX] kbd 1e\n")).unwrap();
+
+        let markers = ["[QMPFIX] aux fa", "[QMPFIX] kbd 1e"];
+        let mut tracker = MarkerTracker::from_ordered(&markers);
+        let mut output = String::new();
+        loop {
+            match next_acceptance_event(&rx, deadline) {
+                NextEvent::Event(OutputEvent::Chunk(chunk)) => {
+                    output.push_str(&chunk.text);
+                    tracker.consume(&output);
+                }
+                NextEvent::Deadline(None) => break,
+                _ => panic!("a wake past the deadline is dropped, not handed to the driver"),
+            }
+        }
+        assert_eq!(tracker.next_step_index(), 2, "{output:?}");
+    }
+
+    /// Before the deadline the same rule holds: a read stamped at or after the deadline, taken
+    /// while the loop was still waiting, is not matched.
+    #[test]
+    fn output_read_at_the_deadline_is_not_matched_before_the_loop_notices_it() {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let (tx, rx) = mpsc::channel();
+        for received_at in [deadline - Duration::from_secs(1), deadline] {
+            tx.send(OutputEvent::Chunk(OutputChunk {
+                is_stderr: false,
+                text: "x".to_owned(),
+                received_at,
+            }))
+            .unwrap();
+        }
+        assert!(matches!(
+            next_acceptance_event(&rx, deadline),
+            NextEvent::Event(OutputEvent::Chunk(_))
+        ));
+        assert!(matches!(
+            next_acceptance_event(&rx, deadline),
+            NextEvent::Deadline(Some(_))
+        ));
+        tx.send(OutputEvent::DriverWake).unwrap();
+        assert!(matches!(
+            next_acceptance_event(&rx, deadline),
+            NextEvent::Event(OutputEvent::DriverWake)
+        ));
+        assert!(matches!(
+            next_acceptance_event(&rx, deadline),
+            NextEvent::Idle
+        ));
+    }
+
+    /// The early pass-marker check sees a marker split across reads once its last byte arrives,
+    /// and only once.
+    #[test]
+    fn the_pass_marker_check_finds_a_marker_split_across_reads() {
+        let transcript = "[M6.5] step ok \u{2014}\n[M6.6] PASS\n";
+        let at = transcript.find("[M6.6] PASS").unwrap();
+        let complete = at + "[M6.6] PASS".len();
+        for split in at + 1..complete {
+            let mut scanned = 0;
+            assert!(!pass_marker_arrived(
+                &transcript[..split],
+                &mut scanned,
+                "[M6.6] PASS"
+            ));
+            assert!(
+                pass_marker_arrived(&transcript[..complete], &mut scanned, "[M6.6] PASS"),
+                "split at byte {split}"
+            );
+        }
+        // Read one char at a time, it is seen exactly once.
+        let mut scanned = 0;
+        let seen = transcript
+            .char_indices()
+            .filter(|(at, ch)| {
+                pass_marker_arrived(
+                    &transcript[..at + ch.len_utf8()],
+                    &mut scanned,
+                    "[M6.6] PASS",
+                )
+            })
+            .count();
+        assert_eq!(seen, 1);
+    }
+
+    /// The extra test-name filter [`run_fake_guest`] passes (it matches no test under
+    /// `--exact`), ending in the nonce it also puts in `XTASK_FAKE_GUEST_NONCE`.
+    const FAKE_GUEST_NONCE_ARG: &str = "fake-guest-nonce-";
+
+    /// The text [`fake_guest`] prints as a stand-in guest, or `None` to stay a no-op test. It
+    /// acts only when started by [`run_fake_guest`]: run as `--exact tests::fake_guest` with a
+    /// nonce argument equal to `XTASK_FAKE_GUEST_NONCE`, so a stray `XTASK_FAKE_GUEST` in a
+    /// shell cannot make an ordinary test run print and exit the whole process.
+    fn fake_guest_text(
+        args: &[String],
+        text: Option<String>,
+        nonce: Option<String>,
+    ) -> Option<String> {
+        let nonce = nonce.filter(|nonce| !nonce.is_empty())?;
+        let has = |wanted: &str| args.iter().any(|arg| arg == wanted);
+        let launched = has("--exact")
+            && has("tests::fake_guest")
+            && has(&format!("{FAKE_GUEST_NONCE_ARG}{nonce}"));
+        launched.then_some(text).flatten()
+    }
+
+    #[test]
+    fn a_stray_fake_guest_variable_does_not_start_the_stand_in() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let text = || Some("[FAIL] x".to_owned());
+        let nonce = || Some("42".to_owned());
+        let launched = args(&[
+            "xtask",
+            "tests::fake_guest",
+            "--exact",
+            "fake-guest-nonce-42",
+        ]);
+        assert_eq!(fake_guest_text(&launched, text(), nonce()), text());
+        // The variable alone, as an ordinary `cargo test` run would see it.
+        assert_eq!(fake_guest_text(&args(&["xtask"]), text(), None), None);
+        assert_eq!(fake_guest_text(&args(&["xtask"]), text(), nonce()), None);
+        assert_eq!(fake_guest_text(&launched, text(), None), None);
+        assert_eq!(
+            fake_guest_text(&launched, text(), Some(String::new())),
+            None
+        );
+        assert_eq!(
+            fake_guest_text(&launched, text(), Some("43".to_owned())),
+            None
+        );
+        let not_exact = args(&["xtask", "tests::fake_guest", "fake-guest-nonce-42"]);
+        assert_eq!(fake_guest_text(&not_exact, text(), nonce()), None);
+        assert_eq!(fake_guest_text(&launched, None, nonce()), None);
+    }
+
+    /// Separates the parts [`fake_guest`] writes with a pause between them.
+    const FAKE_GUEST_PAUSE: char = '\u{1}';
+
+    /// A stand-in guest when [`fake_guest_text`] says it was started as one: writes the text and
+    /// exits, or keeps running if `XTASK_FAKE_GUEST_STAY` is set too. Otherwise a no-op.
+    ///
+    /// Each part of the text (split at [`FAKE_GUEST_PAUSE`]) is one `write_all` on unbuffered
+    /// stderr, so it reaches the pipe as one write and the loop reads it whole: a part of a
+    /// few dozen bytes is one pipe write, which is atomic on Linux and Windows pipes. Stdout
+    /// would not do: its line buffer splits a write at the last newline (#734's CI failure).
+    /// The loop reads stderr like stdout. Parts are `XTASK_FAKE_GUEST_PAUSE_MS` apart.
+    #[test]
+    fn fake_guest() {
+        let Some(text) = fake_guest_text(
+            &std::env::args().collect::<Vec<_>>(),
+            std::env::var("XTASK_FAKE_GUEST").ok(),
+            std::env::var("XTASK_FAKE_GUEST_NONCE").ok(),
+        ) else {
+            return;
+        };
+        let pause = std::env::var("XTASK_FAKE_GUEST_PAUSE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(Duration::ZERO, Duration::from_millis);
+        let mut stderr = std::io::stderr();
+        for (index, part) in text.split(FAKE_GUEST_PAUSE).enumerate() {
+            if index > 0 {
+                thread::sleep(pause);
+            }
+            std::io::Write::write_all(&mut stderr, part.as_bytes()).unwrap();
+        }
+        if std::env::var_os("XTASK_FAKE_GUEST_STAY").is_some() {
+            thread::sleep(Duration::from_secs(60));
+        }
+        std::process::exit(0);
+    }
+
+    /// The acceptance loop run on [`fake_guest`] instead of QEMU, its parts `pause` apart.
+    fn run_fake_guest(
+        text: &str,
+        pause: Duration,
+        stay: bool,
+        markers: &'static [&'static str],
+    ) -> Result<(), XtaskError> {
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "tests::fake_guest",
+                &format!("{FAKE_GUEST_NONCE_ARG}{nonce}"),
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("XTASK_FAKE_GUEST", text)
+            .env("XTASK_FAKE_GUEST_NONCE", &nonce)
+            .env("XTASK_FAKE_GUEST_PAUSE_MS", pause.as_millis().to_string());
+        if stay {
+            command.env("XTASK_FAKE_GUEST_STAY", "1");
+        }
+        run_acceptance_command(
+            &mut command,
+            MarkerSet::Ordered(markers),
+            Duration::from_secs(60),
+        )
+    }
+
+    const FAKE_BANNER: &str = "\n[BOOT] UEFI memory map acquired\n";
+    /// The stand-in guest stays alive and passes this one marker.
+    const PASSING: &[&str] = &["[T] one"];
+    /// The stand-in guest exits with `[T] two` unmet.
+    const UNMET: &[&str] = &["[T] one", "[T] two"];
+
+    /// A failure on the guest's unterminated last line is not judged per read (it could still
+    /// become `FAIL-CLOSED`), but the completion check sees it when it arrives in the same read
+    /// as the final marker.
+    #[test]
+    fn an_unterminated_failure_in_the_final_markers_read_fails_the_pass() {
+        let text = format!("{FAKE_BANNER}[T] one\n[X] FAIL boom");
+        let error = run_fake_guest(&text, Duration::ZERO, true, PASSING)
+            .expect_err("the failure came in the final marker's read")
+            .to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// Pins what the loop guarantees, as `main` did before #720: once the final marker is
+    /// matched the lane passes and stops QEMU at once. A failure the guest prints after that
+    /// is never seen. One already in the pipe when QEMU is stopped would still be read and
+    /// fail the lane at the post-pass check; that race cannot be made deterministic here.
+    #[test]
+    fn a_failure_printed_after_the_pass_and_the_kill_is_not_seen() {
+        // The 20 s pause outlasts the pass and the kill by far; the child never writes it.
+        let text = format!("{FAKE_BANNER}[T] one\n{FAKE_GUEST_PAUSE}[X] FAIL boom");
+        run_fake_guest(&text, Duration::from_secs(20), true, PASSING)
+            .expect("the lane passed on its marker before the failure was printed");
+    }
+
+    /// When QEMU exits on its own, the loop reads to the end of its output before the final
+    /// check, so an unterminated failure tail fails the lane however the output was split.
+    #[test]
+    fn an_unterminated_failure_before_qemu_exits_fails_the_lane() {
+        for (text, pause) in [
+            (format!("{FAKE_BANNER}[T] one\n[X] FAIL boom"), 0),
+            (
+                format!("{FAKE_BANNER}[T] one\n{FAKE_GUEST_PAUSE}[X] FAIL boom"),
+                300,
+            ),
+            (
+                format!("{FAKE_BANNER}[T] one\n[X] FA{FAKE_GUEST_PAUSE}IL boom"),
+                300,
+            ),
+        ] {
+            let error = run_fake_guest(&text, Duration::from_millis(pause), false, UNMET)
+                .expect_err("the guest reported a failure")
+                .to_string();
+            assert!(error.contains("[X] FAIL boom"), "{text:?}: {error}");
+        }
     }
 
     fn m5_disk_test_guard() -> std::sync::MutexGuard<'static, ()> {

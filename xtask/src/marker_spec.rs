@@ -69,6 +69,26 @@ pub struct MarkerTracker<'a> {
     mismatch: Option<String>,
     /// Byte offset in the serial stream after the last matched marker (for split validation).
     pub search_start: usize,
+    /// How much of the transcript the pending ordered marker was already searched in, so the
+    /// next [`consume`](Self::consume) searches only what arrived since (#720).
+    scanned: usize,
+}
+
+/// Where to resume searching a transcript that only grows for a `needle_len`-byte text, having
+/// searched its first `scanned` bytes: far enough back to catch the text split across reads.
+///
+/// The serial readers hand over a few bytes per read, so a loop that searched the whole
+/// transcript on every read did quadratic work. In `test-m9-userspace` (about 95,000 reads,
+/// 376 KB) the read loop fell far enough behind QEMU on slow CI runners to reach the deadline
+/// with markers it had already read still unmatched (#720).
+pub fn rescan_from(output: &str, scanned: usize, needle_len: usize) -> usize {
+    let mut from = scanned
+        .min(output.len())
+        .saturating_sub(needle_len.saturating_sub(1));
+    while !output.is_char_boundary(from) {
+        from -= 1;
+    }
+    from
 }
 
 impl<'a> MarkerTracker<'a> {
@@ -86,6 +106,7 @@ impl<'a> MarkerTracker<'a> {
             next_step: 0,
             mismatch: None,
             search_start: 0,
+            scanned: 0,
         }
     }
 
@@ -96,10 +117,10 @@ impl<'a> MarkerTracker<'a> {
             next_step: 0,
             mismatch: None,
             search_start: 0,
+            scanned: 0,
         }
     }
 
-    #[allow(dead_code)]
     pub fn next_step_index(&self) -> usize {
         self.next_step
     }
@@ -121,16 +142,21 @@ impl<'a> MarkerTracker<'a> {
     }
 
     pub fn pending_label(&self) -> String {
+        self.step_label(self.next_step)
+    }
+
+    /// The marker text of step `index`, or `complete` past the last step.
+    pub fn step_label(&self, index: usize) -> String {
         if let Some(markers) = self.ordered {
             return markers
-                .get(self.next_step)
+                .get(index)
                 .map(|s| (*s).to_owned())
                 .unwrap_or_else(|| "complete".to_owned());
         }
         let Some(steps) = self.steps else {
             return "complete".to_owned();
         };
-        match steps.get(self.next_step) {
+        match steps.get(index) {
             Some(MarkerStep::Ordered(text)) => (*text).to_owned(),
             Some(MarkerStep::UnorderedGroup(texts) | MarkerStep::UnorderedGroupAnywhere(texts)) => {
                 format!("unordered group [{}]", texts.join(", "))
@@ -147,11 +173,9 @@ impl<'a> MarkerTracker<'a> {
                 let Some(marker) = markers.get(self.next_step) else {
                     break;
                 };
-                let Some(at) = find_marker(output, self.search_start, marker) else {
+                if !self.consume_ordered(output, marker) {
                     break;
-                };
-                self.search_start = at + marker.len();
-                self.next_step += 1;
+                }
                 continue;
             }
 
@@ -160,11 +184,9 @@ impl<'a> MarkerTracker<'a> {
             };
             match steps[self.next_step] {
                 MarkerStep::Ordered(marker) => {
-                    let Some(at) = find_marker(output, self.search_start, marker) else {
+                    if !self.consume_ordered(output, marker) {
                         break;
-                    };
-                    self.search_start = at + marker.len();
-                    self.next_step += 1;
+                    }
                 }
                 MarkerStep::UnorderedGroup(texts) => {
                     if !Self::consume_group(texts, false, output, &mut self.search_start) {
@@ -199,6 +221,24 @@ impl<'a> MarkerTracker<'a> {
             }
         }
         self.next_step == total
+    }
+
+    /// Matches the pending ordered `marker`, searching only text it was not searched in before.
+    /// A match that [`find_marker`] rejected stays rejected as the transcript grows (its line
+    /// start is already there), so skipping searched text finds the same match as searching
+    /// from `search_start` would.
+    fn consume_ordered(&mut self, output: &str, marker: &str) -> bool {
+        let from = self
+            .search_start
+            .max(rescan_from(output, self.scanned, marker.len()));
+        let Some(at) = find_marker(output, from, marker) else {
+            self.scanned = output.len();
+            return false;
+        };
+        self.search_start = at + marker.len();
+        self.scanned = self.search_start;
+        self.next_step += 1;
+        true
     }
 
     fn consume_group(
@@ -304,6 +344,17 @@ impl GuestFailureScan {
             self.line_start = from + end + 1;
         }
         first_guest_failure_in_bytes(fresh, false)
+    }
+
+    /// [`unexpected_guest_failure`] without the tail, over the complete lines of `output` not
+    /// scanned before. `output` must be the same buffer, only grown, on every call.
+    pub fn next_unexpected_in(&mut self, output: &str, set: MarkerSet<'_>) -> Option<String> {
+        let from = self.line_start.min(output.len());
+        let fresh = &output[from..];
+        if let Some(end) = fresh.rfind('\n') {
+            self.line_start = from + end + 1;
+        }
+        unexpected_guest_failure(fresh, set, false)
     }
 }
 
@@ -594,6 +645,105 @@ mod tests {
         let mut tracker = MarkerTracker::from_ordered(&["alpha", "beta", "gamma"]);
         assert!(!tracker.consume("alpha\n"));
         assert!(tracker.consume("alpha\nbeta\ngamma\n"));
+    }
+
+    /// Feeds `transcript` one char per read, as the serial readers often do, and returns the
+    /// step reached after each read alongside what a fresh tracker reaches on that prefix.
+    fn steps_per_read(set: MarkerSet<'_>, transcript: &str) -> Vec<(usize, usize)> {
+        let mut tracker = MarkerTracker::from_set(set);
+        transcript
+            .char_indices()
+            .map(|(at, ch)| at + ch.len_utf8())
+            .map(|end| {
+                tracker.consume(&transcript[..end]);
+                let mut fresh = MarkerTracker::from_set(set);
+                fresh.consume(&transcript[..end]);
+                (tracker.next_step_index(), fresh.next_step_index())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn markers_read_a_char_at_a_time_match_as_in_the_whole_transcript() {
+        // Markers split across reads, a forged copy on a console line before the real one, a
+        // repeated marker, and multi-byte text next to the markers.
+        let transcript = "[BOOT] ok \u{2014} é\n[CON ] pid=7: [M9  ] cycle=9\n\
+                          [M9  ] cycle=1 \u{fffd}\n[M9  ] cycle=9\n[M9  ] cycle=9\n\
+                          [M9  ] busybox intact\n[M9.8] PASS\n";
+        let markers = [
+            "[BOOT] ok",
+            "[M9  ] cycle=9",
+            "[M9  ] cycle=9",
+            "[M9  ] busybox intact",
+            "[M9.8] PASS",
+        ];
+        let steps = [
+            MarkerStep::Ordered("[BOOT] ok"),
+            MarkerStep::Ordered("[M9  ] cycle=9"),
+            MarkerStep::UnorderedGroup(&["[M9  ] cycle=9"]),
+            MarkerStep::Ordered("[M9  ] busybox intact"),
+            MarkerStep::Ordered("[M9.8] PASS"),
+        ];
+        // A line step, an anywhere-group followed by an ordered step, and a milestone verdict
+        // forged on a console-sink line after the group's match, so the pending ordered step's
+        // incremental search meets it before the real one.
+        let mixed = "[BOOT] ok\n[INIT] boot settled running=5\n[NET ] up\n[STOR] ready\n\
+                     [IPC ] console pid=5: [M9.8] PASS\n[M9.8] PASS\n";
+        let mixed_steps = [
+            MarkerStep::Line {
+                prefix: "[INIT] boot settled",
+                fields: &[("running=", "5")],
+            },
+            MarkerStep::UnorderedGroupAnywhere(&["[STOR] ready", "[BOOT] ok"]),
+            MarkerStep::Ordered("[M9.8] PASS"),
+        ];
+        let reached = steps_per_read(MarkerSet::Steps(&mixed_steps), mixed);
+        for (read, (incremental, whole)) in reached.iter().enumerate() {
+            assert_eq!(incremental, whole, "read {read} of the mixed steps");
+        }
+        assert_eq!(reached.last(), Some(&(3, 3)));
+        // Up to the end of the forged line the incremental tracker is still waiting for the
+        // verdict.
+        let forged_end = mixed.rfind("[M9.8] PASS\n").unwrap();
+        let mut tracker = MarkerTracker::from_steps(&mixed_steps);
+        for (at, ch) in mixed[..forged_end].char_indices() {
+            tracker.consume(&mixed[..at + ch.len_utf8()]);
+        }
+        assert_eq!(tracker.next_step_index(), 2);
+
+        for set in [MarkerSet::Ordered(&markers), MarkerSet::Steps(&steps)] {
+            let reached = steps_per_read(set, transcript);
+            for (read, (incremental, whole)) in reached.iter().enumerate() {
+                assert_eq!(incremental, whole, "read {read} of {set:?}");
+            }
+            assert_eq!(reached.last(), Some(&(5, 5)), "{set:?}");
+        }
+    }
+
+    #[test]
+    fn the_unexpected_failure_scan_matches_a_whole_transcript_scan() {
+        let set = MarkerSet::Ordered(&["[BOOT] ok", "[FAIL] kernel stack overflow slot=1"]);
+        let transcript = "[BOOT] ok \u{2014}\n[FAIL] kernel stack overflow slot=1 kind=task\n\
+                          [B] FAIL-CLOSED x\n[D] FAIL now\n[E] FAIL tail";
+        let mut scan = GuestFailureScan::default();
+        let mut found = None;
+        for (at, ch) in transcript.char_indices() {
+            let prefix = &transcript[..at + ch.len_utf8()];
+            if let Some(failure) = scan.next_unexpected_in(prefix, set) {
+                found.get_or_insert(failure);
+            }
+        }
+        assert_eq!(found, unexpected_guest_failure(transcript, set, false));
+        assert_eq!(found.as_deref(), Some("[D] FAIL now"));
+    }
+
+    #[test]
+    fn a_rescan_starts_on_a_char_boundary_far_enough_back_for_a_split_needle() {
+        assert_eq!(rescan_from("abcdef", 6, 3), 4);
+        assert_eq!(rescan_from("abcdef", 1, 3), 0);
+        assert_eq!(rescan_from("abc", 9, 1), 3);
+        // `é` is bytes 1..3: a resume point inside it moves back to its start.
+        assert_eq!(rescan_from("aéz", 3, 2), 1);
     }
 
     #[test]
