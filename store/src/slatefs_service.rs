@@ -151,14 +151,16 @@ pub const ENDS_PER_STEP: usize = 4;
 /// briefly held twice) and small allocations. It does not rely on unused dirty-plan capacity.
 ///
 /// No byte is counted twice: the dirty page buffers are the `dirty_plan` line's
-/// ([`DIRTY_PLAN_BYTES`]) and the write data the `held_payload` line's; the stress test
-/// measures each of the three apart, by the owner of each heap block (the engine marks its
-/// dirty page and cache frame allocations under `test-hooks`; the test marks the payload it
-/// builds), and checks each against its own line. Sized for the maximum coordinator
-/// workload: the joint 64-member group (64 payload pages, 317 pages newly held), whose
-/// working memory at its peak is 166,535 B by owner (30,073 B under the line; the 128 KiB
-/// of the line's first version would not have covered it). The largest request the service
-/// itself accepts needs far less (one operation a transaction; the service-reachable workload
+/// ([`DIRTY_PLAN_BYTES`]), the write data the `held_payload` line's, and the cache's frames
+/// and index nodes the cache's lines; the stress test measures each apart, by the owner of
+/// each heap block (the engine marks those allocations under `test-hooks`), and checks each
+/// against its own line and against per-group regression pins. Sized for the maximum
+/// coordinator workload's largest transaction, the joint 64-member group as the
+/// transactions-alone run builds it (64 payload pages and 158 extra truncates, 318 pages
+/// newly held): its working memory at its peak is 171,767 B by owner, 24,841 B under the
+/// line (the combined run's joint group, 102 truncates, 163,271 B; the 128 KiB of the line's
+/// first version would have covered neither). The largest request the service itself accepts
+/// needs far less (one operation a transaction, about 29 KB; the service-reachable workload
 /// of `slatefs_service_memory_stress.rs`).
 pub const TRANSACTION_WORKING_BYTES: usize = 192 * 1024;
 /// The least of the heap that must stay untouched above the service's high-water mark: the
@@ -1480,6 +1482,12 @@ fn mutation_of<'a>(
                 file: header.object_id,
                 epoch: header.epoch,
                 offset: header.arg,
+                #[cfg(feature = "test-hooks")]
+                data: crate::slatefs::alloc_purpose::during(
+                    crate::slatefs::alloc_purpose::PAYLOAD,
+                    || input.to_vec(),
+                ),
+                #[cfg(not(feature = "test-hooks"))]
                 data: input.to_vec(),
                 expected_revision: revision,
             },
