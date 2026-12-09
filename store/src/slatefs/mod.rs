@@ -126,13 +126,14 @@ pub use codec::{
 #[cfg(feature = "test-hooks")]
 pub use coordinator::CoordinatorFaults;
 pub use coordinator::{
-    abandonment_reserve, check_outcome_records, outcome_key, Begun, Completion, Coordinator,
-    CoordinatorOptions, Disposition, Mutation, OpenError, OperationId, Outcome, RequestTag,
-    ResultObject, SessionId, ABANDONMENT_RESERVE_PAGES, DEFAULT_HELD_PAYLOAD,
+    abandonment_reserve, check_outcome_records, inspect_outcome_records, outcome_key, Begun,
+    Completion, Coordinator, CoordinatorOptions, Disposition, EpochCount, Mutation, OpenError,
+    OperationId, Outcome, OutcomeFault, OutcomeProblem, OutcomeReport, RequestTag, ResultObject,
+    SessionId, ABANDONMENT_RESERVE_PAGES, BACKLOG_NOTICE_RECORDS, DEFAULT_HELD_PAYLOAD,
     HOUSEKEEPING_FAILURE_BOUND, MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_RESULT_BYTES,
     MAX_SESSIONS, MAX_TEMPORARIES_LIMIT, OUTCOME_KEY_BYTES, OUTCOME_VALUE_FIXED_BYTES,
-    RESERVE_FULL_VOLUME_PAGES, RESERVE_VOLUME_DIVISOR, RETIRE_BATCH, SECURITY_OUTCOME_TAG,
-    SESSION_ID_BYTES, STATUS_OK,
+    REPORT_EPOCHS, RESERVE_FULL_VOLUME_PAGES, RESERVE_VOLUME_DIVISOR, RETIRE_BATCH,
+    SECURITY_OUTCOME_TAG, SESSION_ID_BYTES, STATUS_OK,
 };
 pub use deferred::{
     deferred_nodes_needed, encode_deferred_list, read_deferred_list, DeferredList, EncodedPage,
