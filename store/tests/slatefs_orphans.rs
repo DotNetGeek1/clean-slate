@@ -3208,6 +3208,7 @@ fn held_name_bytes_of_stranded_operations_are_released_when_the_coordinator_fail
         )
         .unwrap();
     assert_eq!(coord.held_payload(), 10 + 7);
+    assert_eq!(coord.outstanding(), 2);
     coord.end_session(ender).unwrap();
     assert!(coord.orphans_waiting());
     for _ in 0..4 {
@@ -3218,6 +3219,7 @@ fn held_name_bytes_of_stranded_operations_are_released_when_the_coordinator_fail
     }
     assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
     assert_eq!(coord.held_payload(), 0, "stranded by fail_closed: released");
+    assert_eq!(coord.outstanding(), 0, "stranded by fail_closed");
     let answered = coord.run_once().unwrap();
     let mut operations: Vec<_> = answered.iter().map(|c| c.operation).collect();
     operations.sort();

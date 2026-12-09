@@ -1938,3 +1938,104 @@ fn held_name_bytes_come_back_on_every_exit() {
     assert_eq!(done[0].disposition, Disposition::Unknown);
     assert_eq!(coord.held_payload(), 0, "unknown outcome");
 }
+
+#[test]
+fn the_outstanding_cap_is_validated_and_its_default_admits_one_operation_per_session() {
+    use clean_slate_store::slatefs::MAX_OUTSTANDING_OPERATIONS;
+    assert_eq!(MAX_OUTSTANDING_OPERATIONS, MAX_SESSIONS);
+    assert_eq!(
+        CoordinatorOptions::default().max_outstanding,
+        MAX_OUTSTANDING_OPERATIONS
+    );
+    for max_outstanding in [0, MAX_OUTSTANDING_OPERATIONS + 1] {
+        let options = CoordinatorOptions {
+            max_outstanding,
+            ..CoordinatorOptions::default()
+        };
+        let device = formatted(INCOMPAT_OUTCOME_RECORDS);
+        assert!(
+            Coordinator::start_boot(mount(device), Nfc, options).is_err(),
+            "{max_outstanding}"
+        );
+    }
+}
+
+/// #731: at most `max_outstanding` operations begun or queued; past it `begin` is refused with
+/// `NoSpace` before anything is held, and the room comes back on every exit.
+#[test]
+fn the_outstanding_cap_refuses_begin_past_it_and_comes_back_on_every_exit() {
+    let (device, mut coord) = setup(CoordinatorOptions {
+        max_outstanding: 1,
+        ..CoordinatorOptions::default()
+    });
+    let first = SessionId::new(1, 2200);
+    let second = SessionId::new(1, 2201);
+    coord.admit(first).unwrap();
+    coord.admit(second).unwrap();
+    // Refused past the cap: nothing held, the operation counter unmoved, the sequence free.
+    let operation = begun(&mut coord, first, 1);
+    assert_eq!(coord.outstanding(), 1);
+    assert_eq!(
+        coord.begin(second, 1, RequestTag::default()),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(coord.outstanding(), 1);
+    // A duplicate is still answered from its record at the cap (the setup's request).
+    assert!(matches!(
+        coord.begin(SessionId::new(1, 1), 1, RequestTag::default()),
+        Ok(Begun::Duplicate(_))
+    ));
+    // The room comes back on each exit: another session then begins.
+    let next_is_free = |coord: &mut Coord, why: &str| {
+        assert_eq!(coord.outstanding(), 0, "{why}");
+        let other = begun(coord, second, 1);
+        coord.abandon(other).unwrap();
+    };
+    // Abandoned.
+    coord.abandon(operation).unwrap();
+    next_is_free(&mut coord, "abandoned");
+    // Dropped at `commit` (no mutations).
+    let operation = begun(&mut coord, first, 1);
+    assert_eq!(coord.commit(operation), Err(ObjectError::InvalidName));
+    next_is_free(&mut coord, "dropped at commit");
+    // Queued: still outstanding until answered; answered durably.
+    submit(&mut coord, first, 1, vec![named(b"one")]);
+    assert_eq!(coord.outstanding(), 1, "queued");
+    assert_eq!(
+        coord.begin(second, 1, RequestTag::default()),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(durable(&coord.run().unwrap()[0]).status, STATUS_OK);
+    next_is_free(&mut coord, "answered durably");
+    // Refused: a planted record the commit would lower.
+    let generation = coord.volume().generation() + 1;
+    let planted = Outcome {
+        sequence: 9,
+        tag: RequestTag::default(),
+        status: STATUS_OK,
+        result: Vec::new(),
+        generation,
+    };
+    plant(
+        coord.volume_mut(),
+        &outcome_key(&first),
+        &planted.encode().unwrap(),
+    );
+    submit(&mut coord, first, 2, vec![named(b"two")]);
+    assert_eq!(
+        coord.run().unwrap()[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    next_is_free(&mut coord, "refused");
+    // Unknown: the writer is poisoned; nothing is outstanding (and nothing more begins).
+    submit(&mut coord, second, 1, vec![named(b"maybe")]);
+    let first_copy_flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    assert_eq!(coord.run().unwrap()[0].disposition, Disposition::Unknown);
+    assert_eq!(coord.outstanding(), 0, "unknown outcome");
+}

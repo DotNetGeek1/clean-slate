@@ -709,7 +709,22 @@ pub struct CoordinatorOptions {
     /// [`MAX_TEMPORARIES_LIMIT`]; counted from the durable records, so it holds across a
     /// same-boot `resume`. Default [`MAX_TEMPORARIES`].
     pub max_temporaries: usize,
+    /// The most operations outstanding at once (#731): begun plus queued, not yet answered,
+    /// 1 to [`MAX_OUTSTANDING_OPERATIONS`]. Past it `begin` refuses a new operation with
+    /// [`ObjectError::NoSpace`] before anything is held (a duplicate or a used sequence is
+    /// still answered from its record). The count is the begun and queued operations
+    /// themselves, so it comes back on every exit an operation leaves by. Housekeeping
+    /// (retirement, orphan cleanup, session ends) is not an operation and is not limited.
+    /// `max_group` is separate: it limits how many queued operations one commit takes, not
+    /// how many are queued. Default [`MAX_OUTSTANDING_OPERATIONS`], which changes nothing:
+    /// one operation per admitted session was already the bound.
+    pub max_outstanding: usize,
 }
+
+/// The highest, and default, [`CoordinatorOptions::max_outstanding`]: [`MAX_SESSIONS`], since
+/// each admitted session has at most one operation outstanding and at most `MAX_SESSIONS`
+/// sessions are admitted.
+pub const MAX_OUTSTANDING_OPERATIONS: usize = MAX_SESSIONS;
 
 /// The default hard cap on client bytes (write data and names) held by begun and queued
 /// operations: 1 MiB.
@@ -805,6 +820,7 @@ impl Default for CoordinatorOptions {
             max_sessions: MAX_SESSIONS,
             max_held_payload: DEFAULT_HELD_PAYLOAD,
             max_temporaries: MAX_TEMPORARIES,
+            max_outstanding: MAX_OUTSTANDING_OPERATIONS,
         }
     }
 }
@@ -1525,6 +1541,26 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.queue.len()
     }
 
+    /// Operations outstanding (#731): begun plus queued, not yet answered; never above
+    /// `max_outstanding` (an operation being committed is taken from the queue only within
+    /// `run_once`, which answers it or puts it back before returning).
+    pub fn outstanding(&self) -> usize {
+        self.building.len() + self.queue.len()
+    }
+
+    /// Sets `max_outstanding` on a running coordinator (tests only: the service's stress test
+    /// measures the coordinator's maximum workload on the service's own coordinator). The
+    /// range is `check_writer`'s; a value below the operations outstanding now only refuses
+    /// new ones.
+    #[cfg(feature = "test-hooks")]
+    pub fn set_max_outstanding(&mut self, max_outstanding: usize) -> Result<(), ObjectError> {
+        if !(1..=MAX_OUTSTANDING_OPERATIONS).contains(&max_outstanding) {
+            return Err(ObjectError::InvalidName);
+        }
+        self.options.max_outstanding = max_outstanding;
+        Ok(())
+    }
+
     /// Whether this coordinator admitted `session` and it has not ended: [`Coordinator::read_as`]
     /// answers for it.
     pub fn is_admitted(&self, session: &SessionId) -> bool {
@@ -1944,6 +1980,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         if Some(sequence) != found.latest.checked_add(1) {
             return Err(ObjectError::InvalidName);
+        }
+        // At most `max_outstanding` operations begun or queued (#731), refused before anything
+        // is held or the operation counter moves.
+        if self.outstanding() >= self.options.max_outstanding {
+            return Err(ObjectError::NoSpace);
         }
         let operation = OperationId(self.next_operation);
         self.next_operation = self
@@ -2715,6 +2756,7 @@ fn check_writer<D: BlockDevice>(
         || !(1..=MAX_SESSIONS).contains(&options.max_sessions)
         || options.max_held_payload < MAX_IO_BYTES
         || !(1..=MAX_TEMPORARIES_LIMIT).contains(&options.max_temporaries)
+        || !(1..=MAX_OUTSTANDING_OPERATIONS).contains(&options.max_outstanding)
     {
         return Err(ObjectError::InvalidName);
     }
