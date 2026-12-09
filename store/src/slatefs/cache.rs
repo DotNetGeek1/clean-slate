@@ -250,7 +250,15 @@ impl<S: PageStore> PageCache<S> {
                 }
             }
         }
-        let mut frame = frame.unwrap_or_else(|| alloc::vec![0u8; PAGE_SIZE].into_boxed_slice());
+        #[cfg(feature = "test-hooks")]
+        let new_frame = || {
+            super::alloc_purpose::during(super::alloc_purpose::CACHE_FRAME, || {
+                alloc::vec![0u8; PAGE_SIZE].into_boxed_slice()
+            })
+        };
+        #[cfg(not(feature = "test-hooks"))]
+        let new_frame = || alloc::vec![0u8; PAGE_SIZE].into_boxed_slice();
+        let mut frame = frame.unwrap_or_else(new_frame);
         frame.copy_from_slice(bytes);
         let tick = self.next_tick();
         self.order.insert(tick, at.page);

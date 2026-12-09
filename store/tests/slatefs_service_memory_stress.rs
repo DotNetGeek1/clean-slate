@@ -82,9 +82,10 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_service_fixtures::{OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES};
 use clean_slate_store::heap::{FreeListHeap, HEAP_ALIGN};
 use clean_slate_store::slatefs::{
-    commit_objects, format, Begun, Coordinator, DatasetClass, Disposition, MountOptions, Mutation,
-    ObjectError, ObjectKind, RequestTag, Scope, SessionId, Volume, DIRTY_PLAN_BYTES,
-    MAX_GROUP_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS, MAX_TEMPORARIES, PAGE_SIZE,
+    alloc_purpose, commit_objects, format, Begun, Coordinator, DatasetClass, Disposition,
+    MountOptions, Mutation, ObjectError, ObjectKind, RequestTag, Scope, SessionId, Volume,
+    DIRTY_PLAN_BYTES, MAX_GROUP_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS, MAX_TEMPORARIES,
+    PAGE_SIZE,
 };
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
@@ -134,9 +135,151 @@ static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 static FIRST_FAILURE: AtomicUsize = AtomicUsize::new(0);
 
+// ---------------------------------------------------------------------------------------
+// Who owns each heap block (owner decision on PR #728: a transaction's memory is measured in
+// three categories, each from its owner, not from allocation sizes).
+//
+// When a block is allocated its owner is recorded in `OWNER_OF`, one byte per 16-byte unit
+// of the region, and its requested bytes are added to `OWNED[owner]`; when it is freed they
+// are taken off again. The owner comes from two markers, never from the size:
+// - `Owner::Payload`: the test is building a write's payload (`payload`), so the block is the
+//   data the coordinator will hold (it moves the buffer in; `held_payload` counts it).
+// - `Owner::DirtyPage` and `Owner::CacheFrame`: the engine says so through
+//   `slatefs::alloc_purpose` (`test-hooks` only), which it sets around its only two
+//   page-buffer allocations: a dirty page in `StagedStore::write_page`, a frame in
+//   `PageCache::insert`.
+// - `Owner::Other`: anything else, the transaction's working memory among it.
+// Sizes are kept only as cross-checks: every dirty page and cache frame must be exactly
+// `PAGE_SIZE` (`MISSIZED` counts any that is not), and page-sized blocks of no page owner are
+// counted apart (`OTHER_PAGE_SIZED`) so that a page buffer the markers miss is visible.
+
+/// The owner of a heap block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+enum Owner {
+    Other = 0,
+    DirtyPage = 1,
+    CacheFrame = 2,
+    Payload = 3,
+}
+
+const OWNERS: usize = 4;
+
+impl Owner {
+    fn from_byte(byte: u8) -> Self {
+        match byte {
+            1 => Self::DirtyPage,
+            2 => Self::CacheFrame,
+            3 => Self::Payload,
+            _ => Self::Other,
+        }
+    }
+
+    /// The owner of a block allocated now.
+    fn now() -> Self {
+        if BUILDING_PAYLOAD.try_with(Cell::get).unwrap_or(false) {
+            return Self::Payload;
+        }
+        match alloc_purpose::current() {
+            alloc_purpose::DIRTY_PAGE => Self::DirtyPage,
+            alloc_purpose::CACHE_FRAME => Self::CacheFrame,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// One owner byte per `HEAP_ALIGN` unit of the region, at the unit where a block's data
+/// starts.
+struct OwnerTable(UnsafeCell<[u8; HEAP_REGION_BYTES / HEAP_ALIGN]>);
+// SAFETY: used only under `LOCK`.
+unsafe impl Sync for OwnerTable {}
+static OWNER_OF: OwnerTable = OwnerTable(UnsafeCell::new([0; HEAP_REGION_BYTES / HEAP_ALIGN]));
+
+/// Requested bytes live per owner.
+static OWNED: [AtomicUsize; OWNERS] = [const { AtomicUsize::new(0) }; OWNERS];
+/// Requested bytes live in `PAGE_SIZE` blocks owned by `Owner::Other`.
+static OTHER_PAGE_SIZED: AtomicUsize = AtomicUsize::new(0);
+/// Dirty pages and cache frames allocated with a size other than `PAGE_SIZE` (must stay 0).
+static MISSIZED: AtomicUsize = AtomicUsize::new(0);
+
+/// What each owner holds: requested bytes live.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Owned {
+    other: usize,
+    dirty: usize,
+    cache: usize,
+    payload: usize,
+    other_page_sized: usize,
+}
+
+impl Owned {
+    fn load() -> Self {
+        Self {
+            other: OWNED[Owner::Other as usize].load(Ordering::Relaxed),
+            dirty: OWNED[Owner::DirtyPage as usize].load(Ordering::Relaxed),
+            cache: OWNED[Owner::CacheFrame as usize].load(Ordering::Relaxed),
+            payload: OWNED[Owner::Payload as usize].load(Ordering::Relaxed),
+            other_page_sized: OTHER_PAGE_SIZED.load(Ordering::Relaxed),
+        }
+    }
+
+    fn total(&self) -> usize {
+        self.other + self.dirty + self.cache + self.payload
+    }
+}
+
+/// The owners' figures when the phase started and at the phase's peak (taken by the
+/// allocator, under `LOCK`, at the allocation that set each new phase peak).
+struct OwnedCell(UnsafeCell<(Owned, Owned)>);
+// SAFETY: used only under `LOCK`.
+unsafe impl Sync for OwnedCell {}
+static PHASE_OWNED: OwnedCell = OwnedCell(UnsafeCell::new((
+    Owned {
+        other: 0,
+        dirty: 0,
+        cache: 0,
+        payload: 0,
+        other_page_sized: 0,
+    },
+    Owned {
+        other: 0,
+        dirty: 0,
+        cache: 0,
+        payload: 0,
+        other_page_sized: 0,
+    },
+)));
+
+/// The owners' figures now.
+fn owned_now() -> Owned {
+    lock();
+    let owned = Owned::load();
+    unlock();
+    owned
+}
+
+/// The owners' figures at the phase's start and at its peak.
+fn phase_owned() -> (Owned, Owned) {
+    lock();
+    // SAFETY: under `LOCK`.
+    let owned = unsafe { *PHASE_OWNED.0.get() };
+    unlock();
+    owned
+}
+
+/// A write's payload: the buffer is the test's, marked `Owner::Payload`.
+fn payload(byte: u8, len: usize) -> Vec<u8> {
+    BUILDING_PAYLOAD.with(|building| building.set(true));
+    let data = vec![byte; len];
+    BUILDING_PAYLOAD.with(|building| building.set(false));
+    data
+}
+
 thread_local! {
     /// Whether this thread's allocations go to the service heap.
     static MEASURED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the test is building a write's payload (`payload`).
+    static BUILDING_PAYLOAD: Cell<bool> = const { Cell::new(false) };
 }
 
 fn measured() -> bool {
@@ -197,9 +340,27 @@ unsafe impl GlobalAlloc for ServiceHeap {
             let end = pointer as usize - HEADER + size - region_start();
             HIGH_WATER.fetch_max(end, Ordering::Relaxed);
             PHASE_HIGH_WATER.fetch_max(end, Ordering::Relaxed);
+            let owner = Owner::now();
+            // SAFETY: under `LOCK`; `pointer` is in the region and `HEAP_ALIGN`-aligned.
+            unsafe {
+                (*OWNER_OF.0.get())[(pointer as usize - region_start()) / HEAP_ALIGN] = owner as u8;
+            }
+            OWNED[owner as usize].fetch_add(layout.size(), Ordering::Relaxed);
+            match owner {
+                Owner::Other if layout.size() == PAGE_SIZE => {
+                    OTHER_PAGE_SIZED.fetch_add(layout.size(), Ordering::Relaxed);
+                }
+                Owner::DirtyPage | Owner::CacheFrame if layout.size() != PAGE_SIZE => {
+                    MISSIZED.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
+            }
             let live = REQUESTED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             REQUESTED_PEAK.fetch_max(live, Ordering::Relaxed);
-            PHASE_PEAK.fetch_max(live, Ordering::Relaxed);
+            if PHASE_PEAK.fetch_max(live, Ordering::Relaxed) < live {
+                // SAFETY: under `LOCK`.
+                unsafe { (*PHASE_OWNED.0.get()).1 = Owned::load() };
+            }
             CALL_PEAK.fetch_max(live, Ordering::Relaxed);
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
@@ -224,10 +385,15 @@ unsafe impl GlobalAlloc for ServiceHeap {
         }
         lock();
         // SAFETY: a live allocation of the heap, under `LOCK`.
-        unsafe {
+        let owner = unsafe {
             let size = block_size(pointer);
             (*HEAP.0.get()).free(std::ptr::NonNull::new_unchecked(pointer));
             BLOCKS.fetch_sub(size, Ordering::Relaxed);
+            Owner::from_byte((*OWNER_OF.0.get())[(pointer as usize - region_start()) / HEAP_ALIGN])
+        };
+        OWNED[owner as usize].fetch_sub(layout.size(), Ordering::Relaxed);
+        if owner == Owner::Other && layout.size() == PAGE_SIZE {
+            OTHER_PAGE_SIZED.fetch_sub(layout.size(), Ordering::Relaxed);
         }
         REQUESTED.fetch_sub(layout.size(), Ordering::Relaxed);
         unlock();
@@ -286,13 +452,24 @@ fn reset_heap() {
     ] {
         counter.store(0, Ordering::Relaxed);
     }
+    assert_eq!(
+        Owned::load(),
+        Owned::default(),
+        "the last measurement left owned bytes"
+    );
     unlock();
 }
 
-/// Restarts the phase peak (at the bytes live now) and the phase high-water mark (at 0).
+/// Restarts the phase peak (at the bytes live now) and the phase high-water mark (at 0), and
+/// takes the owners' figures at the start (also the peak's until a new peak).
 fn start_phase() {
+    lock();
     PHASE_PEAK.store(REQUESTED.load(Ordering::Relaxed), Ordering::Relaxed);
     PHASE_HIGH_WATER.store(0, Ordering::Relaxed);
+    let owned = Owned::load();
+    // SAFETY: under `LOCK`.
+    unsafe { *PHASE_OWNED.0.get() = (owned, owned) };
+    unlock();
 }
 
 fn phase_peak() -> usize {
@@ -409,9 +586,9 @@ const CREEP_MARGIN_BYTES: usize = 4 * 1024;
 /// The most a group may add to live memory while it is staged and run, the cache full
 /// before it: `memory_budget`'s three transaction lines, the dirty plan, the held payload and
 /// the transaction working memory (the group's operations, decoded nodes, planner sets,
-/// scratch and completions). The joint group's transient is 1,485,447 B, 109,191 B above the
-/// dirty plan and the held payload, so the 128 KiB line leaves 21,881 B, under one more copy
-/// of the held payload (65,536 B), which therefore fails.
+/// scratch and completions): 1,572,864 B. Kept as the aggregate check; with the 192 KiB line it
+/// no longer catches one more copy of the held payload on its own (the joint group's transient
+/// is 1,485,447 B), so each category is also checked against its own line (`Categories`).
 const GROUP_TRANSIENT_BOUND_BYTES: usize =
     DIRTY_PLAN_BYTES + SERVICE_HELD_PAYLOAD_BYTES + TRANSACTION_WORKING_BYTES;
 
@@ -793,11 +970,69 @@ struct GroupRun {
     /// For a group of one generation: the pages that generation newly holds, from the
     /// allocator's counters (used pages gained plus the pages it retired).
     new_pages: Option<u64>,
+    /// Its memory at the peak, by owner.
+    categories: Categories,
+    /// Payload bytes live with every member queued (before `run`), by owner: must equal
+    /// `held`, the coordinator's own count.
+    payload_queued: usize,
+    /// Cache frames by owner before the group and after its run: must equal `cache_before`
+    /// and `cache_after`, the cache's own count.
+    cache_owned_before: usize,
+    cache_owned_after: usize,
+    /// Dirty pages and payload by owner once the run returned and its completions were
+    /// dropped: both must be 0.
+    left: (usize, usize),
 }
 
 impl GroupRun {
     fn transient(&self) -> usize {
         self.peak - self.before
+    }
+}
+
+/// A transaction's memory at its peak (the phase's peak), in the owner decision's three
+/// categories and the cache, each the owner's bytes at the peak less at the phase's start.
+/// Every heap block has exactly one owner, so the four add up to the transient exactly.
+#[derive(Clone, Copy, Debug, Default)]
+struct Categories {
+    /// Dirty page buffers (`Owner::DirtyPage`): the `dirty_plan` line's.
+    pages: isize,
+    /// Write payload (`Owner::Payload`): the `held_payload` line's.
+    payload: isize,
+    /// Working memory measured directly (`Owner::Other`): the `transaction_working` line's.
+    working: isize,
+    /// Cache frames (`Owner::CacheFrame`): the cache line's; negative when the commit evicted
+    /// frames it had not refilled by the peak.
+    cache: isize,
+    /// Of `working`: page-sized blocks no page owner marked (a cross-check: a page buffer the
+    /// markers missed would show here).
+    other_page_sized: isize,
+}
+
+impl Categories {
+    /// From the phase's start and peak.
+    fn of_phase() -> Self {
+        let (start, peak) = phase_owned();
+        let delta = |at: fn(&Owned) -> usize| at(&peak) as isize - at(&start) as isize;
+        Self {
+            pages: delta(|o| o.dirty),
+            payload: delta(|o| o.payload),
+            working: delta(|o| o.other),
+            cache: delta(|o| o.cache),
+            other_page_sized: delta(|o| o.other_page_sized),
+        }
+    }
+
+    /// The transient less pages and payload: working memory by difference. Equal to
+    /// `working + cache` (the partition), so it differs from `working` by the cache frames
+    /// the commit had evicted (or added) at its peak.
+    fn working_by_difference(&self, transient: usize) -> isize {
+        transient as isize - self.pages - self.payload
+    }
+
+    /// The larger of the two working-memory figures, the one checked against its line.
+    fn working_checked(&self, transient: usize) -> isize {
+        self.working.max(self.working_by_difference(transient))
     }
 }
 
@@ -828,6 +1063,18 @@ struct Groups {
     joint: Joint,
 }
 
+impl Groups {
+    /// The four measured groups, named.
+    fn each(&self) -> [(&'static str, &GroupRun); 4] {
+        [
+            ("one-page", &self.one_page),
+            ("straddling", &self.straddling),
+            ("8 mutations", &self.metadata),
+            ("joint", &self.joint.group),
+        ]
+    }
+}
+
 /// Queues one operation per session of `sessions` (each at `sequence`), then runs them on
 /// the service's coordinator.
 fn run_group(
@@ -839,6 +1086,7 @@ fn run_group(
     let cache_before = rig.coordinator().volume().cache_stats().resident_bytes;
     let before = heap_now().requested;
     start_phase();
+    let (start, _) = phase_owned();
     let coordinator = rig.service.coordinator_mut().unwrap();
     let counters = coordinator.volume().allocator().counters();
     let epoch = coordinator.boot_epoch();
@@ -857,8 +1105,10 @@ fn run_group(
     }
     assert_eq!(coordinator.queued(), GROUP, "MAX_GROUP_OPERATIONS queued");
     let held = coordinator.held_payload();
+    let payload_queued = owned_now().payload - start.payload;
     let generation = coordinator.volume().generation();
     let done = coordinator.run().unwrap();
+    let categories = Categories::of_phase();
     assert_eq!(done.len(), GROUP);
     assert_eq!(coordinator.held_payload(), 0);
     // Members by generation, counted in a fixed array: at most one generation a member.
@@ -890,6 +1140,7 @@ fn run_group(
             .checked_sub(counters.used)
             .unwrap()
     });
+    let owned = owned_now();
     GroupRun {
         generations: used,
         first: generations[0].1,
@@ -899,6 +1150,11 @@ fn run_group(
         cache_before,
         cache_after: rig.coordinator().volume().cache_stats().resident_bytes,
         new_pages,
+        categories,
+        payload_queued,
+        cache_owned_before: start.cache,
+        cache_owned_after: owned.cache,
+        left: (owned.dirty - start.dirty, owned.payload - start.payload),
     }
 }
 
@@ -916,7 +1172,7 @@ fn joint_mutations(fixture: &Fixture, i: usize, extra: usize, sequence: u64) -> 
         file: target.id,
         epoch: target.epoch,
         offset: 2048,
-        data: vec![0xD4; GROUP_WRITE_BYTES],
+        data: payload(0xD4, GROUP_WRITE_BYTES),
         expected_revision: None,
     });
     for j in 1..=truncates {
@@ -967,7 +1223,7 @@ fn groups(
             file: targets[i].id,
             epoch: targets[i].epoch,
             offset: 1024,
-            data: vec![0xA1; GROUP_WRITE_BYTES],
+            data: payload(0xA1, GROUP_WRITE_BYTES),
             expected_revision: None,
         }]
     });
@@ -980,7 +1236,7 @@ fn groups(
             file: targets[i].id,
             epoch: targets[i].epoch,
             offset: (PAGE_SIZE - GROUP_WRITE_BYTES / 2) as u64,
-            data: vec![0xB2; GROUP_WRITE_BYTES],
+            data: payload(0xB2, GROUP_WRITE_BYTES),
             expected_revision: None,
         }]
     });
@@ -996,7 +1252,7 @@ fn groups(
             file: targets[i].id,
             epoch: targets[i].epoch,
             offset: 0,
-            data: vec![0xC3; GROUP_WRITE_BYTES],
+            data: payload(0xC3, GROUP_WRITE_BYTES),
             expected_revision: None,
         });
         for j in 1..METADATA_MUTATIONS {
@@ -1116,6 +1372,10 @@ struct ServiceMax {
     before: usize,
     /// The pages its one generation newly holds (as `GroupRun::new_pages`).
     new_pages: u64,
+    /// Its memory at the peak, by owner. The service copies a write's data inside `serve`
+    /// (`input.to_vec()`), where the test cannot mark it, so here the payload is in
+    /// `working`, not in `payload` (which stays 0).
+    categories: Categories,
 }
 
 /// The requests the service runs as its largest single transactions.
@@ -1192,7 +1452,9 @@ fn service_max_requests(
             ..header
         };
         *sequence += 1;
+        start_phase();
         assert_eq!(rig.serve(session, header, input).0, V2Status::Ok, "{what}");
+        let categories = Categories::of_phase();
         let volume = rig.coordinator().volume();
         assert_eq!(
             volume.generation(),
@@ -1207,6 +1469,7 @@ fn service_max_requests(
             new_pages: (after.used + after.retired)
                 .checked_sub(counters.used)
                 .unwrap(),
+            categories,
         }
     })
 }
@@ -1346,6 +1609,9 @@ struct Checkpoint {
     blocks: usize,
     cache: usize,
     allocations: usize,
+    /// The owners' figures: cache frames by owner must equal `cache`, the cache's own count,
+    /// and nothing may be held as a dirty page outside a transaction.
+    owned: Owned,
 }
 
 impl Checkpoint {
@@ -1419,6 +1685,7 @@ fn checkpoint(checkpoints: &mut Vec<Checkpoint>, name: &'static str, rig: &Rig) 
         blocks: now.blocks,
         cache: rig.coordinator().volume().cache_stats().resident_bytes,
         allocations: ALLOCATIONS.load(Ordering::Relaxed),
+        owned: owned_now(),
     });
 }
 
@@ -1703,15 +1970,13 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         }
     }
     for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
-        for (kind, group) in [
-            ("one-page", &groups.one_page),
-            ("straddling", &groups.straddling),
-            ("8 mutations", &groups.metadata),
-            ("joint", &groups.joint.group),
-        ] {
+        for (kind, group) in groups.each() {
+            let categories = &group.categories;
             eprintln!(
                 "  group {label}, {kind}: {} generation(s), {} members in the first; held {} B; \
-                 transient {} B over {} B; cache {} -> {} B; pages newly held {:?}",
+                 transient {} B over {} B; cache {} -> {} B; pages newly held {:?}; at the peak \
+                 by owner: page buffers {} B ({} pages), payload {} B, working {} B ({} B by \
+                 difference; {} B of it page-sized), cache frames {:+} B",
                 group.generations,
                 group.first,
                 group.held,
@@ -1720,6 +1985,13 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
                 group.cache_before,
                 group.cache_after,
                 group.new_pages,
+                categories.pages,
+                categories.pages / PAGE_SIZE as isize,
+                categories.payload,
+                categories.working,
+                categories.working_by_difference(group.transient()),
+                categories.other_page_sized,
+                categories.cache,
             );
         }
         let joint = &groups.joint;
@@ -1730,9 +2002,21 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         );
     }
     for max in &service_max {
+        let categories = &max.categories;
         eprintln!(
-            "  service-reachable, {}: transient {} B over {} B; pages newly held {}",
-            max.what, max.transient, max.before, max.new_pages
+            "  service-reachable, {}: transient {} B over {} B; pages newly held {}; at the peak \
+             by owner: page buffers {} B ({} pages), working with the service's copy of the data \
+             {} B ({} B by difference; {} B of it page-sized), cache frames {:+} B",
+            max.what,
+            max.transient,
+            max.before,
+            max.new_pages,
+            categories.pages,
+            categories.pages / PAGE_SIZE as isize,
+            categories.working,
+            categories.working_by_difference(max.transient),
+            categories.other_page_sized,
+            categories.cache,
         );
     }
     let churns = [
@@ -1867,24 +2151,85 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             || format!("churn's high-water mark crept: {churn:?}"),
         );
     }
-    // Bounded where the cache was full before each group (the combined run); alone, a group's
-    // transient is mostly the cache filling from its reads.
-    for (label, groups) in [("all five", &groups_combined)] {
-        for group in [
-            &groups.one_page,
-            &groups.straddling,
-            &groups.metadata,
-            &groups.joint.group,
-        ] {
+    // The classification's own cross-checks, every group: the owners agree with the engine's
+    // and the coordinator's counts.
+    check(&mut failed, MISSIZED.load(Ordering::Relaxed) == 0, || {
+        format!(
+            "{} dirty pages or cache frames were not PAGE_SIZE",
+            MISSIZED.load(Ordering::Relaxed)
+        )
+    });
+    for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
+        for (kind, group) in groups.each() {
+            check(&mut failed, group.payload_queued == group.held, || {
+                format!("group {label}, {kind}: payload by owner is not what the coordinator holds: {group:?}")
+            });
             check(
                 &mut failed,
-                group.transient() <= GROUP_TRANSIENT_BOUND_BYTES,
+                group.cache_owned_before == group.cache_before
+                    && group.cache_owned_after == group.cache_after,
+                || {
+                    format!("group {label}, {kind}: cache frames by owner are not the cache's count: {group:?}")
+                },
+            );
+            check(&mut failed, group.left == (0, 0), || {
+                format!(
+                    "group {label}, {kind}: dirty pages or payload left after the run: {group:?}"
+                )
+            });
+        }
+    }
+    for run in &runs {
+        for point in &run.checkpoints {
+            check(
+                &mut failed,
+                point.owned.total() == point.live
+                    && point.owned.cache == point.cache
+                    && point.owned.dirty == 0,
                 || {
                     format!(
-                        "group {label}: transient {} B over the bound {GROUP_TRANSIENT_BOUND_BYTES} \
-                         B: {group:?}",
-                        group.transient()
+                        "{} at {}: owners {:?}, cache {} B",
+                        run.name, point.name, point.owned, point.cache
                     )
+                },
+            );
+        }
+    }
+    // Bounded where the cache was full before each group (the combined run, the maximum
+    // coordinator workload); alone, a group's transient is mostly the cache filling from its
+    // reads. Each category against its own line (owner decision on PR #728), and the aggregate
+    // against the three lines together.
+    for (label, groups) in [("all five", &groups_combined)] {
+        for (kind, group) in groups.each() {
+            let categories = &group.categories;
+            let transient = group.transient();
+            check(
+                &mut failed,
+                categories.pages <= DIRTY_PLAN_BYTES as isize,
+                || {
+                    format!("group {label}, {kind}: page buffers {} B over the dirty plan {DIRTY_PLAN_BYTES} B: {group:?}", categories.pages)
+                },
+            );
+            check(
+                &mut failed,
+                categories.payload <= group.held as isize
+                    && group.held <= SERVICE_HELD_PAYLOAD_BYTES,
+                || {
+                    format!("group {label}, {kind}: payload {} B at the peak, {} B held, line {SERVICE_HELD_PAYLOAD_BYTES} B: {group:?}", categories.payload, group.held)
+                },
+            );
+            check(
+                &mut failed,
+                categories.working_checked(transient) <= TRANSACTION_WORKING_BYTES as isize,
+                || {
+                    format!("group {label}, {kind}: working memory {} B ({} B by difference) over {TRANSACTION_WORKING_BYTES} B: {group:?}", categories.working, categories.working_by_difference(transient))
+                },
+            );
+            check(
+                &mut failed,
+                transient <= GROUP_TRANSIENT_BOUND_BYTES,
+                || {
+                    format!("group {label}, {kind}: transient {transient} B over the bound {GROUP_TRANSIENT_BOUND_BYTES} B: {group:?}")
                 },
             );
         }

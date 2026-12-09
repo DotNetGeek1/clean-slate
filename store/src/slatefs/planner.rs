@@ -690,7 +690,12 @@ impl<S: PageStore> PageStore for StagedStore<'_, S> {
         if !self.pages.contains_key(&page) && count(self.pages.len())? >= DIRTY_PLAN_PAGES {
             return Err(SlateError::TransactionTooLarge);
         }
-        self.pages.insert(page, buffer.to_vec());
+        #[cfg(feature = "test-hooks")]
+        let bytes =
+            super::alloc_purpose::during(super::alloc_purpose::DIRTY_PAGE, || buffer.to_vec());
+        #[cfg(not(feature = "test-hooks"))]
+        let bytes = buffer.to_vec();
+        self.pages.insert(page, bytes);
         Ok(())
     }
 }

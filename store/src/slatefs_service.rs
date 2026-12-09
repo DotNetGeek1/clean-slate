@@ -140,28 +140,26 @@ pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
 pub const ENDS_PER_STEP: usize = 4;
-/// What a committing transaction needs beyond its dirty pages and its held payload, a line of
-/// [`memory_budget`] of its own (owner decision 2, 2026-12-09, #719: initially 128 KiB).
+/// A committing transaction's working memory, a line of [`memory_budget`] of its own and a
+/// standalone allowance (owner decisions of 2026-12-09, #719: added at 128 KiB, then made
+/// 192 KiB and standalone on PR #728, the extra 64 KiB taken from the remainder).
 ///
-/// It covers a transaction's working memory while it is queued, planned and committed, other
-/// than page bytes and payload bytes: the queued operations (608 B each), the ordered maps of
-/// page numbers (the free-tree rebuild's records, the planner's page sets), the dirty page
-/// map's own nodes, vector buffers (the service allocator has no `realloc`, so a growing
-/// vector is briefly held twice) and small allocations.
+/// It covers, on its own, everything a transaction holds at its peak other than its dirty
+/// page buffers and its write payload: the queued operations, the ordered maps of page
+/// numbers (the free-tree rebuild's records, the planner's page sets), the dirty page map's
+/// own nodes, vector buffers (the service allocator has no `realloc`, so a growing vector is
+/// briefly held twice) and small allocations. It does not rely on unused dirty-plan capacity.
 ///
-/// It is not part of the dirty plan or the held payload, and stands for exactly what the
-/// stress test measures beyond them: a transaction's peak transient less the whole
-/// `dirty_plan` line ([`DIRTY_PLAN_BYTES`], filled or not) and less `held_payload`. So no
-/// byte is counted twice: page buffers are the dirty plan's, the write data the held
-/// payload's. Sized for the maximum coordinator workload: the joint 64-member group (64
-/// payload pages, 317 pages newly held) needed 1,485,447 B with the cache full, 109,191 B
-/// above the dirty plan and held payload (1,376,256 B). Its non-page, non-payload memory at
-/// the peak was larger, about 153 KB, while its page buffers stayed 10 pages under the dirty
-/// plan's 320: the line holds only together with the dirty plan's own bound (the breakdown is
-/// in `docs/SLATEFS-CORE.md`, the #719 decisions entry). The largest request the service
-/// itself accepts needs far less (one operation a transaction; the service-reachable workload
-/// of `slatefs_service_memory_stress.rs`).
-pub const TRANSACTION_WORKING_BYTES: usize = 128 * 1024;
+/// No byte is counted twice: the dirty page buffers are the `dirty_plan` line's
+/// ([`DIRTY_PLAN_BYTES`]) and the write data the `held_payload` line's; the stress test
+/// measures each of the three apart, by the owner of each heap block (the engine marks its
+/// dirty page and cache frame allocations under `test-hooks`; the test marks the payload it
+/// builds), and checks each against its own line. Sized for the maximum coordinator
+/// workload: the joint 64-member group (64 payload pages, 317 pages newly held), whose
+/// working memory at its peak is about 153 KB. The largest request the service itself
+/// accepts needs far less (one operation a transaction; the service-reachable workload of
+/// `slatefs_service_memory_stress.rs`).
+pub const TRANSACTION_WORKING_BYTES: usize = 192 * 1024;
 /// The least of the heap that must stay untouched above the service's high-water mark: the
 /// headroom gate (owner decision 1, 2026-12-09, #719: 1 MiB, adopted subject to production
 /// QEMU validation). The host stress test applies it now; the QEMU gate of the wiring slice
@@ -1651,7 +1649,7 @@ mod tests {
     fn transaction_working_memory_is_its_own_line_out_of_the_remainder() {
         let budget = memory_budget(SERVICE_CACHE_BYTES, SERVICE_HELD_PAYLOAD_BYTES).unwrap();
         assert_eq!(budget.transaction_working, TRANSACTION_WORKING_BYTES);
-        assert_eq!(TRANSACTION_WORKING_BYTES, 128 * 1024);
+        assert_eq!(TRANSACTION_WORKING_BYTES, 192 * 1024);
         assert_eq!(
             [
                 budget.cache,
@@ -1667,7 +1665,8 @@ mod tests {
             .sum::<usize>(),
             SERVICE_HEAP_BYTES
         );
-        // The other lines are as before #719's decision; the remainder is 128 KiB smaller.
+        // The other lines are as before #719's decision; the remainder is 192 KiB smaller, and
+        // the line plus the remainder are what the remainder was.
         assert_eq!(budget.heap, 8 * 1024 * 1024);
         assert_eq!(budget.cache, 4_194_304);
         assert_eq!(budget.dirty_plan, 1_310_720);
@@ -1675,7 +1674,8 @@ mod tests {
         assert_eq!(budget.cache_index, 163_840);
         assert_eq!(budget.ipc, 197_224);
         assert_eq!(budget.session_tables, 262_144);
-        assert_eq!(budget.remainder, 2_194_840 - TRANSACTION_WORKING_BYTES);
+        assert_eq!(budget.remainder, 1_998_232);
+        assert_eq!(budget.remainder + budget.transaction_working, 2_194_840);
         // The headroom floor fits in what no named line claims.
         assert!(HEADROOM_FLOOR_BYTES <= budget.remainder);
     }
