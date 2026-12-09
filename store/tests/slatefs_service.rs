@@ -2550,9 +2550,12 @@ fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
     let refused = create(&mut service, 5000, 1, &fixture.home, b"a");
     assert_eq!(refused.status(), V2Status::NoSpace);
     assert_eq!(refused.completion.generation, 0);
+    // Changed by the owner's decision on #725 (2026-12-09, the reader table): a read from a
+    // new session is no longer refused because 1,024 writers are bound; it is answered (the
+    // name is absent) and binds 5000 as a reader.
     assert_eq!(
         lookup(&mut service, 5000, &fixture.home, b"a").status(),
-        V2Status::NoSpace
+        V2Status::NotFound
     );
     let read = V2Header {
         input_len: 1,
@@ -2562,22 +2565,23 @@ fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
         call_with(&mut service, unauthorised(5000), read, b"a").status(),
         V2Status::NotFound
     );
-    assert_eq!(service.holder_bindings(), MAX_SESSIONS);
+    // Changed by the owner's decision on #725, as above: the writers are counted on their own.
+    assert_eq!(service.writer_bindings(), MAX_SESSIONS);
+    assert_eq!(service.reader_bindings(), 1);
     assert_eq!(
         create(&mut service, 1, 1, &fixture.home, b"a").status(),
         V2Status::Ok
     );
 }
 
-/// #725, the reader half, pinned as it stands after step 1 until the reader table lands. The
-/// owner decided on 2026-12-09 (option B): readers are bound in a bounded table of their own
-/// that does not count against `MAX_SESSIONS`, built after #731 (which owns the budget line and
-/// the stress-test measurement it needs); this test flips then. Until then an authorised
-/// read-only session takes a holder slot, though no admission slot, until it ends: with
-/// `MAX_SESSIONS` of them bound, a writer's first request is `NoSpace`; one reader's end frees
-/// a slot for it.
+/// #725, the reader half. Flipped by the owner's decision on #725 (2026-12-09, a separate
+/// bounded reader table): until then this test pinned that `MAX_SESSIONS` open authorised
+/// read-only sessions refused a writer's first request (`NoSpace`). Now readers are bound in a
+/// table of their own that does not count against the `MAX_SESSIONS` writers: with 1,024
+/// readers bound a writer is admitted, and a 1,025th new reader is `NoSpace` while writers are
+/// still admitted.
 #[test]
-fn n725_open_authorised_readers_still_take_holder_slots() {
+fn n725_open_authorised_readers_take_no_writer_slots() {
     let fixture = provision();
     let mut service = start(&fixture, None);
     for session in 1..=MAX_SESSIONS as u64 {
@@ -2586,16 +2590,607 @@ fn n725_open_authorised_readers_still_take_holder_slots() {
             V2Status::NotFound
         );
     }
-    assert_eq!(service.holder_bindings(), MAX_SESSIONS);
+    assert_eq!(service.reader_bindings(), MAX_SESSIONS);
+    assert_eq!(service.writer_bindings(), 0);
     assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
-    assert_eq!(
-        create(&mut service, 5000, 1, &fixture.home, b"a").status(),
-        V2Status::NoSpace
-    );
-    service.session_ended(41, 1);
-    assert_eq!(service.take_acknowledgeable().len(), 1);
     assert_eq!(
         create(&mut service, 5000, 1, &fixture.home, b"a").status(),
         V2Status::Ok
     );
+    let refused = lookup(&mut service, 5001, &fixture.home, b"a");
+    assert_eq!(refused.status(), V2Status::NoSpace);
+    assert_eq!(refused.completion.generation, 0);
+    assert_eq!(service.bindings_of(5001), (None, None));
+    assert_eq!(
+        create(&mut service, 5002, 1, &fixture.home, b"b").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.reader_bindings(), MAX_SESSIONS);
+    assert_eq!(service.writer_bindings(), 2);
+}
+
+// --- #725, the reader table ------------------------------------------------------------------
+
+/// The requests a second holder is refused for: a read, a mutation and a `COMMIT`.
+fn n725r_requests(fixture: &Fixture) -> [(V2Header, &'static [u8]); 3] {
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    let mutation = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 1, &fixture.home)
+    };
+    [
+        (read, b"a"),
+        (mutation, b"s"),
+        (V2Header::new(V2Op::Commit), b""),
+    ]
+}
+
+/// Holder 999 presents `session`, through `CAP` and through a capability that reaches nothing:
+/// every request is `Invalid`, generation 0, and the binding is unchanged.
+fn n725r_strangers_refused(service: &mut Service, fixture: &Fixture, session: u64) {
+    let before = service.bindings_of(session);
+    for attested in [
+        stranger(session),
+        Attested {
+            capability: NOWHERE,
+            ..stranger(session)
+        },
+    ] {
+        for (header, input) in n725r_requests(fixture) {
+            let reply = call_with(service, attested, header, input);
+            assert_eq!(
+                reply.status(),
+                V2Status::Invalid,
+                "{session} {:?}",
+                header.op
+            );
+            assert_eq!(reply.completion.generation, 0);
+        }
+    }
+    assert_eq!(service.bindings_of(session), before);
+}
+
+/// The tables' invariants over the session numbers `seen`: no number in both tables, the
+/// counts are the tables' entries, both within their caps, and every session the coordinator
+/// admitted is in the writer table (none in the reader table).
+fn n725r_check_tables(service: &Service, seen: &[u64]) {
+    use clean_slate_store::slatefs_service::MAX_READER_SESSIONS;
+    let (mut readers, mut writers) = (0, 0);
+    let coordinator = service.coordinator().unwrap();
+    for session in seen {
+        let (reader, writer) = service.bindings_of(*session);
+        assert!(
+            reader.is_none() || writer.is_none(),
+            "{session} is in both tables"
+        );
+        readers += usize::from(reader.is_some());
+        writers += usize::from(writer.is_some());
+        if coordinator.is_admitted(&SessionId::new(service.boot_epoch(), *session)) {
+            assert!(writer.is_some(), "{session} admitted but not a writer");
+        }
+    }
+    assert_eq!(service.reader_bindings(), readers);
+    assert_eq!(service.writer_bindings(), writers);
+    assert_eq!(service.holder_bindings(), readers + writers);
+    assert!(readers <= MAX_READER_SESSIONS);
+    assert!(writers <= MAX_SESSIONS);
+}
+
+/// #725: both tables at their caps at once. 1,024 readers and then 1,024 writers are all
+/// served; a new reader and a new writer are then `NoSpace` (the reader for a read and a
+/// `COMMIT`); an existing reader still reads and an existing writer still writes.
+#[test]
+fn n725r_1024_readers_and_1024_writers_fill_both_tables() {
+    use clean_slate_store::slatefs_service::MAX_READER_SESSIONS;
+    assert_eq!(MAX_READER_SESSIONS, MAX_SESSIONS);
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=MAX_READER_SESSIONS as u64 {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"none").status(),
+            V2Status::NotFound
+        );
+    }
+    // One writer makes a file; the rest are admitted by a mutation refused before its commit.
+    assert_eq!(
+        create(&mut service, 2001, 1, &fixture.home, b"w").status(),
+        V2Status::Ok
+    );
+    for session in 2002..2001 + MAX_SESSIONS as u64 {
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.outside, b"x").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(service.reader_bindings(), MAX_READER_SESSIONS);
+    assert_eq!(service.writer_bindings(), MAX_SESSIONS);
+    let reader = lookup(&mut service, 9000, &fixture.home, b"w");
+    assert_eq!(reader.status(), V2Status::NoSpace);
+    assert_eq!(reader.completion.generation, 0);
+    assert_eq!(
+        call(&mut service, 9000, V2Header::new(V2Op::Commit), &[]).status(),
+        V2Status::NoSpace
+    );
+    let writer = create(&mut service, 9001, 1, &fixture.home, b"y");
+    assert_eq!(writer.status(), V2Status::NoSpace);
+    assert_eq!(writer.completion.generation, 0);
+    assert_eq!(service.bindings_of(9000), (None, None));
+    assert_eq!(service.bindings_of(9001), (None, None));
+    assert_eq!(
+        lookup(&mut service, 1, &fixture.home, b"w").status(),
+        V2Status::Ok
+    );
+    assert_eq!(
+        create(&mut service, 2001, 2, &fixture.home, b"w2").status(),
+        V2Status::Ok
+    );
+    let seen: Vec<u64> = (1..=MAX_SESSIONS as u64)
+        .chain(2001..2001 + MAX_SESSIONS as u64)
+        .chain([9000, 9001])
+        .collect();
+    n725r_check_tables(&service, &seen);
+}
+
+/// #725: a session whose first request is a mutation goes straight to the writer table and is
+/// never in the reader table, whether the mutation is served or refused after binding; its
+/// later reads leave it there.
+#[test]
+fn n725r_a_session_whose_first_request_is_a_mutation_is_never_a_reader() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.bindings_of(7), (None, Some(47)));
+    assert_eq!(
+        create(&mut service, 8, 1, &fixture.outside, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.bindings_of(8), (None, Some(48)));
+    for session in [7, 8] {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"a").status(),
+            V2Status::Ok
+        );
+        assert_eq!(
+            call(&mut service, session, V2Header::new(V2Op::Commit), &[]).status(),
+            V2Status::Ok
+        );
+    }
+    assert_eq!(service.reader_bindings(), 0);
+    assert_eq!(service.writer_bindings(), 2);
+    n725r_check_tables(&service, &[7, 8]);
+}
+
+/// #725: a reader's first mutation moves it: in exactly one table before and after, one entry
+/// leaving the reader table and one entering the writer table. Its later reads keep it a
+/// writer.
+#[test]
+fn n725r_a_readers_first_mutation_moves_it_to_the_writer_table() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        call(&mut service, 7, V2Header::new(V2Op::Commit), &[]).status(),
+        V2Status::Ok
+    );
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.bindings_of(7), (Some(47), None));
+    assert_eq!(
+        (service.reader_bindings(), service.writer_bindings()),
+        (1, 0)
+    );
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.bindings_of(7), (None, Some(47)));
+    assert_eq!(
+        (service.reader_bindings(), service.writer_bindings()),
+        (0, 1)
+    );
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.bindings_of(7), (None, Some(47)));
+    n725r_check_tables(&service, &[7]);
+}
+
+/// #725: with the writer table full, a reader's mutation is `NoSpace` (generation 0, nothing
+/// made, nothing admitted) and the session stays a bound reader: its reads are served and a
+/// stranger is still `Invalid`. Once a writer's end frees a slot, the same mutation moves it.
+#[test]
+fn n725r_with_the_writer_table_full_a_readers_mutation_is_no_space_and_it_stays_a_reader() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    for session in 1..=MAX_SESSIONS as u64 {
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.outside, b"x").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(service.writer_bindings(), MAX_SESSIONS);
+    let refused = create(&mut service, 5000, 1, &fixture.home, b"r");
+    assert_eq!(refused.status(), V2Status::NoSpace);
+    assert_eq!(refused.completion.generation, 0);
+    assert_eq!(service.bindings_of(5000), (Some(5040), None));
+    assert!(!service
+        .coordinator()
+        .unwrap()
+        .is_admitted(&SessionId::new(service.boot_epoch(), 5000)));
+    // A bound writer makes `a`; the reader reads it; `r` was never made.
+    assert_eq!(
+        create(&mut service, 1, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"r").status(),
+        V2Status::NotFound
+    );
+    n725r_strangers_refused(&mut service, &fixture, 5000);
+    // A writer with no record ends: its slot is free at once, and the mutation moves 5000.
+    service.session_ended(42, 2);
+    assert_eq!(service.take_acknowledgeable().len(), 1);
+    assert_eq!(
+        create(&mut service, 5000, 1, &fixture.home, b"r").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.bindings_of(5000), (None, Some(5040)));
+    let seen: Vec<u64> = (1..=MAX_SESSIONS as u64).chain([5000]).collect();
+    n725r_check_tables(&service, &seen);
+}
+
+/// #725, design point 3, pinned: a reader moves to the writer table where a new session's first
+/// mutation is bound, after the refusals and the scope and before the coordinator is asked.
+/// So a reader's mutation refused afterwards (out of scope, an invalid name, a sequence gap
+/// the coordinator refuses) still moves it and holds a writer slot, exactly as a new session's
+/// refused first mutation does; a mutation refused before binding (its capability reaches
+/// nothing) leaves it a reader.
+#[test]
+fn n725r_a_readers_mutation_refused_after_binding_still_moves_it() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in [7, 8, 9, 10] {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"a").status(),
+            V2Status::NotFound
+        );
+    }
+    // Refused before binding: the capability reaches nothing.
+    let mutation = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 1, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, unauthorised(7), mutation, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.bindings_of(7), (Some(47), None));
+    // Out of scope.
+    assert_eq!(
+        create(&mut service, 8, 1, &fixture.outside, b"a").status(),
+        V2Status::NotFound
+    );
+    // An invalid name.
+    assert_eq!(
+        create(&mut service, 9, 1, &fixture.home, b"a/b").status(),
+        V2Status::Invalid
+    );
+    // A sequence gap: the coordinator refuses it.
+    let gap = create(&mut service, 10, 5, &fixture.home, b"a");
+    assert_eq!(gap.status(), V2Status::Invalid);
+    for session in [8, 9, 10] {
+        assert_eq!(
+            service.bindings_of(session),
+            (None, Some(40 + session)),
+            "{session}"
+        );
+    }
+    assert_eq!(
+        (service.reader_bindings(), service.writer_bindings()),
+        (1, 3)
+    );
+    n725r_check_tables(&service, &[7, 8, 9, 10]);
+}
+
+/// #725: a second holder presenting a reader's number, or a promoted session's, is `Invalid` for
+/// a read, a mutation and a `COMMIT`, through a valid capability and through one that reaches
+/// nothing; and so after a reopen, which keeps both tables.
+#[test]
+fn n725r_a_second_holder_of_a_reader_or_a_promoted_session_is_refused_invalid() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(
+        lookup(&mut service, 8, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    let file = handle(&create(&mut service, 8, 1, &fixture.home, b"f"));
+    assert_eq!(service.bindings_of(7), (Some(47), None));
+    assert_eq!(service.bindings_of(8), (None, Some(48)));
+    for session in [7, 8] {
+        n725r_strangers_refused(&mut service, &fixture, session);
+    }
+    fail_first_copy_flush(&fixture.device);
+    assert_eq!(
+        write_at(&mut service, 8, 2, file, 0, b"x").status(),
+        V2Status::UnknownOutcome
+    );
+    assert!(service.take_notices().contains(&Notice::Reopened));
+    assert_eq!(service.bindings_of(7), (Some(47), None));
+    assert_eq!(service.bindings_of(8), (None, Some(48)));
+    for session in [7, 8] {
+        n725r_strangers_refused(&mut service, &fixture, session);
+    }
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"s").status(),
+        V2Status::NotFound,
+        "no stranger made anything"
+    );
+    n725r_check_tables(&service, &[7, 8]);
+}
+
+/// #725, the #732 window closed for authorised readers: a number in the reader table cannot be
+/// claimed by another holder's mutation (`Invalid`, nothing made, the binding unchanged); the
+/// reader's own mutation then moves it.
+#[test]
+fn n725r_a_readers_number_cannot_be_claimed_by_another_holders_mutation() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"x").status(),
+        V2Status::NotFound
+    );
+    let mutation = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 1, &fixture.home)
+    };
+    let claimed = call_with(&mut service, stranger(7), mutation, b"x");
+    assert_eq!(claimed.status(), V2Status::Invalid);
+    assert_eq!(claimed.completion.generation, 0);
+    assert_eq!(service.bindings_of(7), (Some(47), None));
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"x").status(),
+        V2Status::NotFound,
+        "the stranger made nothing"
+    );
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"x").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.bindings_of(7), (None, Some(47)));
+    n725r_check_tables(&service, &[7]);
+}
+
+/// #725: a reader's end frees its reader slot at once (a new reader is then admitted to a table
+/// that was full) and is acknowledged at once, like a never-admitted session's.
+#[test]
+fn n725r_a_readers_end_frees_its_reader_slot() {
+    use clean_slate_store::slatefs_service::MAX_READER_SESSIONS;
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=MAX_READER_SESSIONS as u64 {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"none").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"none").status(),
+        V2Status::NoSpace
+    );
+    service.session_ended(41, 1);
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 41,
+            session: 1
+        }]
+    );
+    assert_eq!(service.bindings_of(1), (None, None));
+    assert_eq!(service.reader_bindings(), MAX_READER_SESSIONS - 1);
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.reader_bindings(), MAX_READER_SESSIONS);
+    let seen: Vec<u64> = (1..=MAX_READER_SESSIONS as u64).chain([5000]).collect();
+    n725r_check_tables(&service, &seen);
+}
+
+/// #725: the other ends behave as before. A promoted session's end waits for its record's
+/// retirement, then frees its writer slot; a never-bound session's and one bound by nothing
+/// (its only request reached nothing) are acknowledged at once; afterwards both tables are
+/// empty.
+#[test]
+fn n725r_ends_of_promoted_and_never_bound_sessions_are_unchanged() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(
+        create(&mut service, 7, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, unauthorised(10), read, b"a").status(),
+        V2Status::NotFound
+    );
+    for session in [9, 10] {
+        service.session_ended(40 + session, session);
+        assert_eq!(
+            service.take_acknowledgeable(),
+            vec![SessionEnd {
+                holder: 40 + session,
+                session
+            }]
+        );
+    }
+    service.session_ended(47, 7);
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![],
+        "record still waiting"
+    );
+    assert_eq!(service.bindings_of(7), (None, Some(47)));
+    while service.idle() {}
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 47,
+            session: 7
+        }]
+    );
+    assert_eq!(service.holder_bindings(), 0);
+    assert_eq!(service.ended_sessions(), (0, 0));
+    n725r_check_tables(&service, &[7, 9, 10]);
+}
+
+/// #725: an unauthorised request binds nothing in either table, and a reader's own mutation
+/// through a capability that reaches nothing does not move it.
+#[test]
+fn n725r_unauthorised_requests_bind_nothing_in_either_table() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for (header, input) in n725r_requests(&fixture) {
+        assert_eq!(
+            call_with(&mut service, unauthorised(7), header, input).status(),
+            V2Status::NotFound,
+            "{:?}",
+            header.op
+        );
+        assert_eq!(service.bindings_of(7), (None, None));
+    }
+    assert_eq!(
+        lookup(&mut service, 8, &fixture.home, b"a").status(),
+        V2Status::NotFound
+    );
+    for (header, input) in n725r_requests(&fixture) {
+        assert_eq!(
+            call_with(&mut service, unauthorised(8), header, input).status(),
+            V2Status::NotFound
+        );
+        assert_eq!(service.bindings_of(8), (Some(48), None));
+    }
+    assert_eq!(service.holder_bindings(), 1);
+    n725r_check_tables(&service, &[7, 8]);
+}
+
+/// #725: a deterministic random sequence of reads, `COMMIT`s, mutations (served and refused),
+/// unauthorised requests, strangers' requests and ends from many sessions; after every step the
+/// tables' invariants hold, and a request from a holder other than the bound one is `Invalid`.
+#[test]
+fn n725r_the_tables_stay_consistent_under_a_random_sequence() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let mut state: u64 = 0x725_725_725;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    // Live session numbers; an ended number is replaced by a fresh one, never reused.
+    let mut live: Vec<u64> = (1..=24).collect();
+    let mut fresh = 25;
+    let mut seen: Vec<u64> = live.clone();
+    let mut sequences: BTreeMap<u64, u64> = BTreeMap::new();
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    for step in 0..1500u64 {
+        let slot = (next() % live.len() as u64) as usize;
+        let session = live[slot];
+        let bound = {
+            let (reader, writer) = service.bindings_of(session);
+            reader.or(writer)
+        };
+        let choice = next() % 8;
+        let holder_is_stranger = next() % 5 == 0;
+        let who = if holder_is_stranger {
+            stranger(session)
+        } else {
+            attested(session)
+        };
+        let status = match choice {
+            0 | 1 => call_with(&mut service, who, read, b"a").status(),
+            2 => call_with(&mut service, who, V2Header::new(V2Op::Commit), &[]).status(),
+            3 => {
+                let sequence = sequences.get(&session).copied().unwrap_or(0) + 1;
+                let name = format!("n{step}");
+                let header = V2Header {
+                    input_len: name.len() as u64,
+                    ..child(V2Op::CreateFile, sequence, &fixture.home)
+                };
+                let status = call_with(&mut service, who, header, name.as_bytes()).status();
+                if status == V2Status::Ok {
+                    sequences.insert(session, sequence);
+                }
+                status
+            }
+            4 => {
+                let header = V2Header {
+                    input_len: 1,
+                    ..child(V2Op::CreateFile, 1, &fixture.outside)
+                };
+                call_with(&mut service, who, header, b"x").status()
+            }
+            5 => call_with(
+                &mut service,
+                Attested {
+                    capability: NOWHERE,
+                    ..who
+                },
+                read,
+                b"a",
+            )
+            .status(),
+            _ => {
+                service.session_ended(40 + session, session);
+                while service.idle() {}
+                service.take_acknowledgeable();
+                if service.bindings_of(session) == (None, None) && service.ended_sessions().0 == 0 {
+                    live[slot] = fresh;
+                    seen.push(fresh);
+                    fresh += 1;
+                }
+                n725r_check_tables(&service, &seen);
+                continue;
+            }
+        };
+        if let Some(holder) = bound {
+            if holder != who.holder {
+                assert_eq!(status, V2Status::Invalid, "step {step}: {session}");
+            }
+        }
+        n725r_check_tables(&service, &seen);
+    }
+    assert!(fresh > 25, "the sequence ended sessions");
 }

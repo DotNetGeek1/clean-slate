@@ -34,16 +34,21 @@
 //! kernel-written part of the frame, never from the client's header) give the session, the
 //! holder and the capability; a session number is bound to the holder of its first
 //! authorised request (#725: the scope is resolved first, so a request whose capability
-//! reaches nothing binds nothing).
+//! reaches nothing binds nothing). A session is bound in one of two tables (#725, owner
+//! decision 2026-12-09): the writer table (`MAX_SESSIONS`) once a mutation of it has passed
+//! the refusals and the scope, the reader table ([`MAX_READER_SESSIONS`]) while its authorised
+//! requests have been reads and `COMMIT`s only; a reader moves to the writer table at its first
+//! such mutation. A number is in at most one of them, and a number bound in either to another
+//! holder is refused.
 //! Once the volume has failed closed (an inconsistent orphan state, found by cleanup or, for a
 //! record already there, when the coordinator opens), every client request, reads included,
 //! answers `Corrupt` (owner ruling 2026-12-08), from the first request on. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
 //! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
 //! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
 //! names a fixed launch ID or maps one by name. Reads take no admission slot in the
-//! coordinator, but an authorised read binds its session and so takes one of the
-//! `MAX_SESSIONS` holder slots until the session ends (until the reader table decided on
-//! #725 lands, after #731): an admitted
+//! coordinator and no writer slot: an authorised read binds its session in the reader table
+//! (one of [`MAX_READER_SESSIONS`]) until the session ends or makes a mutation, so readers can
+//! refuse a new reader (`NoSpace`) but never a writer: an admitted
 //! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
 //! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
 //! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
@@ -89,7 +94,8 @@
 //! one kernel boot retires the previous boot's outcome records one boot early.
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
-//! constants, the session tables at `MAX_SESSIONS` and a transaction's working memory
+//! constants, the session tables at `MAX_SESSIONS` (the reader table at
+//! [`MAX_READER_SESSIONS`] within that line, by measurement) and a transaction's working memory
 //! ([`TRANSACTION_WORKING_BYTES`]) included. An ended session is kept only
 //! until its outcome record is retired, so nothing grows with the sessions ended in a boot;
 //! and since #718 nothing grows with the outcome records of earlier boots, which stay on the
@@ -149,7 +155,9 @@ pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
 /// awaiting retirement (16), sorted vectors; this module's holder binding (16), ended map
 /// (16), queued end (16) and acknowledgeable end (16), with ordered-map node overhead. Each
 /// holds at most `MAX_SESSIONS` entries through this module, whose sessions are all of the
-/// current boot. That is true of the durable set only since #718 (corrected then): before, it
+/// current boot. It does not cover the reader table (#725, [`MAX_READER_SESSIONS`] entries of
+/// 16 bytes, measured at about 35 bytes each with node overhead): that table is covered by
+/// the `session_tables` line as a whole, by measurement (see [`MemoryBudget::session_tables`]). That is true of the durable set only since #718 (corrected then): before, it
 /// held every outcome record on the volume, the previous boot's and every unretired older
 /// boot's included; now it holds this boot's recorded sessions only and older records stay
 /// on the volume. (The engine's own bound on the ended set is twice `MAX_SESSIONS`: ends of
@@ -161,6 +169,13 @@ pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
 pub const ENDS_PER_STEP: usize = 4;
+/// The most sessions bound in the reader table at once (#725, owner decision 2026-12-09):
+/// sessions whose authorised requests so far were reads and `COMMIT`s only. Its own bound, not
+/// counted against the `MAX_SESSIONS` writers: at most 1,024 readers plus 1,024 writers. Kernel
+/// sessions are process instances, and the process registry is far smaller than either. A
+/// full reader table refuses a new reader (`NoSpace`), never a mutation: a session whose first
+/// authorised request is a mutation is bound in the writer table directly.
+pub const MAX_READER_SESSIONS: usize = MAX_SESSIONS;
 /// A committing transaction's working memory, a line of [`memory_budget`] of its own and a
 /// standalone allowance (owner decisions of 2026-12-09, #719: added at 128 KiB, then made
 /// 192 KiB and standalone on PR #728, the extra 64 KiB taken from the remainder).
@@ -236,7 +251,11 @@ pub struct MemoryBudget {
     /// The request frame, the kernel's staging copy of a request's input and the buffer the
     /// completion and its output are built in.
     pub ipc: usize,
-    /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
+    /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each). Since
+    /// #725 it also covers the reader table at [`MAX_READER_SESSIONS`], by measurement rather
+    /// than by the per-session bound: the stress test (`slatefs_service_memory_stress.rs`)
+    /// asserts that the session structures at 1,024 recorded sessions plus a full reader table
+    /// stay within this line with at least 16 KiB to spare.
     pub session_tables: usize,
     /// [`TRANSACTION_WORKING_BYTES`]: what a committing transaction holds beyond its dirty
     /// pages and its held payload; for the service as configured it covers the highest of the
@@ -767,10 +786,16 @@ pub struct SlateService<D, R> {
     pending_ends: VecDeque<(u64, u64)>,
     /// Ends complete and not yet taken for acknowledgement.
     acknowledgeable: Vec<SessionEnd>,
-    /// The holder of each session number's first authorised request (a request whose
-    /// capability reaches nothing binds nothing), until its end completes; at most
-    /// `MAX_SESSIONS`.
+    /// The writer table: the holder of each session number's first authorised request (a
+    /// request whose capability reaches nothing binds nothing) for sessions of which a
+    /// mutation has passed the refusals and the scope (#725), until its end completes; at most
+    /// `MAX_SESSIONS`. Every session the coordinator admits through this module is here.
     holders: BTreeMap<u64, u64>,
+    /// The reader table (#725): the same binding for sessions whose authorised requests so far
+    /// were reads and `COMMIT`s only, until the session ends or moves to `holders` at its first
+    /// mutation; at most [`MAX_READER_SESSIONS`]. Invariants: a session number is in at most
+    /// one of `readers` and `holders`; no number here is admitted by the coordinator.
+    readers: BTreeMap<u64, u64>,
     /// One housekeeping try armed by a client commit or a timer tick.
     armed: bool,
     /// Requests served since the last housekeeping step.
@@ -795,6 +820,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             pending_ends: VecDeque::new(),
             acknowledgeable: Vec::new(),
             holders: BTreeMap::new(),
+            readers: BTreeMap::new(),
             armed: false,
             served_since_housekeeping: 0,
             notices: Vec::new(),
@@ -937,9 +963,28 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         (self.ended.len(), self.pending_ends.len())
     }
 
-    /// Holder bindings kept.
+    /// Holder bindings kept, in both tables (readers and writers).
     pub fn holder_bindings(&self) -> usize {
+        self.holders.len() + self.readers.len()
+    }
+
+    /// Bindings in the reader table (#725), at most [`MAX_READER_SESSIONS`].
+    pub fn reader_bindings(&self) -> usize {
+        self.readers.len()
+    }
+
+    /// Bindings in the writer table (#725), at most `MAX_SESSIONS`.
+    pub fn writer_bindings(&self) -> usize {
         self.holders.len()
+    }
+
+    /// Session number `session`'s holder in the reader table and in the writer table (#725;
+    /// for tests and inspection: at most one of the two is ever `Some`).
+    pub fn bindings_of(&self, session: u64) -> (Option<u64>, Option<u64>) {
+        (
+            self.readers.get(&session).copied(),
+            self.holders.get(&session).copied(),
+        )
     }
 
     /// The ends that are complete since the last call, for the service to acknowledge to the
@@ -1155,10 +1200,12 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                     progressed = true;
                 }
                 // Never admitted here and holding no record (or, re-presented after a reopen,
-                // its record already removed): nothing to end.
+                // its record already removed): nothing to end. A reader's end lands here and
+                // frees its reader slot; the binding goes from whichever table holds it.
                 Err(ObjectError::InvalidName) => {
                     self.ended.remove(&session);
                     self.holders.remove(&session);
+                    self.readers.remove(&session);
                     self.acknowledgeable.push(SessionEnd { holder, session });
                     progressed = true;
                 }
@@ -1208,7 +1255,10 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         for id in released {
             let session = id.kernel_session();
             if let Some(holder) = self.ended.remove(&session) {
+                // An admitted session is a writer; the reader table is cleared too so that no
+                // path can leave a binding behind.
                 self.holders.remove(&session);
+                self.readers.remove(&session);
                 self.acknowledgeable.push(SessionEnd { holder, session });
             }
         }
@@ -1221,8 +1271,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// coordinator's operations are gone and the service runs none of them again; a client's
     /// identical re-send is what finds out (its recorded outcome, or one run if it was not
     /// durable). The resumed coordinator has forgotten which sessions ended, so every ended
-    /// session still waiting for retirement is presented again; holder bindings stay (kernel
-    /// session numbers do not change when the coordinator reopens).
+    /// session still waiting for retirement is presented again; holder bindings stay, in both
+    /// the writer and the reader table (kernel session numbers do not change when the
+    /// coordinator reopens).
     fn reopen(&mut self) {
         let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
             return;
@@ -1289,18 +1340,20 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         }
         // The session is the kernel's; an ended one is not presented again while its record
         // waits, and a number bound to another holder (its first authorised request's, bound
-        // below once the scope resolves) is refused.
+        // below once the scope resolves) is refused, whichever table binds it (#725: the
+        // writer table, else the reader table; a number is in at most one).
         if attested.session == 0
             || self.ended.contains_key(&attested.session)
             || self
                 .holders
                 .get(&attested.session)
+                .or_else(|| self.readers.get(&attested.session))
                 .is_some_and(|holder| *holder != attested.holder)
         {
             return Err(Answer::status(V2Status::Invalid));
         }
         // The scope is resolved before the session is bound (#725): a request whose capability
-        // reaches nothing binds nothing and takes no holder slot.
+        // reaches nothing binds nothing and takes no slot in either table.
         let scope = self
             .scopes
             .scope(
@@ -1311,12 +1364,37 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             )
             .ok_or(Answer::status(V2Status::NotFound))?;
         // An authorised request of any kind (a read and a `COMMIT` included) binds its session
-        // to its holder and takes a holder slot, at most `MAX_SESSIONS`.
-        if !self.holders.contains_key(&attested.session) {
-            if self.holders.len() >= MAX_SESSIONS {
+        // to its holder (#725, owner decision 2026-12-09). A mutation binds it in the writer
+        // table, at most `MAX_SESSIONS`: a session's first mutation, whether the session is
+        // new or a reader, takes a writer slot here, before the coordinator is asked, so a
+        // mutation the coordinator or the operation then refuses still holds that slot until
+        // the session ends, as a new session's first mutation always has. A reader moves:
+        // with the writer table full it stays a bound reader and the mutation is `NoSpace`;
+        // otherwise its entry leaves the reader table and enters the writer table in this one
+        // step, so the number is never in neither or both. Reads and `COMMIT` bind a session
+        // that is in neither table in the reader table, at most `MAX_READER_SESSIONS`: a full
+        // reader table refuses a new reader (`NoSpace`), never a mutation or a bound session.
+        // The match on `header.op` below runs a mutation for exactly the ops not listed here.
+        let session_number = attested.session;
+        let mutation = !matches!(
+            header.op,
+            V2Op::Commit | V2Op::Lookup | V2Op::List | V2Op::ReadAt
+        );
+        if mutation {
+            if !self.holders.contains_key(&session_number) {
+                if self.holders.len() >= MAX_SESSIONS {
+                    return Err(Answer::status(V2Status::NoSpace));
+                }
+                self.readers.remove(&session_number);
+                self.holders.insert(session_number, attested.holder);
+            }
+        } else if !self.holders.contains_key(&session_number)
+            && !self.readers.contains_key(&session_number)
+        {
+            if self.readers.len() >= MAX_READER_SESSIONS {
                 return Err(Answer::status(V2Status::NoSpace));
             }
-            self.holders.insert(attested.session, attested.holder);
+            self.readers.insert(session_number, attested.holder);
         }
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
@@ -1329,8 +1407,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             V2Op::Commit => Ok((coordinator.volume().generation(), 0)),
             V2Op::Lookup | V2Op::List | V2Op::ReadAt => {
                 self.stats.reads = self.stats.reads.saturating_add(1);
-                // Reads take no admission slot in the coordinator (their session's holder
-                // binding is taken above). An admitted session reads as itself (its
+                // Reads take no admission slot in the coordinator and no writer slot (an
+                // unbound session takes a reader slot above). An admitted session reads as itself (its
                 // temporaries); any other reads plainly, which reaches no temporary.
                 let as_session = coordinator.is_admitted(&session).then_some(session);
                 read(
