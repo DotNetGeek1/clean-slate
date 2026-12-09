@@ -42,7 +42,8 @@
 //! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
 //! names a fixed launch ID or maps one by name. Reads take no admission slot in the
 //! coordinator, but an authorised read binds its session and so takes one of the
-//! `MAX_SESSIONS` holder slots until the session ends (the open half of #725): an admitted
+//! `MAX_SESSIONS` holder slots until the session ends (until the reader table decided on
+//! #725 lands, after #731): an admitted
 //! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
 //! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
 //! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
@@ -1263,7 +1264,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             _ => {}
         }
         // The session is the kernel's; an ended one is not presented again while its record
-        // waits, and a session number is bound to the holder of its first request.
+        // waits, and a number bound to another holder (its first authorised request's, bound
+        // below once the scope resolves) is refused.
         if attested.session == 0
             || self.ended.contains_key(&attested.session)
             || self

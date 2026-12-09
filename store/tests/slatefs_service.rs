@@ -2569,11 +2569,13 @@ fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
     );
 }
 
-/// #725, the open half, pinned as it stands after step 1 (the owner's decision is pending:
-/// option A binds no reader, option B binds readers in a table of their own; either flips this
-/// test). An authorised read-only session takes a holder slot, though no admission slot, until
-/// it ends: with `MAX_SESSIONS` of them bound, a writer's first request is `NoSpace`; one
-/// reader's end frees a slot for it.
+/// #725, the reader half, pinned as it stands after step 1 until the reader table lands. The
+/// owner decided on 2026-12-09 (option B): readers are bound in a bounded table of their own
+/// that does not count against `MAX_SESSIONS`, built after #731 (which owns the budget line and
+/// the stress-test measurement it needs); this test flips then. Until then an authorised
+/// read-only session takes a holder slot, though no admission slot, until it ends: with
+/// `MAX_SESSIONS` of them bound, a writer's first request is `NoSpace`; one reader's end frees
+/// a slot for it.
 #[test]
 fn n725_open_authorised_readers_still_take_holder_slots() {
     let fixture = provision();
