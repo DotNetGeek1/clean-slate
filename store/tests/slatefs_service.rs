@@ -2235,3 +2235,367 @@ fn a_refused_volume_can_be_inspected_and_scrubbed() {
     let report = inspection.check_namespace().unwrap();
     assert!(report.is_clean(), "{report:?}");
 }
+
+// --- #725: the holder slot is taken only after the scope resolves ----------------------------
+
+/// A capability the tests' resolver does not know: it reaches nothing.
+const NOWHERE: u64 = 0x5550_DEAD;
+
+/// What the kernel attests for kernel session `session` (its usual holder) through a
+/// capability that reaches nothing.
+fn unauthorised(session: u64) -> Attested {
+    Attested {
+        capability: NOWHERE,
+        ..attested(session)
+    }
+}
+
+/// Another holder presenting kernel session `session` through `CAP`.
+fn stranger(session: u64) -> Attested {
+    Attested {
+        holder: 999,
+        ..attested(session)
+    }
+}
+
+/// #725: requests whose capability reaches nothing (a read, a mutation and a `COMMIT` from
+/// each of more than `MAX_SESSIONS` sessions) are `NotFound` and bind nothing, so the holder
+/// table never fills and a writer is then admitted. The negative control (the old order,
+/// binding before the scope is resolved) fails this test.
+#[test]
+fn n725_requests_whose_capability_reaches_nothing_never_fill_the_holder_table() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let lookup_header = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    let create_header = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 1, &fixture.home)
+    };
+    for session in 1..=MAX_SESSIONS as u64 + 10 {
+        let attested = unauthorised(session);
+        for (header, input) in [
+            (lookup_header, &b"a"[..]),
+            (create_header, &b"a"[..]),
+            (V2Header::new(V2Op::Commit), &b""[..]),
+        ] {
+            let reply = call_with(&mut service, attested, header, input);
+            assert_eq!(
+                reply.status(),
+                V2Status::NotFound,
+                "{session} {:?}",
+                header.op
+            );
+            assert_eq!(reply.completion.generation, 0);
+        }
+    }
+    assert_eq!(service.holder_bindings(), 0);
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(
+        create(&mut service, 5000, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.holder_bindings(), 1);
+}
+
+/// #725: an authorised `COMMIT` binds its session like an authorised read (it is a request
+/// the holder was authorised for); only unauthorised requests stop binding. Were it not to
+/// bind, another holder's later request with the same number, refused today, would be served.
+#[test]
+fn n725_an_authorised_commit_binds_and_an_unauthorised_one_does_not() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let commit = V2Header::new(V2Op::Commit);
+    let unbound = call_with(&mut service, unauthorised(7), commit, &[]);
+    assert_eq!(unbound.status(), V2Status::NotFound);
+    assert_eq!(service.holder_bindings(), 0);
+    assert_eq!(call(&mut service, 7, commit, &[]).status(), V2Status::Ok);
+    assert_eq!(service.holder_bindings(), 1);
+    assert_eq!(
+        call_with(&mut service, stranger(7), commit, &[]).status(),
+        V2Status::Invalid
+    );
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+}
+
+/// #725: once a holder is admitted, its session number presented by another holder is
+/// `Invalid` for every kind of request, and so even through a capability that reaches nothing:
+/// the binding is checked before the scope.
+#[test]
+fn n725_a_second_holder_of_an_admitted_session_is_refused_invalid() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let file = handle(&create(&mut service, 7, 1, &fixture.home, b"a"));
+    assert!(service
+        .coordinator()
+        .unwrap()
+        .is_admitted(&SessionId::new(service.boot_epoch(), 7)));
+    let mutation = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 2, &fixture.home)
+    };
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    let read_file = V2Header {
+        object_id: file.0,
+        epoch: file.1,
+        input_len: 1,
+        ..V2Header::new(V2Op::ReadAt)
+    };
+    let listing = V2Header {
+        arg: 8,
+        ..child(V2Op::List, 0, &fixture.home)
+    };
+    let requests: [(V2Header, &[u8]); 5] = [
+        (mutation, b"b"),
+        (read, b"a"),
+        (read_file, b""),
+        (listing, b""),
+        (V2Header::new(V2Op::Commit), b""),
+    ];
+    for attested in [
+        stranger(7),
+        Attested {
+            capability: NOWHERE,
+            ..stranger(7)
+        },
+    ] {
+        for (header, input) in requests {
+            let reply = call_with(&mut service, attested, header, input);
+            assert_eq!(reply.status(), V2Status::Invalid, "{:?}", header.op);
+            assert_eq!(reply.completion.generation, 0);
+        }
+    }
+    assert_eq!(
+        lookup(&mut service, 8, &fixture.home, b"b").status(),
+        V2Status::NotFound,
+        "nothing was made"
+    );
+    assert_eq!(
+        create(&mut service, 7, 2, &fixture.home, b"b").status(),
+        V2Status::Ok
+    );
+}
+
+/// #725: holder B presenting holder A's session number cannot read A's temporary; A reads it.
+#[test]
+fn n725_another_holder_cannot_read_a_temporary_by_presenting_its_session() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let temp = call(
+        &mut service,
+        7,
+        child(V2Op::CreateTemporary, 1, &fixture.home),
+        &[],
+    );
+    assert_eq!(temp.status(), V2Status::Ok);
+    let file = handle(&temp);
+    assert_eq!(
+        write_at(&mut service, 7, 2, file, 0, b"saved").status(),
+        V2Status::Ok
+    );
+    let header = V2Header {
+        object_id: file.0,
+        epoch: file.1,
+        input_len: 5,
+        ..V2Header::new(V2Op::ReadAt)
+    };
+    let refused = call_with(&mut service, stranger(7), header, &[]);
+    assert_eq!(refused.status(), V2Status::Invalid);
+    assert!(refused.output.is_empty());
+    assert_eq!(
+        read_at(&mut service, 8, file, 0, 5).status(),
+        V2Status::NotFound
+    );
+    assert_eq!(read_at(&mut service, 7, file, 0, 5).output, b"saved");
+}
+
+/// #725, the window between a session's first request and its admission, as step 1 leaves it:
+/// an authorised read binds the number, so another holder's mutation with it is `Invalid`; a
+/// request whose capability reaches nothing binds nothing, so the number goes to the holder of
+/// the first authorised request. (A session number is the kernel's and never shared between
+/// holders, #709/#710; this pins what the service does if one were.)
+#[test]
+fn n725_the_first_authorised_request_binds_the_session_number() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    let mutation = V2Header {
+        input_len: 1,
+        ..child(V2Op::CreateFile, 1, &fixture.home)
+    };
+    // An authorised read first.
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.holder_bindings(), 1);
+    assert_eq!(
+        call_with(&mut service, stranger(7), mutation, b"x").status(),
+        V2Status::Invalid
+    );
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"x").status(),
+        V2Status::NotFound,
+        "the stranger made nothing"
+    );
+    // An unauthorised request first.
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, unauthorised(8), read, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.holder_bindings(), 1);
+    assert_eq!(
+        call_with(&mut service, stranger(8), mutation, b"y").status(),
+        V2Status::Ok
+    );
+    assert_eq!(service.holder_bindings(), 2);
+    for attested in [attested(8), unauthorised(8)] {
+        assert_eq!(
+            call_with(&mut service, attested, read, b"y").status(),
+            V2Status::Invalid
+        );
+    }
+}
+
+/// #725: session end releases what was bound (a reader's binding, and a writer's once its
+/// record is retired); an end for a session that never bound (its only request reached
+/// nothing, or it sent none) is acknowledged at once; afterwards every table is empty.
+#[test]
+fn n725_session_end_releases_bindings_and_acknowledges_never_bound_sessions() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    assert_eq!(
+        lookup(&mut service, 7, &fixture.home, b"none").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(
+        create(&mut service, 8, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, unauthorised(9), read, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.holder_bindings(), 2);
+    // The never-bound sessions: acknowledged at once, nothing kept.
+    for session in [9, 10] {
+        service.session_ended(40 + session, session);
+        assert_eq!(
+            service.take_acknowledgeable(),
+            vec![SessionEnd {
+                holder: 40 + session,
+                session
+            }]
+        );
+        assert_eq!(service.holder_bindings(), 2);
+        assert_eq!(service.ended_sessions(), (0, 0));
+    }
+    // The reader: never admitted, released at once.
+    service.session_ended(47, 7);
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 47,
+            session: 7
+        }]
+    );
+    assert_eq!(service.holder_bindings(), 1);
+    // The writer: released once its record is retired.
+    service.session_ended(48, 8);
+    while service.idle() {}
+    assert_eq!(
+        service.take_acknowledgeable(),
+        vec![SessionEnd {
+            holder: 48,
+            session: 8
+        }]
+    );
+    assert_eq!(service.holder_bindings(), 0);
+    assert_eq!(service.ended_sessions(), (0, 0));
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(service.coordinator().unwrap().retiring(), 0);
+}
+
+/// #725: the holder cap is unchanged: the 1,025th admitted session is `NoSpace`. A request
+/// whose capability reaches nothing is `NotFound` even then (it is refused before the table is
+/// looked at), and bound sessions are still served.
+#[test]
+fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    // A mutation refused before its commit admits its session and writes no record.
+    for session in 1..=MAX_SESSIONS as u64 {
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.outside, b"x").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(service.holder_bindings(), MAX_SESSIONS);
+    assert_eq!(
+        service.coordinator().unwrap().sessions_counted(),
+        MAX_SESSIONS
+    );
+    let refused = create(&mut service, 5000, 1, &fixture.home, b"a");
+    assert_eq!(refused.status(), V2Status::NoSpace);
+    assert_eq!(refused.completion.generation, 0);
+    assert_eq!(
+        lookup(&mut service, 5000, &fixture.home, b"a").status(),
+        V2Status::NoSpace
+    );
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    assert_eq!(
+        call_with(&mut service, unauthorised(5000), read, b"a").status(),
+        V2Status::NotFound
+    );
+    assert_eq!(service.holder_bindings(), MAX_SESSIONS);
+    assert_eq!(
+        create(&mut service, 1, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+}
+
+/// #725, the reader half, pinned as it stands after step 1 until the reader table lands. The
+/// owner decided on 2026-12-09 (option B): readers are bound in a bounded table of their own
+/// that does not count against `MAX_SESSIONS`, built after #731 (which owns the budget line and
+/// the stress-test measurement it needs); this test flips then. Until then an authorised
+/// read-only session takes a holder slot, though no admission slot, until it ends: with
+/// `MAX_SESSIONS` of them bound, a writer's first request is `NoSpace`; one reader's end frees
+/// a slot for it.
+#[test]
+fn n725_open_authorised_readers_still_take_holder_slots() {
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    for session in 1..=MAX_SESSIONS as u64 {
+        assert_eq!(
+            lookup(&mut service, session, &fixture.home, b"none").status(),
+            V2Status::NotFound
+        );
+    }
+    assert_eq!(service.holder_bindings(), MAX_SESSIONS);
+    assert_eq!(service.coordinator().unwrap().sessions_counted(), 0);
+    assert_eq!(
+        create(&mut service, 5000, 1, &fixture.home, b"a").status(),
+        V2Status::NoSpace
+    );
+    service.session_ended(41, 1);
+    assert_eq!(service.take_acknowledgeable().len(), 1);
+    assert_eq!(
+        create(&mut service, 5000, 1, &fixture.home, b"a").status(),
+        V2Status::Ok
+    );
+}

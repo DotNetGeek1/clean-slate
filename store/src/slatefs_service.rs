@@ -32,13 +32,18 @@
 //!
 //! **Requests** ([`SlateService::serve`]). The kernel-attested values ([`Attested`], from the
 //! kernel-written part of the frame, never from the client's header) give the session, the
-//! holder and the capability; a session number is bound to the holder of its first request.
+//! holder and the capability; a session number is bound to the holder of its first
+//! authorised request (#725: the scope is resolved first, so a request whose capability
+//! reaches nothing binds nothing).
 //! Once the volume has failed closed (an inconsistent orphan state, found by cleanup or, for a
 //! record already there, when the coordinator opens), every client request, reads included,
 //! answers `Corrupt` (owner ruling 2026-12-08), from the first request on. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
 //! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
 //! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
-//! names a fixed launch ID or maps one by name. Reads take no admission slot: an admitted
+//! names a fixed launch ID or maps one by name. Reads take no admission slot in the
+//! coordinator, but an authorised read binds its session and so takes one of the
+//! `MAX_SESSIONS` holder slots until the session ends (until the reader table decided on
+//! #725 lands, after #731): an admitted
 //! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
 //! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
 //! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
@@ -738,7 +743,8 @@ pub struct SlateService<D, R> {
     pending_ends: VecDeque<(u64, u64)>,
     /// Ends complete and not yet taken for acknowledgement.
     acknowledgeable: Vec<SessionEnd>,
-    /// The holder each session number was first used by, until its end completes; at most
+    /// The holder of each session number's first authorised request (a request whose
+    /// capability reaches nothing binds nothing), until its end completes; at most
     /// `MAX_SESSIONS`.
     holders: BTreeMap<u64, u64>,
     /// One housekeeping try armed by a client commit or a timer tick.
@@ -1258,7 +1264,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             _ => {}
         }
         // The session is the kernel's; an ended one is not presented again while its record
-        // waits, and a session number is bound to the holder of its first request.
+        // waits, and a number bound to another holder (its first authorised request's, bound
+        // below once the scope resolves) is refused.
         if attested.session == 0
             || self.ended.contains_key(&attested.session)
             || self
@@ -1268,12 +1275,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         {
             return Err(Answer::status(V2Status::Invalid));
         }
-        if !self.holders.contains_key(&attested.session) {
-            if self.holders.len() >= MAX_SESSIONS {
-                return Err(Answer::status(V2Status::NoSpace));
-            }
-            self.holders.insert(attested.session, attested.holder);
-        }
+        // The scope is resolved before the session is bound (#725): a request whose capability
+        // reaches nothing binds nothing and takes no holder slot.
         let scope = self
             .scopes
             .scope(
@@ -1283,6 +1286,14 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 attested.holder,
             )
             .ok_or(Answer::status(V2Status::NotFound))?;
+        // An authorised request of any kind (a read and a `COMMIT` included) binds its session
+        // to its holder and takes a holder slot, at most `MAX_SESSIONS`.
+        if !self.holders.contains_key(&attested.session) {
+            if self.holders.len() >= MAX_SESSIONS {
+                return Err(Answer::status(V2Status::NoSpace));
+            }
+            self.holders.insert(attested.session, attested.holder);
+        }
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
         };
@@ -1294,7 +1305,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             V2Op::Commit => Ok((coordinator.volume().generation(), 0)),
             V2Op::Lookup | V2Op::List | V2Op::ReadAt => {
                 self.stats.reads = self.stats.reads.saturating_add(1);
-                // Reads take no admission slot. An admitted session reads as itself (its
+                // Reads take no admission slot in the coordinator (their session's holder
+                // binding is taken above). An admitted session reads as itself (its
                 // temporaries); any other reads plainly, which reaches no temporary.
                 let as_session = coordinator.is_admitted(&session).then_some(session);
                 read(
