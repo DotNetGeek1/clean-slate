@@ -177,18 +177,23 @@ pub const ENDS_PER_STEP: usize = 4;
 /// each heap block (the engine marks those allocations under `test-hooks`), and checks each
 /// against its own line and against per-group regression pins.
 ///
-/// **A true bound for the service as configured** (#731, owner decision 2026-12-09):
+/// **The line for the service as configured** (#731, owner decision 2026-12-09):
 /// [`service_options`] lets its coordinator hold at most one operation outstanding
 /// ([`SERVICE_MAX_OUTSTANDING`]), of at most eight mutations, with its write data and names
 /// together within [`SERVICE_HELD_PAYLOAD_BYTES`]; so everything the service's coordinator can
 /// hold, through `serve` or its engine API, is one such operation. Measured by
-/// `slatefs_service_memory_stress.rs` (the service coordinator maximum: ten shapes, each at
-/// the cap where it carries data or names, alone and in the combined state of a full cache,
-/// both outcome-record backlogs and 1,024 recorded sessions), the highest working memory is
-/// 108,041 B (a write at the cap beside seven 255-byte creates, combined), 88,567 B under the
-/// line; the service-reachable workload's largest request reaches 110,108 B at its high.
-/// Names are counted twice over, conservatively: in the held cap and, as the test classifies
-/// them, in this line.
+/// `slatefs_service_memory_stress.rs` (the service coordinator maximum: fifteen shapes, each
+/// at the cap where it carries data or names, alone and in the combined state of a full
+/// cache, both outcome-record backlogs and 1,024 recorded sessions), the highest working
+/// memory of the shapes measured, including shapes that spread one operation across folders
+/// and extents: 108,041 B (a write at the cap beside seven 255-byte creates in one folder,
+/// combined), 88,567 B under the line; the service-reachable workload's largest request
+/// reaches 110,108 B at its high. That is a measurement, not a proof; what bounds an
+/// operation structurally is its at most eight mutations, the held cap on its data and names,
+/// and the planner's per-transaction page budgets (`MAX_METADATA_PAGES`,
+/// `MAX_PAYLOAD_PAGES`), which refuse a transaction that would dirty more, so no shape far
+/// beyond the measured ones is expected. Names are counted twice over, conservatively: in the
+/// held cap and, as the test classifies them, in this line.
 ///
 /// **What it does not cover**: the coordinator's larger configurations, which the service
 /// does not use: 64-member groups (the stress test's maximum coordinator workload, run with
@@ -218,8 +223,9 @@ pub struct MemoryBudget {
     /// [`DIRTY_PLAN_BYTES`]: sized for the maximum coordinator workload, a 64-member group at
     /// both planner budgets (owner decision 3, 2026-12-09, #719: kept although the service
     /// commits one operation a transaction and does not reach it). Since #731 the service's
-    /// coordinator holds one operation at most (at most 176,128 B of page buffers measured);
-    /// the rest is documented headroom, to be re-derived when group commit is wired in.
+    /// coordinator holds one operation at most (at most 184,320 B of page buffers in the
+    /// shapes measured); the rest is documented headroom, to be re-derived when group commit
+    /// is wired in.
     pub dirty_plan: usize,
     /// [`SERVICE_HELD_PAYLOAD_BYTES`] in the service: the client bytes its coordinator holds,
     /// write data and names together (#731), one request's 64 KiB; also the most a 64-member
@@ -233,8 +239,9 @@ pub struct MemoryBudget {
     /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
     pub session_tables: usize,
     /// [`TRANSACTION_WORKING_BYTES`]: what a committing transaction holds beyond its dirty
-    /// pages and its held payload; a true bound for the service as configured, not for the
-    /// coordinator's larger configurations (that constant's comment, #731).
+    /// pages and its held payload; for the service as configured it covers the highest of the
+    /// shapes measured with room to spare, not the coordinator's larger configurations (that
+    /// constant's comment, #731).
     pub transaction_working: usize,
     /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's own
     /// overhead. Nothing here grows with the number of sessions ended in a boot.

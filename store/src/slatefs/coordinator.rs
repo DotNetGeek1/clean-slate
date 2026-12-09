@@ -1542,8 +1542,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// Operations outstanding (#731): begun plus queued, not yet answered; never above
-    /// `max_outstanding` (an operation being committed is taken from the queue only within
-    /// `run_once`, which answers it or puts it back before returning).
+    /// `max_outstanding`, except transiently after the test-only `set_max_outstanding` lowers
+    /// it below what is outstanding (an operation being committed is taken from the queue
+    /// only within `run_once`, which answers it or puts it back before returning).
     pub fn outstanding(&self) -> usize {
         self.building.len() + self.queue.len()
     }
@@ -2004,8 +2005,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(Begun::Operation(operation))
     }
 
-    /// Adds `mutation` to the begun operation (at most [`MAX_OPERATION_MUTATIONS`]; its
-    /// mutations apply together or not at all).
+    /// Adds `mutation` to the begun operation (at most [`MAX_OPERATION_MUTATIONS`], past which
+    /// [`ObjectError::TooLarge`]; its mutations apply together or not at all). A write, and an
+    /// operation's writes together, carry at most 64 KiB of data ([`ObjectError::TooLarge`]).
+    /// Then the mutation's client bytes, write data and names at their buffers' capacity
+    /// (#731), are reserved against [`CoordinatorOptions::max_held_payload`] before it is kept:
+    /// past that cap the stage is refused with [`ObjectError::NoSpace`] and nothing is held.
     pub fn stage(&mut self, operation: OperationId, mutation: Mutation) -> Result<(), ObjectError> {
         self.check_live()?;
         let pending = self

@@ -82,6 +82,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -94,10 +95,11 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_service_fixtures::{OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES};
 use clean_slate_store::heap::{FreeListHeap, HEAP_ALIGN};
 use clean_slate_store::slatefs::{
-    alloc_purpose, commit_objects, format, Begun, Coordinator, CoordinatorOptions, DatasetClass,
-    Disposition, MountOptions, Mutation, ObjectError, ObjectKind, RequestTag, ResultObject, Scope,
-    SessionId, Volume, DIRTY_PLAN_BYTES, MAX_GROUP_OPERATIONS, MAX_OUTSTANDING_OPERATIONS,
-    MAX_PAYLOAD_PAGES, MAX_SESSIONS, MAX_TEMPORARIES, PAGE_SIZE,
+    alloc_purpose, commit_objects, format, BTree, Begun, Coordinator, CoordinatorOptions,
+    DatasetClass, Disposition, MountOptions, Mutation, ObjectError, ObjectKind, RequestTag,
+    ResultObject, Scope, SessionId, TreeId, TreeIdentity, Volume, DATA_CHILD_TAG, DIRTY_PLAN_BYTES,
+    MAX_GROUP_OPERATIONS, MAX_OUTSTANDING_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS,
+    MAX_TEMPORARIES, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
@@ -1275,6 +1277,11 @@ const OPERATION_PINS: [Pin; 2 * SERVICE_OPERATIONS] = [
     Pin { what: "alone, 8 create-temporaries", transient: 108_176, pages: 40_960, payload: 0, working: 34_256, max_pages: 45_056, max_working: 34_256 },
     Pin { what: "alone, write at the cap into a temporary beside 7 links", transient: 292_164, pages: 147_456, payload: 63_751, working: 38_173, max_pages: 151_552, max_working: 106_148 },
     Pin { what: "alone, 8 create-datasets", transient: 105_374, pages: 49_152, payload: 0, working: 22_718, max_pages: 53_248, max_working: 22_718 },
+    Pin { what: "alone, write at the cap beside 7 creates in 7 folders", transient: 293_974, pages: 172_032, payload: 63_751, working: 34_383, max_pages: 176_128, max_working: 103_118 },
+    Pin { what: "alone, write at the cap into a fragmented file beside 7 creates in 7 folders", transient: 308_521, pages: 167_936, payload: 63_751, working: 34_914, max_pages: 172_032, max_working: 102_489 },
+    Pin { what: "alone, 8 renames between folders", transient: 225_827, pages: 94_208, payload: 0, working: 33_155, max_pages: 94_208, max_working: 36_378 },
+    Pin { what: "alone, 8 renames between folders replacing files with data", transient: 208_565, pages: 110_592, payload: 0, working: 33_973, max_pages: 110_592, max_working: 39_759 },
+    Pin { what: "alone, 8 removes in 8 folders", transient: 179_820, pages: 98_304, payload: 0, working: 31_276, max_pages: 98_304, max_working: 36_674 },
     Pin { what: "combined, 8 creates", transient: 117_796, pages: 77_824, payload: 0, working: 39_972, max_pages: 81_920, max_working: 45_095 },
     Pin { what: "combined, 8 renames", transient: 112_394, pages: 69_632, payload: 0, working: 42_762, max_pages: 77_824, max_working: 44_735 },
     Pin { what: "combined, write at the cap beside 7 renames", transient: 249_214, pages: 143_360, payload: 61_966, working: 44_624, max_pages: 147_456, max_working: 106_562 },
@@ -1285,6 +1292,11 @@ const OPERATION_PINS: [Pin; 2 * SERVICE_OPERATIONS] = [
     Pin { what: "combined, 8 create-temporaries", transient: 93_088, pages: 61_440, payload: 0, working: 31_840, max_pages: 65_536, max_working: 34_671 },
     Pin { what: "combined, write at the cap into a temporary beside 7 links", transient: 261_127, pages: 159_744, payload: 63_751, working: 37_568, max_pages: 163_840, max_working: 107_826 },
     Pin { what: "combined, 8 create-datasets", transient: 89_682, pages: 65_536, payload: 0, working: 24_530, max_pages: 69_632, max_working: 25_759 },
+    Pin { what: "combined, write at the cap beside 7 creates in 7 folders", transient: 274_201, pages: 180_224, payload: 63_751, working: 32_626, max_pages: 184_320, max_working: 105_304 },
+    Pin { what: "combined, write at the cap into a fragmented file beside 7 creates in 7 folders", transient: 272_684, pages: 176_128, payload: 63_751, working: 33_253, max_pages: 180_224, max_working: 103_499 },
+    Pin { what: "combined, 8 renames between folders", transient: 128_660, pages: 90_112, payload: 0, working: 39_220, max_pages: 98_304, max_working: 39_220 },
+    Pin { what: "combined, 8 renames between folders replacing files with data", transient: 149_125, pages: 118_784, payload: 0, working: 32_997, max_pages: 118_784, max_working: 42_905 },
+    Pin { what: "combined, 8 removes in 8 folders", transient: 134_447, pages: 106_496, payload: 0, working: 29_423, max_pages: 106_496, max_working: 35_859 },
 ];
 
 /// The joint group: at the payload budget and as near the metadata budget as one more
@@ -1779,10 +1791,13 @@ struct OperationMax {
     /// must be `data` exactly.
     held: usize,
     payload_queued: usize,
+    /// For a spread shape: its entries, and the distinct leaves of the dataset's tree they fall
+    /// in, read before it ran (0 for the others).
+    leaves: (usize, usize),
 }
 
 /// The shapes of the service coordinator maximum.
-const SERVICE_OPERATIONS: usize = 10;
+const SERVICE_OPERATIONS: usize = 15;
 
 /// A 255-byte name: `tag`, padding and `n`, built with its exact capacity.
 fn long_name(tag: u8, n: usize) -> Vec<u8> {
@@ -1926,6 +1941,7 @@ fn run_operation(
         names,
         held,
         payload_queued,
+        leaves: (0, 0),
     }
 }
 
@@ -2083,7 +2099,307 @@ fn service_coordinator_maximum(
             })
             .collect()
     });
+    // Spread shapes (#731 review, L1): one operation acting across folders whose entries sit
+    // in different leaves of the dataset's tree, and across a fragmented file's extents.
+    let spread = spread_setup(rig, fixture, session, sequence);
+    let folders = &spread.folders;
+    let dataset = fixture.scope.dataset;
+    let in_folder = |folder: &File, name: Vec<u8>| Mutation::Create {
+        scope,
+        folder: folder.id,
+        name,
+        kind: ObjectKind::File,
+        expected_revision: None,
+    };
+    let between = |k: usize, from: Vec<u8>, to: Vec<u8>, replace: bool| Mutation::Rename {
+        from: scope,
+        from_parent: folders[k].id,
+        from_name: from,
+        to: scope,
+        to_parent: folders[(k + 1) % SPREAD_FOLDERS].id,
+        to_name: to,
+        replace,
+        expected_revision: None,
+    };
+    // Before each shape runs, its entries are proved to fall in at least `least` distinct
+    // leaves of the dataset's tree (one a folder: entries of the same folder may share one).
+    let distinct = |rig: &mut Rig, keys: &[(usize, Vec<u8>)], least: usize| {
+        let keys: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|(k, name)| child_key(folders[*k].id, name))
+            .collect();
+        let leaves = leaves_of(rig, dataset, &keys);
+        assert!(
+            leaves.len() >= least,
+            "{} distinct leaves for {} entries",
+            leaves.len(),
+            keys.len()
+        );
+        (keys.len(), leaves.len())
+    };
+    let leaves = distinct(
+        rig,
+        &(0..7).map(|k| (k, long_name(b'e', k))).collect::<Vec<_>>(),
+        7,
+    );
+    results[10] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "write at the cap beside 7 creates in 7 folders",
+        &|| {
+            let mut m = vec![write(file(3), data_beside(7))];
+            m.extend((0..7).map(|k| in_folder(&folders[k], long_name(b'e', k))));
+            m
+        },
+    );
+    results[10].leaves = leaves;
+    let leaves = distinct(
+        rig,
+        &(0..7).map(|k| (k, long_name(b'f', k))).collect::<Vec<_>>(),
+        7,
+    );
+    results[11] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "write at the cap into a fragmented file beside 7 creates in 7 folders",
+        &|| {
+            let fragmented = spread.fragmented;
+            let mut m = vec![Mutation::Write {
+                scope,
+                file: fragmented.id,
+                epoch: fragmented.epoch,
+                offset: SPREAD_WRITE_PAGE * PAGE_SIZE as u64 + 2048,
+                data: payload(0x7D, data_beside(7)),
+                expected_revision: None,
+            }];
+            m.extend((0..7).map(|k| in_folder(&folders[k], long_name(b'f', k))));
+            m
+        },
+    );
+    results[11].leaves = leaves;
+    let ends = |tag: u8| -> Vec<(usize, Vec<u8>)> {
+        (0..SPREAD_FOLDERS)
+            .flat_map(|k| {
+                [
+                    (k, long_name(tag, k)),
+                    ((k + 1) % SPREAD_FOLDERS, long_name(tag + 1, k)),
+                ]
+            })
+            .collect()
+    };
+    let leaves = distinct(rig, &ends(b's'), SPREAD_FOLDERS);
+    results[12] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 renames between folders",
+        &|| {
+            (0..SPREAD_FOLDERS)
+                .map(|k| between(k, long_name(b's', k), long_name(b't', k), false))
+                .collect()
+        },
+    );
+    results[12].leaves = leaves;
+    let leaves = distinct(rig, &ends(b'u'), SPREAD_FOLDERS);
+    results[13] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 renames between folders replacing files with data",
+        &|| {
+            (0..SPREAD_FOLDERS)
+                .map(|k| between(k, long_name(b'u', k), long_name(b'v', k), true))
+                .collect()
+        },
+    );
+    results[13].leaves = leaves;
+    let moved: Vec<(usize, Vec<u8>)> = (0..SPREAD_FOLDERS)
+        .map(|k| ((k + 1) % SPREAD_FOLDERS, long_name(b't', k)))
+        .collect();
+    let leaves = distinct(rig, &moved, SPREAD_FOLDERS);
+    results[14] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 removes in 8 folders",
+        &|| {
+            moved
+                .iter()
+                .map(|(k, name)| Mutation::Remove {
+                    scope,
+                    folder: folders[*k].id,
+                    name: name.clone(),
+                    expected_revision: None,
+                })
+                .collect()
+        },
+    );
+    results[14].leaves = leaves;
     results
+}
+
+/// Folders of the spread shapes.
+const SPREAD_FOLDERS: usize = 8;
+/// Files each spread folder is populated with, with long names, so that each folder's entries
+/// fill leaves of their own.
+const SPREAD_POPULATION: usize = 64;
+/// Pages of the fragmented file, written one page a mutation in an interleaved order.
+const SPREAD_FRAGMENTED_PAGES: u64 = 600;
+/// The first page the write into the fragmented file touches (17 pages from here).
+const SPREAD_WRITE_PAGE: u64 = 300;
+
+/// What the spread shapes act on.
+struct Spread {
+    folders: [File; SPREAD_FOLDERS],
+    fragmented: File,
+}
+
+/// A child entry's key in a dataset's tree: the child tag, the parent's ID, the name (as
+/// `objects.rs` builds it).
+fn child_key(parent: u64, name: &[u8]) -> Vec<u8> {
+    let mut key = vec![DATA_CHILD_TAG];
+    key.extend_from_slice(&parent.to_be_bytes());
+    key.extend_from_slice(name);
+    key
+}
+
+/// The distinct leaves of `dataset`'s tree that `keys` fall in (where each is, or would be
+/// inserted).
+fn leaves_of(rig: &mut Rig, dataset: u64, keys: &[Vec<u8>]) -> BTreeSet<u64> {
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let root = coordinator.read(|r| r.dataset(dataset)).unwrap().data_root;
+    let tree = BTree::open(
+        TreeIdentity::new(TreeId::DatasetData, dataset).unwrap(),
+        root,
+    )
+    .unwrap();
+    let mut reader = coordinator.volume_mut().reader().unwrap();
+    keys.iter()
+        .map(|key| *tree.path(&mut reader, key).unwrap().last().unwrap())
+        .collect()
+}
+
+/// The spread shapes' setup, unmeasured, by operations of `session` within the service's
+/// options: `SPREAD_FOLDERS` folders in home, each populated with `SPREAD_POPULATION` files
+/// of long names and holding the renames' sources (255-byte names) and, in the next folder,
+/// the replaced targets (one page each); and a file of `SPREAD_FRAGMENTED_PAGES` pages
+/// written one page a mutation, eight pages 75 apart an operation, so that neighbouring
+/// pages were allocated by different commits.
+fn spread_setup(rig: &mut Rig, fixture: &Fixture, session: u64, sequence: &mut u64) -> Spread {
+    let scope = fixture.scope;
+    let home = fixture.home.id;
+    let create = |folder: u64, name: Vec<u8>, kind: ObjectKind| Mutation::Create {
+        scope,
+        folder,
+        name,
+        kind,
+        expected_revision: None,
+    };
+    let folders: [File; SPREAD_FOLDERS] = core::array::from_fn(|k| {
+        let mut name = Vec::new();
+        write!(name, "spread-folder-{k}").unwrap();
+        let made = operation(
+            rig,
+            session,
+            sequence,
+            vec![create(home, name, ObjectKind::Folder)],
+        );
+        File {
+            id: made.id,
+            epoch: made.epoch,
+        }
+    });
+    let mut buffer = Vec::new();
+    for folder in &folders {
+        for batch in 0..SPREAD_POPULATION / 8 {
+            let mutations = (0..8)
+                .map(|i| {
+                    name(&mut buffer, LONG_PREFIX, batch * 8 + i);
+                    create(folder.id, buffer.clone(), ObjectKind::File)
+                })
+                .collect();
+            operation(rig, session, sequence, mutations);
+        }
+    }
+    // Sources of both rename shapes, and the replaced targets, which get a page each.
+    for tag in [b's', b'u'] {
+        let mutations = (0..SPREAD_FOLDERS)
+            .map(|k| create(folders[k].id, long_name(tag, k), ObjectKind::File))
+            .collect();
+        operation(rig, session, sequence, mutations);
+    }
+    let targets: Vec<(usize, Vec<u8>)> = (0..SPREAD_FOLDERS)
+        .map(|k| ((k + 1) % SPREAD_FOLDERS, long_name(b'v', k)))
+        .collect();
+    operation(
+        rig,
+        session,
+        sequence,
+        targets
+            .iter()
+            .map(|(k, name)| create(folders[*k].id, name.clone(), ObjectKind::File))
+            .collect(),
+    );
+    let page = vec![0x5B; PAGE_SIZE];
+    let writes = targets
+        .iter()
+        .map(|(k, name)| {
+            let target = rig
+                .service
+                .coordinator_mut()
+                .unwrap()
+                .read(|r| r.lookup(&scope, folders[*k].id, name))
+                .unwrap();
+            Mutation::Write {
+                scope,
+                file: target.id,
+                epoch: target.epoch,
+                offset: 0,
+                data: page.clone(),
+                expected_revision: None,
+            }
+        })
+        .collect();
+    operation(rig, session, sequence, writes);
+    let made = operation(
+        rig,
+        session,
+        sequence,
+        vec![create(
+            home,
+            b"spread-fragmented".to_vec(),
+            ObjectKind::File,
+        )],
+    );
+    let fragmented = File {
+        id: made.id,
+        epoch: made.epoch,
+    };
+    let stride = SPREAD_FRAGMENTED_PAGES / 8;
+    for first in 0..stride {
+        let writes = (0..8)
+            .map(|m| Mutation::Write {
+                scope,
+                file: fragmented.id,
+                epoch: fragmented.epoch,
+                offset: (first + m * stride) * PAGE_SIZE as u64,
+                data: page.clone(),
+                expected_revision: None,
+            })
+            .collect();
+        operation(rig, session, sequence, writes);
+    }
+    Spread {
+        folders,
+        fragmented,
+    }
 }
 
 /// `count` temporaries for each of `sessions` (at sequences from `*sequence` on), then one
@@ -2723,7 +3039,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     for (pin, (label, op)) in OPERATION_PINS.iter().zip(operations.clone()) {
         let c = &op.categories;
         eprintln!(
-            "  service coordinator maximum, {label}, {}: data {} B, names {} B, held {} B; transient \
+            "  service coordinator maximum, {label}, {}: data {} B, names {} B, held {} B; entries              in distinct leaves {:?}; transient \
              {} B; at the peak: page buffers {} B ({} pages), payload {} B, working {} B (of it \
              node encode buffers {} B, unclaimed page-sized {} B), cache frames {:+} B, cache \
              index {:+} B; highest: page buffers {} B, working {} B ({} B under the line)",
@@ -2731,6 +3047,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             op.data,
             op.names,
             op.held,
+            op.leaves,
             op.transient,
             c.pages,
             c.pages / PAGE_SIZE as isize,
