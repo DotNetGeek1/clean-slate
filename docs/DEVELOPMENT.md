@@ -1116,7 +1116,10 @@ printing still times out. Past the deadline the loop only drains what is already
 Each serial read is checked only where it adds to the transcript, so the loop keeps up with QEMU
 however long the transcript grows. That applies to the ordered-marker search, the
 unexpected-failure scan (complete lines only; the final checks, at the pass and on QEMU's exit,
-still see an unterminated last line) and the early pass-marker check (M6 lanes only). A timeout
+also see an unterminated last line. A pass is decided on the read that completes the markers,
+and QEMU is stopped at once: a failure in that read fails the lane, as does one already in the
+pipe when QEMU stops, but one the guest would print later is never seen. On QEMU's own exit the
+loop reads to the end of the output first) and the early pass-marker check (M6 lanes only). A timeout
 error names the awaited marker and says whether it is in output that reached the loop only after
 the deadline (read before it but queued after it, or read after it), whether QEMU had exited
 (with its status) and the elapsed time. Every run that passes (by its markers or by QEMU's exit)

@@ -7118,8 +7118,17 @@ mod tests {
         assert_eq!(fake_guest_text(&launched, None, nonce()), None);
     }
 
-    /// A stand-in guest when [`fake_guest_text`] says it was started as one: prints the text and
+    /// Separates the parts [`fake_guest`] writes with a pause between them.
+    const FAKE_GUEST_PAUSE: char = '\u{1}';
+
+    /// A stand-in guest when [`fake_guest_text`] says it was started as one: writes the text and
     /// exits, or keeps running if `XTASK_FAKE_GUEST_STAY` is set too. Otherwise a no-op.
+    ///
+    /// Each part of the text (split at [`FAKE_GUEST_PAUSE`]) is one `write_all` on unbuffered
+    /// stderr, so it reaches the pipe as one write and the loop reads it whole: a part of a
+    /// few dozen bytes is one pipe write, which is atomic on Linux and Windows pipes. Stdout
+    /// would not do: its line buffer splits a write at the last newline (#734's CI failure).
+    /// The loop reads stderr like stdout. Parts are `XTASK_FAKE_GUEST_PAUSE_MS` apart.
     #[test]
     fn fake_guest() {
         let Some(text) = fake_guest_text(
@@ -7129,16 +7138,30 @@ mod tests {
         ) else {
             return;
         };
-        print!("{text}");
-        std::io::Write::flush(&mut std::io::stdout()).unwrap();
+        let pause = std::env::var("XTASK_FAKE_GUEST_PAUSE_MS")
+            .ok()
+            .and_then(|ms| ms.parse().ok())
+            .map_or(Duration::ZERO, Duration::from_millis);
+        let mut stderr = std::io::stderr();
+        for (index, part) in text.split(FAKE_GUEST_PAUSE).enumerate() {
+            if index > 0 {
+                thread::sleep(pause);
+            }
+            std::io::Write::write_all(&mut stderr, part.as_bytes()).unwrap();
+        }
         if std::env::var_os("XTASK_FAKE_GUEST_STAY").is_some() {
             thread::sleep(Duration::from_secs(60));
         }
         std::process::exit(0);
     }
 
-    /// The acceptance loop run on [`fake_guest`] instead of QEMU.
-    fn run_fake_guest(text: &str, stay: bool, markers: &'static [&'static str]) -> XtaskError {
+    /// The acceptance loop run on [`fake_guest`] instead of QEMU, its parts `pause` apart.
+    fn run_fake_guest(
+        text: &str,
+        pause: Duration,
+        stay: bool,
+        markers: &'static [&'static str],
+    ) -> Result<(), XtaskError> {
         let nonce = format!(
             "{}-{}",
             std::process::id(),
@@ -7157,30 +7180,67 @@ mod tests {
                 "--test-threads=1",
             ])
             .env("XTASK_FAKE_GUEST", text)
-            .env("XTASK_FAKE_GUEST_NONCE", &nonce);
+            .env("XTASK_FAKE_GUEST_NONCE", &nonce)
+            .env("XTASK_FAKE_GUEST_PAUSE_MS", pause.as_millis().to_string());
         if stay {
             command.env("XTASK_FAKE_GUEST_STAY", "1");
         }
         run_acceptance_command(
             &mut command,
             MarkerSet::Ordered(markers),
-            Duration::from_secs(30),
+            Duration::from_secs(60),
         )
-        .expect_err("the guest reported a failure")
     }
 
+    const FAKE_BANNER: &str = "\n[BOOT] UEFI memory map acquired\n";
+    /// The stand-in guest stays alive and passes this one marker.
+    const PASSING: &[&str] = &["[T] one"];
+    /// The stand-in guest exits with `[T] two` unmet.
+    const UNMET: &[&str] = &["[T] one", "[T] two"];
+
     /// A failure on the guest's unterminated last line is not judged per read (it could still
-    /// become `FAIL-CLOSED`), but the final checks see it: on the authoritative pass and when
-    /// QEMU exits on its own.
+    /// become `FAIL-CLOSED`), but the completion check sees it when it arrives in the same read
+    /// as the final marker.
     #[test]
-    fn an_unterminated_failure_line_fails_the_final_checks() {
-        let text = "\n[BOOT] UEFI memory map acquired\n[T] one\n[X] FAIL boom";
-        // Staying alive, the guest passes its one marker; exiting, it leaves `[T] two` unmet.
-        const PASSING: &[&str] = &["[T] one"];
-        const UNMET: &[&str] = &["[T] one", "[T] two"];
-        for (stay, markers) in [(true, PASSING), (false, UNMET)] {
-            let error = run_fake_guest(text, stay, markers).to_string();
-            assert!(error.contains("[X] FAIL boom"), "stay={stay}: {error}");
+    fn an_unterminated_failure_in_the_final_markers_read_fails_the_pass() {
+        let text = format!("{FAKE_BANNER}[T] one\n[X] FAIL boom");
+        let error = run_fake_guest(&text, Duration::ZERO, true, PASSING)
+            .expect_err("the failure came in the final marker's read")
+            .to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// Pins what the loop guarantees, as `main` did before #720: once the final marker is
+    /// matched the lane passes and stops QEMU at once. A failure the guest prints after that
+    /// is never seen. One already in the pipe when QEMU is stopped would still be read and
+    /// fail the lane at the post-pass check; that race cannot be made deterministic here.
+    #[test]
+    fn a_failure_printed_after_the_pass_and_the_kill_is_not_seen() {
+        // The 20 s pause outlasts the pass and the kill by far; the child never writes it.
+        let text = format!("{FAKE_BANNER}[T] one\n{FAKE_GUEST_PAUSE}[X] FAIL boom");
+        run_fake_guest(&text, Duration::from_secs(20), true, PASSING)
+            .expect("the lane passed on its marker before the failure was printed");
+    }
+
+    /// When QEMU exits on its own, the loop reads to the end of its output before the final
+    /// check, so an unterminated failure tail fails the lane however the output was split.
+    #[test]
+    fn an_unterminated_failure_before_qemu_exits_fails_the_lane() {
+        for (text, pause) in [
+            (format!("{FAKE_BANNER}[T] one\n[X] FAIL boom"), 0),
+            (
+                format!("{FAKE_BANNER}[T] one\n{FAKE_GUEST_PAUSE}[X] FAIL boom"),
+                300,
+            ),
+            (
+                format!("{FAKE_BANNER}[T] one\n[X] FA{FAKE_GUEST_PAUSE}IL boom"),
+                300,
+            ),
+        ] {
+            let error = run_fake_guest(&text, Duration::from_millis(pause), false, UNMET)
+                .expect_err("the guest reported a failure")
+                .to_string();
+            assert!(error.contains("[X] FAIL boom"), "{text:?}: {error}");
         }
     }
 
