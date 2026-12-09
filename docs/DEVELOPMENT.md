@@ -266,6 +266,16 @@ linux-abi / elf / rootfs / M9-gated kernel host tests, every `test-m9-*` constit
 the BusyBox convergence boot `test-m9-userspace` with host serial validation. Prints
 `[M9  ] PASS` only after every step succeeds. See [M9.md](M9.md).
 
+`test-m9-userspace` is one QEMU boot with a 300 s deadline (`M9_USERSPACE_ACCEPTANCE_TIMEOUT`)
+covering the setup probes and all nine BusyBox cycles. The guest finishes in about 95 s on a
+fast host: about 13 s to the end of cycle 1, then about 10.4 s a cycle, of which 6 s are the three
+busy probes that each wait out their 2,000-tick bound (#688). It prints about 376 KB of serial
+output. Before #720 the harness made two scans of most of the transcript on every serial read
+(about 95,000 reads): the unexpected-failure scan over every line, and the search for the next
+ordered marker from the last one matched, which for `[M9  ] cycle=9` started back at
+`fanout PASS` near the beginning. It ended 16 s behind the guest on a fast host, far enough behind on slow CI
+runners to reach the deadline, and then reported markers it had already read as a timeout.
+
 ```bash
 cargo xtask test-m9
 ```
@@ -1088,6 +1098,35 @@ Representative tests:
 - update rollback.
 
 The VM should shut down automatically with a machine-readable pass/fail result.
+
+In the shared acceptance loop (`run_driven_acceptance_command`), a lane's deadline bounds QEMU,
+not the loop (#720). One rule applies before and after the deadline: serial output read before
+it is matched, even when the loop gets to it later, and output read at or after it is not. So
+an awaited marker that arrived in time is never reported as a timeout, and a guest that keeps
+printing still times out. Past the deadline the loop only drains what is already queued:
+
+- a driver wake queued there is dropped and the driver is not run;
+- a driver hook that output from that backlog triggers (a QMP script step on a line it awaited,
+  or the capture before teardown) runs past the deadline and fails as a driver failure, not a
+  timeout;
+- QEMU's own exit counts only if the loop saw it before the deadline, so no pass by exit status
+  needs QEMU to have run past the deadline. The old loop behaved the same: it checked the deadline
+  before anything else.
+
+Each serial read is checked only where it adds to the transcript, so the loop keeps up with QEMU
+however long the transcript grows. That applies to the ordered-marker search, the
+unexpected-failure scan (complete lines only; the final checks, at the pass and on QEMU's exit,
+also see an unterminated last line. A pass is decided on the read that completes the markers,
+and QEMU is stopped at once: a failure in that read fails the lane, as does one already in the
+pipe when QEMU stops, but one the guest would print later is never seen. On QEMU's own exit the
+loop reads to the end of the output first) and the early pass-marker check (M6 lanes only). A timeout
+error names the awaited marker and says whether it is in output that reached the loop only after
+the deadline (read before it but queued after it, or read after it), whether QEMU had exited
+(with its status) and the elapsed time. Every run that passes (by its markers or by QEMU's exit)
+or times out prints one `[XTASK] marker N/M read at Xs, matched at Ys: marker="…"` line per
+matched step, from QEMU's start: `read` is when the serial read holding the marker arrived,
+`matched` when the loop matched it. The marker is quoted so its tag is never a bare `PASS` or
+`[FAIL]` token in the log.
 
 ### QMP harness (#197)
 
