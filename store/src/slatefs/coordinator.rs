@@ -71,9 +71,24 @@
 //! count against the bound, and inquiry answers [`ObjectError::UnknownOutcome`] for them
 //! whether or not the record is still there. After a crash part-way, the next coordinator
 //! (a same-boot [`Coordinator::resume`] or a new boot) finds the remaining old records on the
-//! volume and goes on; the set is recomputed from the boot epoch, so it never holds a record
-//! of the current or the previous boot. The tree holds at most two boots' bounds of records
-//! plus those still waiting.
+//! volume and goes on; the count is recomputed from the boot epoch, so it never covers a
+//! record of the current or the previous boot. The tree holds at most two boots' bounds of
+//! records plus those still waiting.
+//!
+//! **Bounded memory at open (#718, owner decision 2026-12-09).** No in-memory structure grows
+//! with the number of outcome records on the volume. Before anything is written (in
+//! [`Coordinator::start_boot`] before the boot epoch's commit, and in [`Coordinator::resume`]
+//! and [`Coordinator::read_only`]) one streaming pass reads every record with one cursor and
+//! a counter: besides the checks above it refuses ([`ObjectError::Corrupt`], nothing written)
+//! a record of epoch 0, one of an epoch above the volume record's boot epoch, and an epoch
+//! (any, the oldest included) with more than [`MAX_SESSIONS`] records, none of which this
+//! engine writes. Only the current boot's recorded sessions are then held, in a sorted vector
+//! reserved once at [`MAX_SESSIONS`] entries (the ended sessions likewise, at twice that), so
+//! the open's memory is fixed whatever the volume holds. Records of boots older than the
+//! previous one are not loaded: the pass counts them ([`Coordinator::retirement_backlog`]), and
+//! each retirement batch reads the first [`RETIRE_BATCH`] of them from the volume; above
+//! [`BACKLOG_NOTICE_RECORDS`] the storage service reports the backlog. Every exactly-once
+//! answer reads the persistent record, as before.
 //!
 //! **Write payload (#545).** Everything the coordinator holds of `Write` payload, staged in
 //! begun operations and queued, is under one hard cap ([`CoordinatorOptions::max_held_payload`],
@@ -149,7 +164,7 @@
 //! `UnknownOutcome`.
 
 use alloc::boxed::Box;
-use alloc::collections::{BTreeSet, VecDeque};
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::fmt;
 use core::ops::Bound;
@@ -170,7 +185,7 @@ use super::planner::{
 };
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
-use super::volume::{Committed, Transaction, Volume};
+use super::volume::{Committed, RecoveryInspection, Transaction, Volume};
 use super::SlateError;
 
 /// Security-tree tag of an outcome record.
@@ -199,6 +214,15 @@ pub const MAX_SESSIONS: usize = 1024;
 pub const MAX_GROUP_OPERATIONS: usize = 64;
 /// The most outcome records one retirement commit removes.
 pub const RETIRE_BATCH: usize = 64;
+/// Records of boots older than the previous one above which the backlog is reported (#718):
+/// twice what one epoch may hold. Nothing is refused for it; retirement keeps its priority.
+pub const BACKLOG_NOTICE_RECORDS: usize = 2 * MAX_SESSIONS;
+/// Epochs an [`OutcomeReport`] lists one by one (the highest it saw); the others are totals.
+pub const REPORT_EPOCHS: usize = 8;
+/// Ended sessions held while their records wait for removal: this boot's, at most
+/// [`MAX_SESSIONS`] (each holds a record, and the epoch has at most that many), and earlier
+/// boots', at most [`MAX_SESSIONS`] ([`Coordinator::end_session`] refuses more, #718).
+const MAX_ENDED: usize = 2 * MAX_SESSIONS;
 /// The most mutations one operation holds.
 pub const MAX_OPERATION_MUTATIONS: usize = 8;
 /// Bytes of an object in a result: dataset, ID, epoch, parent, revision, length (u64 LE
@@ -794,6 +818,15 @@ pub struct CoordinatorFaults {
     /// Every abandonment commit is refused for space before writing: a volume where session
     /// ends stay refused (S below twice the floor), for the bound on futile reclaims (#717).
     pub abandonment_always_refused_for_space: bool,
+    /// Negative control (#718): the open-time pass accepts records of an epoch above the
+    /// volume record's boot epoch.
+    pub skip_outcome_epoch_check: bool,
+    /// Negative control (#718): the open also reads every outcome record's session into
+    /// memory, as the open before #718 did (held until the open returns).
+    pub load_every_outcome_record: bool,
+    /// The heap cannot give the session sets' room (#718): the open is refused `NoSpace`, as a
+    /// failed reservation is.
+    pub refuse_session_room: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -829,6 +862,15 @@ impl CoordinatorFaults {
     const fn abandonment_always_refused_for_space(self) -> bool {
         self.abandonment_always_refused_for_space
     }
+    const fn skips_epoch_check(self) -> bool {
+        self.skip_outcome_epoch_check
+    }
+    const fn loads_every_record(self) -> bool {
+        self.load_every_outcome_record
+    }
+    const fn refuses_session_room(self) -> bool {
+        self.refuse_session_room
+    }
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -858,6 +900,15 @@ impl CoordinatorFaults {
         false
     }
     const fn abandonment_always_refused_for_space(self) -> bool {
+        false
+    }
+    const fn skips_epoch_check(self) -> bool {
+        false
+    }
+    const fn loads_every_record(self) -> bool {
+        false
+    }
+    const fn refuses_session_room(self) -> bool {
         false
     }
 }
@@ -930,11 +981,15 @@ impl Sessions {
         self.at(session).is_ok()
     }
 
-    /// Adds `session`, or replaces its value if present (as `BTreeMap::insert` does).
+    /// Adds `session`, or replaces its value if present (as `BTreeMap::insert` does). The
+    /// capacity grows within [`MAX_SESSIONS`] ([`grow_within`], #718).
     fn insert(&mut self, session: SessionId, value: Session) {
         match self.at(&session) {
             Ok(at) => self.0[at].1 = value,
-            Err(at) => self.0.insert(at, (session, value)),
+            Err(at) => {
+                grow_within(&mut self.0, MAX_SESSIONS);
+                self.0.insert(at, (session, value));
+            }
         }
     }
 
@@ -950,6 +1005,73 @@ impl Sessions {
     /// The sessions in ID order.
     fn keys(&self) -> impl Iterator<Item = &SessionId> {
         self.0.iter().map(|(id, _)| id)
+    }
+}
+
+/// Session IDs, sorted with no duplicates, found by binary search (#718, as [`Sessions`] for
+/// #711): the coordinator's sets of recorded and of ended sessions, which were `BTreeSet`s.
+/// Each is reserved once at its bound when the coordinator opens ([`SessionSet::reserved`])
+/// and never grows or shrinks after: inserting never allocates (a full set refuses) and
+/// removing never allocates or frees. A read-only coordinator's sets have no room at all. Growing and shrinking them as sessions came
+/// and went left more holes in the service's first-fit heap than the sets they replace (the
+/// #719 stress test's churn), so their capacity is fixed: 16 bytes an entry.
+#[derive(Debug, Default)]
+struct SessionSet(Vec<SessionId>);
+
+impl SessionSet {
+    /// An empty set holding room for exactly `bound` sessions, reserved fallibly: refused
+    /// ([`ObjectError::NoSpace`]) when the heap cannot give it, so the coordinator does not
+    /// open.
+    fn reserved(bound: usize) -> Result<Self, ObjectError> {
+        let mut set = Self::default();
+        set.0
+            .try_reserve_exact(bound)
+            .map_err(|_| ObjectError::NoSpace)?;
+        Ok(set)
+    }
+
+    fn contains(&self, session: &SessionId) -> bool {
+        self.0.binary_search(session).is_ok()
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The sessions in ID order.
+    fn iter(&self) -> impl Iterator<Item = &SessionId> {
+        self.0.iter()
+    }
+
+    /// Adds `session` (nothing if present) into the room reserved for it; never allocates. A
+    /// full set, and a set with no room (a read-only coordinator's), refuses
+    /// ([`ObjectError::NoSpace`]) and is left as it was: the bound holds in every build.
+    fn insert(&mut self, session: SessionId) -> Result<(), ObjectError> {
+        match self.0.binary_search(&session) {
+            Ok(_) => Ok(()),
+            Err(_) if self.is_full() => Err(ObjectError::NoSpace),
+            Err(at) => {
+                self.0.insert(at, session);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether one more session would not fit the reserved room.
+    fn is_full(&self) -> bool {
+        self.0.len() >= self.0.capacity()
+    }
+
+    /// Removes `session`; whether it was there. The room stays reserved: nothing is allocated
+    /// or freed.
+    fn remove(&mut self, session: &SessionId) -> bool {
+        match self.0.binary_search(session) {
+            Ok(at) => {
+                self.0.remove(at);
+                true
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -1014,15 +1136,25 @@ pub struct Coordinator<D, N> {
     writable: bool,
     options: CoordinatorOptions,
     sessions: Sessions,
-    /// Sessions with an outcome record in the current generation.
-    durable: BTreeSet<SessionId>,
-    /// Ended sessions whose records the next commit removes.
-    retiring: BTreeSet<SessionId>,
+    /// This boot's sessions with an outcome record in the current generation (#718: no other
+    /// boot's): at most [`MAX_SESSIONS`], since the open-time pass refuses an epoch with more
+    /// and `admit` counts every one of them; reserved at that bound when the coordinator opens
+    /// (16,384 bytes) and never regrown or shrunk.
+    durable: SessionSet,
     /// Sessions ended in this coordinator's life whose outcome record is not removed yet:
     /// never admitted again meanwhile. A session leaves when its record is removed (and one
     /// without a record never enters); after that the kernel's contract (a session number is
-    /// never reused and an ended session sends nothing) is what keeps it out (#550).
-    retired: BTreeSet<SessionId>,
+    /// never reused and an ended session sends nothing) is what keeps it out (#550). At most
+    /// `MAX_ENDED`: this boot's are recorded sessions, and earlier boots' are capped by
+    /// `end_session`; reserved at that bound when the coordinator opens (32,768 bytes).
+    retired: SessionSet,
+    /// Records of boots older than the kept ones still on the volume (#718): counted by the
+    /// open-time pass, lowered by each published retirement batch, which reads them from the
+    /// volume; never loaded.
+    backlog: usize,
+    /// The oldest boot epoch whose records are kept: the previous boot's (this boot's under
+    /// the `retire_previous_boot` fault).
+    keep_from: u64,
     /// Ended sessions whose end is complete (abandonment durable, record removed), not yet
     /// taken by [`Coordinator::take_released`].
     released: Vec<SessionId>,
@@ -1116,13 +1248,38 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let record = volume.volume_record();
         if inconsistent.is_some() {
             let epoch = record.boot_epoch;
-            return Self::open(volume, names, options, epoch, true, faults, inconsistent);
+            let scan = match scan_for_open(&mut volume, epoch, faults, true) {
+                Ok(scan) => scan,
+                Err(error) => return Err(OpenError::new(error, volume)),
+            };
+            return Self::open(
+                volume,
+                names,
+                options,
+                epoch,
+                true,
+                faults,
+                inconsistent,
+                scan,
+            );
         }
         let next = match record.boot_epoch.checked_add(1) {
             Some(next) => next,
             None => return Err(OpenError::new(ObjectError::NoSpace, volume)),
         };
-        let boot_epoch = if faults.keeps_boot_epoch() {
+        let keep = faults.keeps_boot_epoch();
+        // The outcome records are checked before the epoch's commit (#718): a refusal writes
+        // nothing.
+        let scan = match scan_for_open(
+            &mut volume,
+            if keep { record.boot_epoch } else { next },
+            faults,
+            true,
+        ) {
+            Ok(scan) => scan,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
+        let boot_epoch = if keep {
             record.boot_epoch
         } else {
             let advanced = volume.commit(|tx| {
@@ -1145,17 +1302,39 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 }
             }
         };
-        Self::open(volume, names, options, boot_epoch, true, faults, None)
+        Self::open(volume, names, options, boot_epoch, true, faults, None, scan)
     }
 
     /// A same-boot service restart: keeps the boot epoch, which must be the volume record's
     /// (else [`ObjectError::Stale`]), and writes nothing. Sessions are admitted again; their
     /// sequences continue from their outcome records.
     pub fn resume(
+        volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        boot_epoch: u64,
+    ) -> Result<Self, OpenError<D>> {
+        Self::resume_inner(volume, names, options, boot_epoch, no_faults())
+    }
+
+    /// [`Coordinator::resume`] with deliberate faults armed (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn resume_with_faults(
+        volume: Volume<D>,
+        names: N,
+        options: CoordinatorOptions,
+        boot_epoch: u64,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
+        Self::resume_inner(volume, names, options, boot_epoch, faults)
+    }
+
+    fn resume_inner(
         mut volume: Volume<D>,
         names: N,
         options: CoordinatorOptions,
         boot_epoch: u64,
+        faults: CoordinatorFaults,
     ) -> Result<Self, OpenError<D>> {
         if let Err(error) = check_writer(&volume, &options) {
             return Err(OpenError::new(error, volume));
@@ -1168,23 +1347,50 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
+        let scan = match scan_for_open(&mut volume, boot_epoch, faults, true) {
+            Ok(scan) => scan,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
         Self::open(
             volume,
             names,
             options,
             boot_epoch,
             true,
-            no_faults(),
+            faults,
             inconsistent,
+            scan,
         )
     }
 
     /// A coordinator that never writes: no boot epoch advance, no session admitted; reads and
     /// inquiries only.
-    pub fn read_only(mut volume: Volume<D>, names: N) -> Result<Self, OpenError<D>> {
+    pub fn read_only(volume: Volume<D>, names: N) -> Result<Self, OpenError<D>> {
+        Self::read_only_inner(volume, names, no_faults())
+    }
+
+    /// [`Coordinator::read_only`] with deliberate faults armed (tests only).
+    #[cfg(feature = "test-hooks")]
+    pub fn read_only_with_faults(
+        volume: Volume<D>,
+        names: N,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
+        Self::read_only_inner(volume, names, faults)
+    }
+
+    fn read_only_inner(
+        mut volume: Volume<D>,
+        names: N,
+        faults: CoordinatorFaults,
+    ) -> Result<Self, OpenError<D>> {
         let boot_epoch = volume.volume_record().boot_epoch;
         let inconsistent = match check_orphan_state(&mut volume, &names) {
             Ok(found) => found,
+            Err(error) => return Err(OpenError::new(error, volume)),
+        };
+        let scan = match scan_for_open(&mut volume, boot_epoch, faults, false) {
+            Ok(scan) => scan,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
         Self::open(
@@ -1193,13 +1399,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             CoordinatorOptions::default(),
             boot_epoch,
             false,
-            no_faults(),
+            faults,
             inconsistent,
+            scan,
         )
     }
 
-    /// Opens on a volume whose orphan state `check_orphan_state` judged: `inconsistent` opens
-    /// it failed closed ([`Coordinator::cleanup_error`]) before anyone is admitted.
+    /// Opens on a volume whose orphan state `check_orphan_state` judged (`inconsistent` opens
+    /// it failed closed, [`Coordinator::cleanup_error`], before anyone is admitted) and whose
+    /// outcome records `scan_for_open` passed, for `boot_epoch`, with the session sets it
+    /// reserved and filled before anything was written: only this boot's recorded sessions
+    /// are held (#718), at most `MAX_SESSIONS` (the pass refused more).
+    #[allow(clippy::too_many_arguments)]
     fn open(
         mut volume: Volume<D>,
         names: N,
@@ -1208,11 +1419,15 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         writable: bool,
         faults: CoordinatorFaults,
         inconsistent: Option<ObjectError>,
+        scan: OpenScan,
     ) -> Result<Self, OpenError<D>> {
-        let durable = match durable_sessions(&mut volume) {
-            Ok(durable) => durable,
-            Err(error) => return Err(OpenError::new(error, volume)),
-        };
+        // Negative control only: what the open before #718 held, every record's session.
+        if faults.loads_every_record() {
+            match every_session(&mut volume) {
+                Ok(every) => drop(every),
+                Err(error) => return Err(OpenError::new(error, volume)),
+            }
+        }
         // Mount-time cleanup (#545): every temporary of an earlier boot is abandoned, since
         // its session can never be admitted again; unlinked files are always eligible.
         let orphans_waiting = if inconsistent.is_some() {
@@ -1223,23 +1438,6 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(error) => return Err(OpenError::new(error, volume)),
             }
         };
-        // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
-        // removed in batches by later commits; until then they are refused like any session of
-        // an earlier boot and inquiry does not answer for them.
-        let keep_from = if faults.retires_previous() {
-            boot_epoch
-        } else {
-            boot_epoch.saturating_sub(1)
-        };
-        // Inserted one by one rather than collected: collecting into a set links a slice sort
-        // (#711).
-        let mut retiring = BTreeSet::new();
-        for session in durable
-            .iter()
-            .filter(|session| session.boot_epoch() < keep_from)
-        {
-            retiring.insert(*session);
-        }
         Ok(Self {
             volume,
             names,
@@ -1247,9 +1445,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             writable,
             options,
             sessions: Sessions::default(),
-            durable,
-            retiring,
-            retired: BTreeSet::new(),
+            durable: scan.durable,
+            retired: scan.retired,
+            backlog: scan.backlog,
+            keep_from: scan.keep_from,
             released: Vec::new(),
             building: Vec::new(),
             queue: VecDeque::new(),
@@ -1307,16 +1506,51 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// Sessions counted against the bound: with an outcome record, or admitted.
     pub fn sessions_counted(&self) -> usize {
         // Counted without collecting a set (which links a slice sort, #711): each durable
-        // session of this boot, then each admitted one of this boot without a record.
+        // session (only this boot's are held, #718), then each admitted one of this boot
+        // without a record.
         let current = |session: &&SessionId| session.boot_epoch() == self.boot_epoch;
-        let durable = self.durable.iter().filter(current).count();
         let admitted = self
             .sessions
             .keys()
             .filter(current)
             .filter(|session| !self.durable.contains(session))
             .count();
-        durable + admitted
+        self.durable.len() + admitted
+    }
+
+    /// Records of boots older than the previous one still on the volume (#718): counted when
+    /// the coordinator opened and lowered by each published retirement batch. The storage
+    /// service reports it above [`BACKLOG_NOTICE_RECORDS`].
+    pub const fn retirement_backlog(&self) -> usize {
+        self.backlog
+    }
+
+    /// Fills the recorded set's remaining room with sessions no request uses (epoch
+    /// `u64::MAX`), so the next commit finds it full (tests only, #718: no production path can
+    /// fill it past the sessions `admit` counted).
+    #[cfg(feature = "test-hooks")]
+    pub fn fill_recorded_set(&mut self) {
+        let mut number = 0;
+        while !self.durable.is_full() {
+            let _ = self.durable.insert(SessionId::new(u64::MAX, number));
+            number += 1;
+        }
+    }
+
+    /// The session vectors' lengths and capacities, `(name, length, capacity)` (tests only,
+    /// #718): the admitted sessions grow within [`MAX_SESSIONS`]; the durable set holds
+    /// exactly [`MAX_SESSIONS`] of room and the ended set twice that, from the open on.
+    #[cfg(feature = "test-hooks")]
+    pub fn session_vectors(&self) -> [(&'static str, usize, usize); 3] {
+        [
+            (
+                "sessions",
+                self.sessions.0.len(),
+                self.sessions.0.capacity(),
+            ),
+            ("durable", self.durable.0.len(), self.durable.0.capacity()),
+            ("ended", self.retired.0.len(), self.retired.0.capacity()),
+        ]
     }
 
     pub const fn volume(&self) -> &Volume<D> {
@@ -1393,7 +1627,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// Whether housekeeping (retirement or orphan cleanup) has work: the service runs it with
     /// idle [`Coordinator::run_once`] calls.
     pub fn housekeeping_pending(&self) -> bool {
-        !self.retiring.is_empty() || self.orphans_waiting
+        self.retiring() > 0 || self.orphans_waiting
     }
 
     /// Admits `session` for mutating requests and returns its latest recorded sequence (0 if
@@ -1429,7 +1663,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// by a later commit, and until then it is not admitted again. The end is complete, and
     /// [`Coordinator::take_released`] returns the session, once the abandonment is durable and
     /// the record removed (at once, when it had no record). Works for a
-    /// session of an earlier boot that still has a record (after its client's inquiry).
+    /// session of an earlier boot that still has a record (after its client's inquiry), found
+    /// on the volume (#718); at most [`MAX_SESSIONS`] such ends wait at once, and one more is
+    /// refused ([`ObjectError::NoSpace`], nothing written) until their records are removed.
     /// Refused while it has a request outstanding, and for a session neither admitted by
     /// this coordinator nor holding a record.
     ///
@@ -1447,21 +1683,47 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Some(_) => true,
             None => false,
         };
-        let recorded = self.durable.contains(&session);
+        // This boot's records are held; an earlier boot's are read from the volume (#718).
+        let current = session.boot_epoch() == self.boot_epoch;
+        let recorded = if current {
+            self.durable.contains(&session)
+        } else {
+            self.read_outcome(&session)?.is_some()
+        };
         // Only a session this coordinator admitted or one holding a record can end, so the
         // ended set stays bounded by what was admitted.
         if !admitted && !recorded {
             return Err(ObjectError::InvalidName);
         }
+        // Ends of earlier boots' sessions (the engine API's; the service never makes them)
+        // are held until their records go, so at most `MAX_SESSIONS` at once (#718).
+        if !current
+            && !self.retired.contains(&session)
+            && self
+                .retired
+                .iter()
+                .filter(|ended| ended.boot_epoch() != self.boot_epoch)
+                .count()
+                >= MAX_SESSIONS
+        {
+            return Err(ObjectError::NoSpace);
+        }
+        // The ended set's room is checked before anything is written (#718). By the bound it
+        // cannot be full: this boot's ends are recorded sessions (at most `MAX_SESSIONS`) and
+        // earlier boots' are capped just above, so at most `MAX_ENDED`; a full set (or none,
+        // on a read-only coordinator, which `check_live` already refused) is `NoSpace`.
+        if recorded && !self.retired.contains(&session) && self.retired.is_full() {
+            return Err(ObjectError::NoSpace);
+        }
         self.abandon_temporaries(&session)?;
-        self.sessions.remove(&session);
         if recorded {
-            // Kept out until its record is removed by a later retirement commit.
-            self.retiring.insert(session);
-            self.retired.insert(session);
+            // Kept out until its record is removed by a later retirement commit. Room was
+            // checked above and nothing since has inserted, so this cannot be refused.
+            self.retired.insert(session)?;
         } else {
             self.released.push(session);
         }
+        self.sessions.remove(&session);
         Ok(())
     }
 
@@ -1914,9 +2176,16 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(all)
     }
 
-    /// Records waiting to be removed (ended sessions and boots older than the previous one).
+    /// Records waiting to be removed (ended sessions and boots older than the previous one):
+    /// the backlog (#718) and the ended sessions of the kept boots (an ended session of an
+    /// older boot is in the backlog already).
     pub fn retiring(&self) -> usize {
-        self.retiring.len()
+        let kept_ends = self
+            .retired
+            .iter()
+            .filter(|session| session.boot_epoch() >= self.keep_from)
+            .count();
+        self.backlog + kept_ends
     }
 
     /// One commit: a group commit of as many queued operations as fit, in queue order; or,
@@ -1957,16 +2226,32 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     // A published client group resets the housekeeping failure count: a
                     // suspended housekeeping is tried again on the next idle call.
                     self.housekeeping_failures = 0;
+                    // The commit is durable: every member is answered as committed, whatever
+                    // follows. The recorded set cannot be full here: a member's session is in
+                    // the set already, or `admit` let it in only while `sessions_counted` (the
+                    // set's length plus the admitted sessions without a record, each of which
+                    // takes at most one slot) was below `max_sessions` <= `MAX_SESSIONS`, the
+                    // set's room. Were it full (an invariant broken), the set neither grows
+                    // nor silently drops the session: the coordinator fails closed (#718), so
+                    // no admission, end or count relies on the incomplete set; the outcome on
+                    // the volume stays authoritative for every exactly-once answer.
+                    let mut overfull = false;
                     for (member, result) in members.iter().zip(results) {
                         let outcome = outcome_of(member.sequence, member.tag, result, generation);
-                        if recorded {
-                            self.durable.insert(member.session);
+                        if recorded && self.durable.insert(member.session).is_err() {
+                            overfull = true;
                         }
                         if let Some(entry) = self.sessions.get_mut(&member.session) {
                             entry.latest = member.sequence;
                         }
                         self.finish(member);
                         completions.push(completion(member, Disposition::Durable(outcome)));
+                    }
+                    if overfull {
+                        // Operations still queued or begun are refused `Corrupt` (nothing of
+                        // them was written), answered by the next `run` or `run_once`; this
+                        // group's completions stay `Durable`.
+                        self.fail_closed(ObjectError::Corrupt);
                     }
                     return Ok(completions);
                 }
@@ -2082,15 +2367,21 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// Removes one batch of retiring records in a commit of its own: [`RETIRE_BATCH`] of
     /// them, or fewer when the volume refuses before writing; if even one is refused, they
-    /// wait (nothing was written) and the refusal counts toward the housekeeping bound.
+    /// wait (nothing was written) and the refusal counts toward the housekeeping bound. The
+    /// batch is the first records in key order of those waiting, as before #718: the backlog's
+    /// read from the volume, then the kept boots' ended sessions.
     fn retire_batch(&mut self) -> Housework {
+        let (batch, from_volume) = match self.retirement_batch() {
+            Ok(found) => found,
+            Err(error) => return Housework::Failed(error),
+        };
         let mut size = RETIRE_BATCH;
-        while !self.retiring.is_empty() {
-            let batch: Vec<SessionId> = self.retiring.iter().take(size).copied().collect();
-            match self.attempt(&[], &[], &batch) {
+        while !batch.is_empty() {
+            let batch = &batch[..size.min(batch.len())];
+            match self.attempt(&[], &[], batch) {
                 Attempt::Committed { .. } => {
-                    for session in &batch {
-                        self.retiring.remove(session);
+                    self.backlog = self.backlog.saturating_sub(from_volume.min(batch.len()));
+                    for session in batch {
                         self.durable.remove(session);
                         if self.retired.remove(session) {
                             self.released.push(*session);
@@ -2116,6 +2407,49 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             }
         }
         Housework::Idle
+    }
+
+    /// The next retirement batch, at most [`RETIRE_BATCH`] sessions in key order, and how many
+    /// of them (its first ones) came from the volume: the backlog's records, read from the
+    /// current generation with one cursor (the coordinator is the only writer, so they are
+    /// still there when the batch commits), then the ended sessions of the kept boots. When the
+    /// volume holds fewer backlog records than a batch, the count is corrected to what it holds.
+    fn retirement_batch(&mut self) -> Result<(Vec<SessionId>, usize), ObjectError> {
+        // Nothing to retire: no batch, and nothing allocated for one.
+        if self.retiring() == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let mut batch = Vec::with_capacity(RETIRE_BATCH);
+        if self.backlog > 0 {
+            let security = self.volume.security()?;
+            let mut pages = self.volume.reader()?;
+            let start = [SECURITY_OUTCOME_TAG];
+            let end = outcome_key(&SessionId::new(self.keep_from, 0));
+            let mut cursor = security.range(
+                &mut pages,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )?;
+            while batch.len() < RETIRE_BATCH {
+                let Some(record) = cursor.next(&mut pages)? else {
+                    self.backlog = batch.len();
+                    break;
+                };
+                batch.push(session_of(&record.key).ok_or(ObjectError::Corrupt)?);
+            }
+        }
+        let from_volume = batch.len();
+        for session in self
+            .retired
+            .iter()
+            .filter(|session| session.boot_epoch() >= self.keep_from)
+        {
+            if batch.len() >= RETIRE_BATCH {
+                break;
+            }
+            batch.push(*session);
+        }
+        Ok((batch, from_volume))
     }
 
     /// One orphan cleanup batch (#545) in a commit of its own, never with requests: unlinked
@@ -2366,11 +2700,131 @@ fn check_writer<D: BlockDevice>(
     Ok(())
 }
 
-/// Every session with an outcome record in the current generation, each record decoded.
-fn durable_sessions<D: BlockDevice>(
+/// Why an outcome record cannot be served (#718: the open-time pass and the outcome report).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutcomeFault {
+    /// The key is not the tag and a 16-byte session ID ([`ObjectError::Corrupt`]).
+    KeyLength,
+    /// The volume's features do not announce outcome records: an engine that does not know
+    /// them would have served around it ([`ObjectError::Unsupported`]).
+    NotAnnounced,
+    /// The value does not decode ([`Outcome::decode`]'s error).
+    Undecodable(ObjectError),
+    /// Published after the volume's generation ([`ObjectError::Corrupt`]).
+    NewerThanVolume,
+    /// Epoch 0, which no boot has: `start_boot` makes epoch 1 or later
+    /// ([`ObjectError::Corrupt`]).
+    EpochZero,
+    /// An epoch above the volume record's boot epoch, which no boot of this volume has had
+    /// ([`ObjectError::Corrupt`]).
+    FutureEpoch,
+    /// The record past [`MAX_SESSIONS`] in its epoch, more than admission allows
+    /// ([`ObjectError::Corrupt`]).
+    EpochOverfull,
+}
+
+impl OutcomeFault {
+    /// The error the coordinator refuses to open with.
+    pub const fn error(self) -> ObjectError {
+        match self {
+            Self::NotAnnounced => ObjectError::Unsupported,
+            Self::Undecodable(error) => error,
+            Self::KeyLength
+            | Self::NewerThanVolume
+            | Self::EpochZero
+            | Self::FutureEpoch
+            | Self::EpochOverfull => ObjectError::Corrupt,
+        }
+    }
+}
+
+/// The first outcome record, in key order, that cannot be served.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OutcomeProblem {
+    /// Its session (epoch and kernel session number), `None` when the key has the wrong length.
+    pub session: Option<SessionId>,
+    pub fault: OutcomeFault,
+}
+
+/// One epoch's outcome records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EpochCount {
+    pub epoch: u64,
+    pub records: u64,
+}
+
+/// What the outcome records of a generation are (#718), from one streaming pass whose memory
+/// does not depend on how many there are: for administration ([`inspect_outcome_records`],
+/// [`RecoveryInspection::outcome_report`]). Read-only; it repairs nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OutcomeReport {
+    /// The volume record's boot epoch: no record may be of a later epoch.
+    pub volume_boot_epoch: u64,
+    /// The generation read.
+    pub generation: u64,
+    /// Records, every one counted, those with a problem included.
+    pub records: u64,
+    /// Epochs with at least one record.
+    pub epochs: u64,
+    /// The highest epochs seen, at most [`REPORT_EPOCHS`], ascending; `listed` are filled.
+    pub highest: [EpochCount; REPORT_EPOCHS],
+    pub listed: usize,
+    /// Records and epochs below the listed ones.
+    pub older_records: u64,
+    pub older_epochs: u64,
+    /// The most records any one epoch holds.
+    pub fullest: u64,
+    /// Records whose key is not a session (counted in `records`, in no epoch).
+    pub unkeyed: u64,
+    /// The first record that cannot be served, and why; `None` when every record can be.
+    pub first_problem: Option<OutcomeProblem>,
+}
+
+impl OutcomeReport {
+    /// The epochs listed, ascending.
+    pub fn listed(&self) -> &[EpochCount] {
+        &self.highest[..self.listed]
+    }
+
+    /// Adds a finished epoch: kept among the highest, the lowest listed one moved to the totals.
+    fn finish_epoch(&mut self, epoch: EpochCount) {
+        self.epochs += 1;
+        self.fullest = self.fullest.max(epoch.records);
+        if self.listed == REPORT_EPOCHS {
+            self.older_records += self.highest[0].records;
+            self.older_epochs += 1;
+            self.highest.copy_within(1.., 0);
+            self.highest[REPORT_EPOCHS - 1] = epoch;
+        } else {
+            self.highest[self.listed] = epoch;
+            self.listed += 1;
+        }
+    }
+}
+
+/// What the pass found besides the report: records of epochs below `keep_from`, and of
+/// epoch `current`.
+struct Scanned {
+    report: OutcomeReport,
+    below: usize,
+    current: usize,
+}
+
+/// The one pass over the outcome records of the current generation (#718): one cursor, one
+/// decoded leaf, one counter per epoch (records are in key order, so by epoch). Each record
+/// is checked in the order the open always checked it (key length, features, decode,
+/// generation), then for epoch 0, an epoch above the volume record's (unless
+/// `check_epochs` is false: a negative control) and the bound per epoch. With `stop`, it
+/// stops at the first problem.
+fn scan_outcomes<D: BlockDevice>(
     volume: &mut Volume<D>,
-) -> Result<BTreeSet<SessionId>, ObjectError> {
+    keep_from: u64,
+    current: u64,
+    check_epochs: bool,
+    stop: bool,
+) -> Result<Scanned, ObjectError> {
     let generation = volume.generation();
+    let volume_boot_epoch = volume.volume_record().boot_epoch;
     let featured = volume.selector().features.incompatible & INCOMPAT_OUTCOME_RECORDS != 0;
     let security: BTree = volume.security()?;
     let mut pages = volume.reader()?;
@@ -2381,22 +2835,201 @@ fn durable_sessions<D: BlockDevice>(
         Bound::Included(&start[..]),
         Bound::Excluded(&end[..]),
     )?;
-    let mut found = BTreeSet::new();
+    let mut scanned = Scanned {
+        report: OutcomeReport {
+            volume_boot_epoch,
+            generation,
+            ..OutcomeReport::default()
+        },
+        below: 0,
+        current: 0,
+    };
+    let report = &mut scanned.report;
+    let mut epoch: Option<EpochCount> = None;
     while let Some(record) = cursor.next(&mut pages)? {
-        let bytes: [u8; SESSION_ID_BYTES] = record
-            .key
-            .get(1..)
-            .and_then(|body| body.try_into().ok())
-            .ok_or(ObjectError::Corrupt)?;
-        // A record the volume's features do not announce: an engine that does not know
-        // outcome records would have served around it.
-        if !featured {
-            return Err(ObjectError::Unsupported);
+        report.records += 1;
+        let session = session_of(&record.key);
+        let fault = match session {
+            Some(session) => {
+                let id = session.boot_epoch();
+                match &mut epoch {
+                    Some(open) if open.epoch == id => open.records += 1,
+                    _ => {
+                        if let Some(done) = epoch.take() {
+                            report.finish_epoch(done);
+                        }
+                        epoch = Some(EpochCount {
+                            epoch: id,
+                            records: 1,
+                        });
+                    }
+                }
+                if id < keep_from {
+                    scanned.below += 1;
+                }
+                if id == current {
+                    scanned.current += 1;
+                }
+                if !featured {
+                    Some(OutcomeFault::NotAnnounced)
+                } else {
+                    // `decode_current`'s two checks, told apart for the report.
+                    match Outcome::decode(&record.value) {
+                        Err(error) => Some(OutcomeFault::Undecodable(error)),
+                        Ok(outcome) if outcome.generation > generation => {
+                            Some(OutcomeFault::NewerThanVolume)
+                        }
+                        Ok(_) if id == 0 => Some(OutcomeFault::EpochZero),
+                        Ok(_) if check_epochs && id > volume_boot_epoch => {
+                            Some(OutcomeFault::FutureEpoch)
+                        }
+                        Ok(_) if epoch.is_some_and(|open| open.records > MAX_SESSIONS as u64) => {
+                            Some(OutcomeFault::EpochOverfull)
+                        }
+                        Ok(_) => None,
+                    }
+                }
+            }
+            None => {
+                report.unkeyed += 1;
+                Some(OutcomeFault::KeyLength)
+            }
+        };
+        if let Some(fault) = fault {
+            if report.first_problem.is_none() {
+                report.first_problem = Some(OutcomeProblem { session, fault });
+                if stop {
+                    break;
+                }
+            }
         }
-        decode_current(&record.value, generation)?;
-        found.insert(SessionId(bytes));
+    }
+    if let Some(done) = epoch {
+        report.finish_epoch(done);
+    }
+    Ok(scanned)
+}
+
+/// What the open needs, all of it found or reserved before anything is written.
+struct OpenScan {
+    /// Records below `keep_from`: the retirement backlog.
+    backlog: usize,
+    keep_from: u64,
+    /// The current boot's recorded sessions, in their reserved room (no room when read-only).
+    durable: SessionSet,
+    /// The ended sessions' room (none when read-only).
+    retired: SessionSet,
+}
+
+/// The open-time pass for a coordinator of `boot_epoch` (#718), before anything is written:
+/// a record that cannot be served refuses the open with its error. A writable coordinator's
+/// two session sets are reserved here too, and the current boot's recorded sessions read into
+/// the first, so a heap that cannot give the room refuses the open ([`ObjectError::NoSpace`])
+/// before `start_boot`'s epoch commit. A read-only coordinator admits and ends nothing: its
+/// sets have no room and nothing is read into them.
+fn scan_for_open<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    boot_epoch: u64,
+    faults: CoordinatorFaults,
+    writable: bool,
+) -> Result<OpenScan, ObjectError> {
+    // Owner decision (2026-12-07): keep the previous boot's records only. Older ones are
+    // removed in batches by later commits; until then they are refused like any session of
+    // an earlier boot and inquiry does not answer for them.
+    let keep_from = if faults.retires_previous() {
+        boot_epoch
+    } else {
+        boot_epoch.saturating_sub(1)
+    };
+    let scanned = scan_outcomes(
+        volume,
+        keep_from,
+        boot_epoch,
+        !faults.skips_epoch_check(),
+        true,
+    )?;
+    if let Some(problem) = scanned.report.first_problem {
+        return Err(problem.fault.error());
+    }
+    let (durable, retired) = if writable {
+        if faults.refuses_session_room() {
+            return Err(ObjectError::NoSpace);
+        }
+        let durable = current_sessions(volume, boot_epoch, scanned.current)?;
+        (durable, SessionSet::reserved(MAX_ENDED)?)
+    } else {
+        (SessionSet::default(), SessionSet::default())
+    };
+    Ok(OpenScan {
+        backlog: scanned.below,
+        keep_from,
+        durable,
+        retired,
+    })
+}
+
+/// The session an outcome key names, if it has the right length.
+fn session_of(key: &[u8]) -> Option<SessionId> {
+    key.get(1..)
+        .and_then(|body| <[u8; SESSION_ID_BYTES]>::try_from(body).ok())
+        .map(SessionId)
+}
+
+/// The recorded sessions of `epoch`, `count` of them as the pass found (at most
+/// [`MAX_SESSIONS`]), read in key order into a set reserved at [`MAX_SESSIONS`].
+fn current_sessions<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    epoch: u64,
+    count: usize,
+) -> Result<SessionSet, ObjectError> {
+    let mut found = SessionSet::reserved(MAX_SESSIONS)?;
+    if count == 0 {
+        return Ok(found);
+    }
+    let security: BTree = volume.security()?;
+    let mut pages = volume.reader()?;
+    let start = outcome_key(&SessionId::new(epoch, 0));
+    let next = epoch
+        .checked_add(1)
+        .map(|next| outcome_key(&SessionId::new(next, 0)));
+    let past_tag = [SECURITY_OUTCOME_TAG + 1];
+    let end: &[u8] = match &next {
+        Some(next) => next,
+        None => &past_tag,
+    };
+    let mut cursor = security.range(
+        &mut pages,
+        Bound::Included(&start[..]),
+        Bound::Excluded(end),
+    )?;
+    while let Some(record) = cursor.next(&mut pages)? {
+        // The generation the pass read: the same records, so never more than it counted.
+        if found.0.len() == count {
+            return Err(ObjectError::Corrupt);
+        }
+        found
+            .0
+            .push(session_of(&record.key).ok_or(ObjectError::Corrupt)?);
     }
     Ok(found)
+}
+
+/// Every recorded session, as the open before #718 held them (a negative control only).
+fn every_session<D: BlockDevice>(volume: &mut Volume<D>) -> Result<Vec<SessionId>, ObjectError> {
+    let security: BTree = volume.security()?;
+    let mut pages = volume.reader()?;
+    let start = [SECURITY_OUTCOME_TAG];
+    let end = [SECURITY_OUTCOME_TAG + 1];
+    let mut cursor = security.range(
+        &mut pages,
+        Bound::Included(&start[..]),
+        Bound::Excluded(&end[..]),
+    )?;
+    let mut every = Vec::new();
+    while let Some(record) = cursor.next(&mut pages)? {
+        every.push(session_of(&record.key).ok_or(ObjectError::Corrupt)?);
+    }
+    Ok(every)
 }
 
 /// Decodes an outcome record of a volume at `generation`. A record published after that
@@ -2412,12 +3045,50 @@ fn decode_current(value: &[u8], generation: u64) -> Result<Outcome, ObjectError>
 }
 
 /// Checks every outcome record of the current generation (host and administrative, beside
-/// `check_volume_namespace`, which does not decode outcome records): a 0x05 record on a
-/// volume without [`INCOMPAT_OUTCOME_RECORDS`] is [`ObjectError::Unsupported`]; a record that
-/// does not decode, or whose generation is above the volume's, is refused as the decoder
-/// refuses it. Returns how many records there are.
+/// `check_volume_namespace`, which does not decode outcome records) with the coordinator's
+/// open-time pass (#718): a 0x05 record on a volume without [`INCOMPAT_OUTCOME_RECORDS`] is
+/// [`ObjectError::Unsupported`]; a record that does not decode, or whose generation is above
+/// the volume's, is refused as the decoder refuses it; a record of epoch 0 or of an epoch
+/// above the volume record's boot epoch, and an epoch with more than [`MAX_SESSIONS`]
+/// records, are [`ObjectError::Corrupt`]. Returns how many records there are.
 pub fn check_outcome_records<D: BlockDevice>(volume: &mut Volume<D>) -> Result<usize, ObjectError> {
-    durable_sessions(volume).map(|found| found.len())
+    let scanned = scan_outcomes(volume, 0, 0, true, true)?;
+    match scanned.report.first_problem {
+        Some(problem) => Err(problem.fault.error()),
+        None => Ok(scanned.report.records as usize),
+    }
+}
+
+/// The outcome report of the current generation (#718): the same pass as
+/// [`check_outcome_records`], run to the end, in memory that does not grow with the records.
+/// Only a device or tree error is an error; what is wrong with the records is in the report.
+pub fn inspect_outcome_records<D: BlockDevice>(
+    volume: &mut Volume<D>,
+) -> Result<OutcomeReport, ObjectError> {
+    scan_outcomes(volume, 0, 0, true, false).map(|scanned| scanned.report)
+}
+
+impl<D: BlockDevice> RecoveryInspection<D> {
+    /// The outcome report of the inspected generation (#718, [`inspect_outcome_records`]):
+    /// for an administrator after the coordinator refused to open. Read-only, and it repairs
+    /// nothing.
+    pub fn outcome_report(&mut self) -> Result<OutcomeReport, ObjectError> {
+        inspect_outcome_records(self.inspected())
+    }
+}
+
+/// Makes room for one more item without letting the capacity pass `bound` (#718): when full,
+/// the capacity doubles (at least 4), capped at `bound`, reserved exactly. Past the bound (a
+/// caller's invariant broken) it grows by one rather than fail.
+fn grow_within<T>(items: &mut Vec<T>, bound: usize) {
+    if items.len() < items.capacity() {
+        return;
+    }
+    let target = (items.capacity() * 2)
+        .max(4)
+        .min(bound)
+        .max(items.len() + 1);
+    items.reserve_exact(target - items.len());
 }
 
 /// Gives a vector's spare memory back after a removal, as a map's nodes would be (#711): once
@@ -2647,5 +3318,86 @@ mod tests {
             }
             same(&sessions, &model);
         }
+    }
+
+    /// #718: the session sets match `BTreeSet`, the set they replace, and keep exactly the room
+    /// reserved at their bound, filled to it and emptied again.
+    #[test]
+    fn session_sets_match_a_btree_set_and_keep_their_reserved_capacity() {
+        const BOUND: usize = 300;
+        for seed in 1..=16u64 {
+            let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let mut set = SessionSet::reserved(BOUND).unwrap();
+            let mut model = std::collections::BTreeSet::new();
+            for _ in 0..6_000 {
+                let roll = rng.next();
+                // At most `BOUND` distinct IDs, so the callers' bound holds.
+                let id = SessionId::new(roll % 3, (roll >> 8) % 100);
+                // Inserts dominate in bursts, so the set fills to the bound and empties again.
+                if (roll >> 59) < 18 || (model.contains(&id) && (roll >> 59) < 22) {
+                    set.insert(id).unwrap();
+                    model.insert(id);
+                } else {
+                    assert_eq!(set.remove(&id), model.remove(&id));
+                }
+                assert!(set.len() <= BOUND);
+                assert_eq!(set.0.capacity(), BOUND);
+                assert_eq!(set.contains(&id), model.contains(&id));
+            }
+            assert!(set.iter().eq(model.iter()));
+        }
+    }
+
+    /// #718 review L1 and L3: a full set refuses a new session and stays as it was, in every
+    /// build (no reallocation past its room); a present session is still accepted; a set with
+    /// no room (a read-only coordinator's) refuses every session.
+    #[test]
+    fn a_full_session_set_refuses_and_never_grows() {
+        let mut set = SessionSet::reserved(4).unwrap();
+        for number in 0..4 {
+            set.insert(SessionId::new(1, number)).unwrap();
+        }
+        assert!(set.is_full());
+        assert_eq!(set.insert(SessionId::new(1, 99)), Err(ObjectError::NoSpace));
+        assert_eq!(set.0.capacity(), 4);
+        assert_eq!(set.len(), 4);
+        assert!(!set.contains(&SessionId::new(1, 99)));
+        assert_eq!(set.insert(SessionId::new(1, 2)), Ok(()), "already present");
+        assert!(set.remove(&SessionId::new(1, 0)));
+        assert_eq!(set.insert(SessionId::new(1, 99)), Ok(()));
+        assert_eq!(set.0.capacity(), 4);
+        let mut none = SessionSet::default();
+        assert_eq!(none.insert(SessionId::new(1, 1)), Err(ObjectError::NoSpace));
+        assert_eq!(none.0.capacity(), 0);
+    }
+
+    #[test]
+    fn growing_within_a_bound_doubles_up_to_it_and_never_past() {
+        let mut items: Vec<u64> = Vec::new();
+        let mut capacities = Vec::new();
+        for item in 0..MAX_SESSIONS as u64 {
+            grow_within(&mut items, MAX_SESSIONS);
+            items.push(item);
+            if capacities.last() != Some(&items.capacity()) {
+                capacities.push(items.capacity());
+            }
+        }
+        assert_eq!(
+            capacities,
+            [4, 8, 16, 32, 64, 128, 256, 512, 1024],
+            "doubling from 4 to the bound"
+        );
+        // After a shrink to an odd capacity, growth stops at the bound.
+        items.truncate(300);
+        give_back_spare(&mut items);
+        items.truncate(150);
+        give_back_spare(&mut items);
+        assert_eq!(items.capacity(), 300);
+        while items.len() < MAX_SESSIONS {
+            grow_within(&mut items, MAX_SESSIONS);
+            items.push(0);
+            assert!(items.capacity() <= MAX_SESSIONS, "{}", items.capacity());
+        }
+        assert_eq!(items.capacity(), MAX_SESSIONS);
     }
 }

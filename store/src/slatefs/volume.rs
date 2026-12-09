@@ -1655,6 +1655,11 @@ impl<D: BlockDevice> RecoveryInspection<D> {
         self.volume.generation()
     }
 
+    /// The inspection's page cache counters (#718: what its reads hold).
+    pub const fn cache_stats(&self) -> CacheStats {
+        self.volume.cache_stats()
+    }
+
     pub const fn selector(&self) -> &Selector {
         self.volume.selector()
     }

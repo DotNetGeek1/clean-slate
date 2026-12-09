@@ -85,7 +85,15 @@
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
 //! constants, the session tables at `MAX_SESSIONS` included. An ended session is kept only
-//! until its outcome record is retired, so nothing grows with the sessions ended in a boot.
+//! until its outcome record is retired, so nothing grows with the sessions ended in a boot;
+//! and since #718 nothing grows with the outcome records of earlier boots, which stay on the
+//! volume ([`Notice::OutcomeBacklog`] reports more than [`BACKLOG_NOTICE_RECORDS`] of them).
+//!
+//! **Open refusals** (#718). A coordinator that refuses to open (an impossible set of outcome
+//! records is `Corrupt`, refused before anything is written) is reported
+//! ([`Notice::OpenFailed`]) and nothing is served; read-only inspection is offered as for a
+//! mount refusal ([`SlateService::into_recovery_inspection`]), with an outcome-record report.
+//! Nothing repairs the volume.
 
 use alloc::boxed::Box;
 use alloc::collections::{BTreeMap, VecDeque};
@@ -105,13 +113,14 @@ use clean_slate_service_fixtures::{
     STORAGE_SERVICE_HEAP_BYTES,
 };
 
+use crate::slatefs::BACKLOG_NOTICE_RECORDS;
 use crate::slatefs::{
     Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
     MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
     RecoveryInspection, RequestTag, ResultObject, Scope, SessionId, SlateError, Volume,
     DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS,
     INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
-    MAX_SESSIONS, PAGE_SIZE, SELECTOR_MAGIC, TEMPORARY_NAME,
+    MAX_SESSIONS, PAGE_SIZE, RETIRE_BATCH, SELECTOR_MAGIC, TEMPORARY_NAME,
 };
 use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
 
@@ -128,11 +137,17 @@ pub const SERVICE_HELD_PAYLOAD_BYTES: usize = MAX_IO_BYTES;
 /// The bound on the cache's index per cached page that the #557 tests pin (125 bytes
 /// measured; 160 allowed).
 pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
-/// The bound on what one session costs in the session tables, each of which holds at most
-/// `MAX_SESSIONS` entries: the coordinator's session map (16-byte ID, 24-byte state), its
-/// durable set (16) and its set of ended sessions awaiting retirement (16); this module's
-/// holder binding (16), ended map (16), queued end (16) and acknowledgeable end (16); with
-/// ordered-map node overhead. The host measurement checks the per-session figure.
+/// The bound on what one session costs in the session tables: the coordinator's admitted
+/// sessions (16-byte ID, 24-byte state), its durable set (16) and its set of ended sessions
+/// awaiting retirement (16), sorted vectors; this module's holder binding (16), ended map
+/// (16), queued end (16) and acknowledgeable end (16), with ordered-map node overhead. Each
+/// holds at most `MAX_SESSIONS` entries through this module, whose sessions are all of the
+/// current boot. That is true of the durable set only since #718 (corrected then): before, it
+/// held every outcome record on the volume, the previous boot's and every unretired older
+/// boot's included; now it holds this boot's recorded sessions only and older records stay
+/// on the volume. (The engine's own bound on the ended set is twice `MAX_SESSIONS`: ends of
+/// earlier boots' sessions, which this module never makes, have their own `MAX_SESSIONS`.)
+/// The host measurement checks the per-session figure.
 pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
 /// Served requests between two housekeeping steps under sustained load
 /// ([`SlateService::after_completion`]).
@@ -504,8 +519,12 @@ pub enum Notice {
     /// The volume has features this build of the service cannot serve (these bits): today
     /// only encrypted extents (bit 0), for which it would need keys it cannot attach yet.
     UnservableFeatures { present: u64 },
-    /// The coordinator could not open.
+    /// The coordinator could not open (read-only inspection is offered, #718).
     OpenFailed(ObjectError),
+    /// More outcome records of earlier boots wait for retirement than
+    /// [`BACKLOG_NOTICE_RECORDS`] (#718): this many. They are retired in the background, as
+    /// before; nothing is refused.
+    OutcomeBacklog { records: usize },
     /// Serving, with this boot epoch (for the kernel's handover, #709).
     Serving { boot_epoch: u64, resumed: bool },
     /// The mount found the selector copies degraded; `restored` says whether the mount put
@@ -530,6 +549,7 @@ impl Notice {
             Self::MissingFeatures { .. } => "missing-features",
             Self::UnservableFeatures { .. } => "unservable-features",
             Self::OpenFailed(_) => "open-failed",
+            Self::OutcomeBacklog { .. } => "outcome-backlog",
             Self::Serving { .. } => "serving",
             Self::DegradedRedundancy { .. } => "degraded-redundancy",
             Self::CleanupFailedClosed(_) => "cleanup-failed-closed",
@@ -579,7 +599,14 @@ impl fmt::Display for Notice {
             Self::OpenFailed(error) => write!(
                 f,
                 "storage: the SlateFS volume could not be opened for writing ({error:?}); \
-                 nothing is served."
+                 nothing is served. Administrative recovery \
+                 (read-only inspection, with an outcome-record report) is available on request."
+            ),
+            Self::OutcomeBacklog { records } => write!(
+                f,
+                "storage: {records} outcome records of earlier boots wait for retirement (more \
+                 than {BACKLOG_NOTICE_RECORDS}); they are removed in the background, \
+                 {RETIRE_BATCH} per housekeeping commit."
             ),
             Self::Serving {
                 boot_epoch,
@@ -639,8 +666,10 @@ enum State<D> {
     Serving(Box<Coordinator<D, ServiceNames>>),
     /// Mount refused: the device, untouched by this module after the refusal.
     MountRefused(D),
-    /// Mounted but not opened (boot refused, or the coordinator refused to open).
+    /// Mounted but not opened (the boot plan or the volume's features refused).
     Closed(Box<Volume<D>>),
+    /// Mounted, and the coordinator refused to open (#718: read-only inspection is offered).
+    OpenRefused(Box<Volume<D>>),
     /// Reopening failed after an unknown outcome.
     Lost,
 }
@@ -761,14 +790,27 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                     resumed: handed_over.is_some(),
                 });
                 service.state = State::Serving(Box::new(coordinator));
+                service.check_backlog();
                 service.check_health();
             }
             Err(error) => {
                 service.notice(Notice::OpenFailed(error.error));
-                service.state = State::Closed(error.volume);
+                service.state = State::OpenRefused(error.volume);
             }
         }
         service
+    }
+
+    /// Reports a backlog of earlier boots' outcome records above [`BACKLOG_NOTICE_RECORDS`]
+    /// (#718), once per open: it only shrinks while the coordinator lives.
+    fn check_backlog(&mut self) {
+        let State::Serving(coordinator) = &self.state else {
+            return;
+        };
+        let records = coordinator.retirement_backlog();
+        if records > BACKLOG_NOTICE_RECORDS {
+            self.notice(Notice::OutcomeBacklog { records });
+        }
     }
 
     /// Queues a notice: at most one of each kind waits; a repeat is counted.
@@ -853,18 +895,24 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         match self.state {
             State::Serving(coordinator) => Some(coordinator.into_parts().0.into_device()),
             State::MountRefused(device) => Some(device),
-            State::Closed(volume) => Some(volume.into_device()),
+            State::Closed(volume) | State::OpenRefused(volume) => Some(volume.into_device()),
             State::Lost => None,
         }
     }
 
-    /// The administrative path for a volume normal mount refused: read-only inspection. An
-    /// explicit call; the service never makes it on its own. `None` when the mount was not
-    /// refused; `Some(Err)` when not even inspection can open a generation.
+    /// The administrative path for a volume normal mount refused, or whose coordinator refused
+    /// to open (#718): read-only inspection, which never writes; its
+    /// [`RecoveryInspection::outcome_report`] says what is wrong with the outcome records. An
+    /// explicit call; the service never makes it on its own, and nothing repairs. `None` when
+    /// neither was refused; `Some(Err)` when not even inspection can open a generation.
     #[allow(clippy::type_complexity)]
     pub fn into_recovery_inspection(self) -> Option<Result<RecoveryInspection<D>, MountError<D>>> {
         match self.state {
             State::MountRefused(device) => Some(RecoveryInspection::open_for_recovery(device)),
+            // Giving up the read-write volume writes nothing: its cache holds clean pages only.
+            State::OpenRefused(volume) => {
+                Some(RecoveryInspection::open_for_recovery(volume.into_device()))
+            }
             _ => None,
         }
     }
@@ -1122,10 +1170,11 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                     }
                 }
                 self.state = State::Serving(Box::new(coordinator));
+                self.check_backlog();
             }
             Err(error) => {
                 self.notice(Notice::OpenFailed(error.error));
-                self.state = State::Closed(error.volume);
+                self.state = State::OpenRefused(error.volume);
                 self.drop_pending_ends();
             }
         }
