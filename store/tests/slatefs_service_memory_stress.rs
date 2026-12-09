@@ -10,7 +10,11 @@
 //! 2. **`MAX_SESSIONS` admitted, each with a durable outcome record**: 1,024 sessions each run
 //!    a create through the service; the coordinator counts 1,024, an inquiry finds every
 //!    record on the volume, the coordinator's own bound refuses one more, and so does the
-//!    service's holder cap (`NoSpace`).
+//!    service's writer cap (`NoSpace`). In the "2 sessions" and "all five" runs the reader
+//!    table (#725) is then filled too: `MAX_READER_SESSIONS` further sessions each send an
+//!    authorised `COMMIT` and are bound as readers, one more is refused (`NoSpace`), and the
+//!    table's growth is measured against the `session_tables` line beside the 1,024 recorded
+//!    sessions'.
 //! 3. **A retirement backlog**: two earlier boots of 1,024 recorded sessions each, so the
 //!    measured boot opens with 1,024 records of boot E − 2 waiting for retirement and 1,024 of
 //!    E − 1 kept; then this boot's 1,024 sessions are ended with no housekeeping between, so
@@ -104,7 +108,7 @@ use clean_slate_store::slatefs::{
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
     ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, HEADROOM_FLOOR_BYTES,
-    SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES,
+    MAX_READER_SESSIONS, SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES,
     SESSION_TABLE_BYTES_PER_SESSION, TRANSACTION_WORKING_BYTES,
 };
 
@@ -643,6 +647,13 @@ const CREEP_MARGIN_BYTES: usize = 4 * 1024;
 /// is 1,485,447 B), so each category is also checked against its own line (`Categories`).
 const GROUP_TRANSIENT_BOUND_BYTES: usize =
     DIRTY_PLAN_BYTES + SERVICE_HELD_PAYLOAD_BYTES + TRANSACTION_WORKING_BYTES;
+/// The bound on one reader-table entry (#725): a 16-byte binding in an ordered map's nodes.
+/// MEASURED about 35 B (the map's nodes at 1,024 entries, nearly sequential keys); 48 allowed.
+const READER_BINDING_BYTES_MAX: usize = 48;
+/// What the `session_tables` line must keep to spare with the session structures at 1,024
+/// recorded sessions and a full reader table (owner decision on #725, 2026-12-09: the reader
+/// table is covered inside that line, by measurement, with at least this much left).
+const SESSION_TABLES_SPARE_MIN_BYTES: usize = 16 * 1024;
 
 const STRESS_ENV: &str = "SLATEFS_SERVICE_STRESS";
 
@@ -1013,12 +1024,38 @@ fn prove_sessions(rig: &mut Rig, first: u64) {
         coordinator.admit(SessionId::new(epoch, first + 2 * MAX_SESSIONS as u64)),
         Err(ObjectError::NoSpace)
     );
-    // The service's holder cap, which refuses before the coordinator is asked.
-    assert_eq!(rig.service.holder_bindings(), MAX_SESSIONS);
+    // The service's writer cap, which refuses before the coordinator is asked (#725: the
+    // writer table counted on its own; a session that only read is in the reader table).
+    assert_eq!(rig.service.writer_bindings(), MAX_SESSIONS);
     assert_eq!(
         rig.create(first + MAX_SESSIONS as u64, "x"),
         V2Status::NoSpace
     );
+}
+
+/// The reader table at its cap (#725): each of `sessions` (`MAX_READER_SESSIONS` numbers no
+/// other request has used, or a lister's) sends an authorised `COMMIT`, which binds it as a
+/// reader and reads no page; then one more new reader is refused, and the writer table is
+/// unchanged.
+fn bind_readers(rig: &mut Rig, sessions: impl Iterator<Item = u64>, refused: u64) {
+    let writers = rig.service.writer_bindings();
+    let mut bound = 0;
+    for session in sessions {
+        assert_eq!(
+            rig.serve(session, V2Header::new(V2Op::Commit), &[]).0,
+            V2Status::Ok,
+            "reader {session}"
+        );
+        bound += 1;
+    }
+    assert_eq!(bound, MAX_READER_SESSIONS);
+    assert_eq!(rig.service.reader_bindings(), MAX_READER_SESSIONS);
+    assert_eq!(
+        rig.serve(refused, V2Header::new(V2Op::Commit), &[]).0,
+        V2Status::NoSpace
+    );
+    assert_eq!(rig.service.reader_bindings(), MAX_READER_SESSIONS);
+    assert_eq!(rig.service.writer_bindings(), writers);
 }
 
 /// One group of `MAX_GROUP_OPERATIONS` operations: what it came to.
@@ -2488,8 +2525,11 @@ fn churn(rig: &mut Rig, first: u64, cycles: usize, file: File, reader: u64) -> C
         allocations: ALLOCATIONS.load(Ordering::Relaxed),
         ..Churn::default()
     };
-    // Sessions that only read (the lister) keep their holder binding.
-    let readers = rig.service.holder_bindings();
+    // Sessions that only read (the lister, and in "all five" the full reader table) keep
+    // their reader binding, and no writer is bound when churn starts or between batches: each
+    // table is checked on its own (#725).
+    let readers = rig.service.reader_bindings();
+    let writers = rig.service.writer_bindings();
     start_phase();
     let batches = cycles / CHURN_BATCH;
     for batch in 0..batches {
@@ -2508,7 +2548,8 @@ fn churn(rig: &mut Rig, first: u64, cycles: usize, file: File, reader: u64) -> C
         end_all(rig, base, CHURN_BATCH);
         assert_eq!(settle(rig), CHURN_BATCH, "batch {batch}");
         assert_eq!(rig.coordinator().sessions_counted(), 0);
-        assert_eq!(rig.service.holder_bindings(), readers);
+        assert_eq!(rig.service.reader_bindings(), readers);
+        assert_eq!(rig.service.writer_bindings(), writers);
         if batch + 1 == batches / 4 {
             result.quarter_high_water = PHASE_HIGH_WATER.load(Ordering::Relaxed);
         }
@@ -2545,6 +2586,12 @@ struct Checkpoint {
 impl Checkpoint {
     fn live_less_cache(&self) -> usize {
         self.live.checked_sub(self.cache).unwrap()
+    }
+
+    /// Requested bytes live outside the cache's page frames and its index, by owner: a figure
+    /// the cache's resident page count does not move (#725 review L1).
+    fn live_less_cache_and_index(&self) -> usize {
+        self.owned.other + self.owned.node_encode + self.owned.dirty + self.owned.payload
     }
 }
 
@@ -2665,6 +2712,8 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     // Kernel session numbers, never reused within a boot.
     const SESSIONS: u64 = 1_000_000;
     const CHURN: u64 = 5_000_000;
+    /// The reader table's sessions (#725), bound by an authorised `COMMIT` each.
+    const READERS: u64 = 2_000_000;
     let group_sessions: Vec<u64> = (0..GROUP as u64)
         .map(|i| SESSIONS + i * (MAX_SESSIONS / GROUP) as u64)
         .collect();
@@ -2709,6 +2758,9 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         admit_all(&mut rig, SESSIONS, MAX_SESSIONS);
         prove_sessions(&mut rig, SESSIONS);
         checkpoint(cp, "1,024 recorded", &rig);
+        let readers = READERS..READERS + MAX_READER_SESSIONS as u64;
+        bind_readers(&mut rig, readers, READERS + MAX_READER_SESSIONS as u64);
+        checkpoint(cp, "1,024 readers bound", &rig);
         drop(rig.into_device());
     }));
 
@@ -2846,6 +2898,12 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         prove_sessions(&mut rig, SESSIONS);
         assert_eq!(rig.coordinator().retiring(), MAX_SESSIONS);
         checkpoint(cp, "1,024 recorded", &rig);
+        // The reader table full too, kept to the end of the run (#725): the churn's lister is
+        // one of its readers, so it stays bound and is served.
+        let readers =
+            std::iter::once(CHURN - 1).chain(READERS..READERS + MAX_READER_SESSIONS as u64 - 1);
+        bind_readers(&mut rig, readers, READERS + MAX_READER_SESSIONS as u64);
+        checkpoint(cp, "1,024 readers bound", &rig);
         // Writes invalidate cached pages: listed again, the cache is full before each group.
         let mut sequence = 2;
         groups_combined = groups(
@@ -3136,6 +3194,48 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         combined.at("1,024 ended, 2,048 waiting").live_less_cache(),
         "the backlog",
     );
+    // The reader table at its cap (#725), by run: its growth from 1,024 recorded sessions to
+    // 1,024 readers bound besides them.
+    let sessions_run = runs.iter().find(|run| run.name == "2 sessions").unwrap();
+    let reader_tables =
+        [("2 sessions", sessions_run), ("all five", combined)].map(|(label, run)| {
+            let bytes = grew(
+                run.at("1,024 recorded").live_less_cache(),
+                run.at("1,024 readers bound").live_less_cache(),
+                "the reader table",
+            );
+            (label, bytes)
+        });
+    let reader_table = reader_tables.iter().map(|(_, bytes)| *bytes).max().unwrap();
+    // The heaviest state of the session structures (#725 review L1): the backlog, measured
+    // directly in "all five", where the reader table is full (bound after "1,024 recorded")
+    // and stays so through the ends: the growth from the full cache, before any session of
+    // this boot, to 1,024 ended with 2,048 records waiting and no housekeeping between, outside
+    // the cache's frames and index. The ends only add entries until housekeeping runs, so this
+    // checkpoint is the phase's highest for these structures. It also counts anything else
+    // still live then (the groups' and temporaries' leftovers), so it overstates them.
+    let backlog_state = grew(
+        combined.at("cache full").live_less_cache_and_index(),
+        combined
+            .at("1,024 ended, 2,048 waiting")
+            .live_less_cache_and_index(),
+        "the backlog with the reader table full",
+    );
+    // A cross-check by parts (the review's composition), each measured at its own state: the
+    // 1,024 recorded sessions, what retirement frees (the backlog beyond the retired state,
+    // outside the cache's index) and a full reader table. Their sum is not itself a proof of
+    // a bound, so it is asserted against the line too, and the direct measurement above must
+    // not exceed it: if the parts ever stop covering the real state, that check fails.
+    let backlog_freed = grew(
+        combined
+            .at("retired, cleaned, acknowledged")
+            .live_less_cache_and_index(),
+        combined
+            .at("1,024 ended, 2,048 waiting")
+            .live_less_cache_and_index(),
+        "the backlog freed by retirement",
+    );
+    let parts = sessions + backlog_freed + reader_table;
     eprintln!(
         "  cache index: {cache_index} B for {index_entries} more entries, {} B each (bound \
          {CACHE_INDEX_BYTES_PER_PAGE}); 1,024 recorded sessions: {sessions} B, {} B each (bound \
@@ -3143,6 +3243,28 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
          ends acknowledged: {waiting} B",
         cache_index / index_entries,
         sessions / MAX_SESSIONS,
+    );
+    for (label, bytes) in reader_tables {
+        eprintln!(
+            "  reader table ({label}): {bytes} B for {MAX_READER_SESSIONS} readers, {:.1} B each \
+             (bound {READER_BINDING_BYTES_MAX})",
+            bytes as f64 / MAX_READER_SESSIONS as f64,
+        );
+    }
+    eprintln!(
+        "  session_tables line {} B: 1,024 recorded sessions {sessions} B + a full reader table \
+         {reader_table} B = {} B, {} B to spare (at least {SESSION_TABLES_SPARE_MIN_BYTES})",
+        budget.session_tables,
+        sessions + reader_table,
+        budget.session_tables as isize - (sessions + reader_table) as isize,
+    );
+    eprintln!(
+        "  session_tables line, the heaviest state (all five: 1,024 ended, 2,048 records \
+         waiting, reader table full), measured directly: {backlog_state} B, {} B to spare; by \
+         parts: recorded {sessions} + retirement frees {backlog_freed} + reader table \
+         {reader_table} = {parts} B, {} B to spare (at least {SESSION_TABLES_SPARE_MIN_BYTES})",
+        budget.session_tables as isize - backlog_state as isize,
+        budget.session_tables as isize - parts as isize,
     );
     eprintln!(
         "HOST STRESS SUMMARY: all five at once, peak {} B requested, {} B in heap blocks, heap \
@@ -3409,6 +3531,40 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         &mut failed,
         sessions / MAX_SESSIONS <= SESSION_TABLE_BYTES_PER_SESSION,
         || format!("{sessions} B for the session tables"),
+    );
+    // #725: each reader-table entry within its bound, and the session structures plus a full
+    // reader table within the `session_tables` line with the stated spare.
+    for (label, bytes) in reader_tables {
+        check(
+            &mut failed,
+            bytes / MAX_READER_SESSIONS <= READER_BINDING_BYTES_MAX,
+            || format!("{label}: {bytes} B for the reader table"),
+        );
+    }
+    check(
+        &mut failed,
+        sessions + reader_table + SESSION_TABLES_SPARE_MIN_BYTES <= budget.session_tables,
+        || {
+            format!(
+                "{sessions} B of session structures and {reader_table} B of reader table \
+                 against the {} B session_tables line",
+                budget.session_tables
+            )
+        },
+    );
+    // #725 review L1: the heaviest state too, directly and by parts, with the same spare.
+    check(
+        &mut failed,
+        backlog_state + SESSION_TABLES_SPARE_MIN_BYTES <= budget.session_tables
+            && parts + SESSION_TABLES_SPARE_MIN_BYTES <= budget.session_tables
+            && backlog_state <= parts,
+        || {
+            format!(
+                "the backlog with the reader table full: {backlog_state} B measured, {parts} B \
+                 by parts, against the {} B session_tables line",
+                budget.session_tables
+            )
+        },
     );
     for run in &runs {
         check(&mut failed, run.failures == 0, || {
