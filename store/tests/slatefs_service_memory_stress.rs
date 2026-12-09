@@ -27,7 +27,10 @@
 //!    budgets at once. The service itself never queues more than one operation (it runs
 //!    `begin`, `stage`, `commit` and `run` per request), so the groups are built under it, on
 //!    the service's own coordinator (`coordinator_mut`, test hooks), with the service's
-//!    coordinator options (`service_options`).
+//!    coordinator options except its outstanding cap: since #731 the service's coordinator
+//!    holds one operation at most, so for the groups it is set to the coordinator's default
+//!    (`maximum_options`, `set_max_outstanding`) and back after them. These groups are the
+//!    coordinator's maximum, NOT the service's configuration: documented headroom.
 //! 5. **Churn**: thousands of sessions, 64 at a time, each admitted with a recorded outcome,
 //!    ended, retired and acknowledged. Both figures are taken with the cache full and compared
 //!    on heap block bytes less the cache's page frames, within a stated margin; free blocks do
@@ -40,11 +43,20 @@
 //!   transaction). Conditions 1, 2, 3 and 5 at once, with condition 4 replaced by the largest
 //!   single requests the service accepts (`service_max_requests`); every service call's own
 //!   transient is measured and the largest reported.
+//! - **Service coordinator maximum** (#731): the largest single operations the service's
+//!   coordinator accepts through its engine API under the service's options (one operation
+//!   outstanding, eight mutations, data and names within the held cap), alone and in the
+//!   combined state (`service_coordinator_maximum`). `TRANSACTION_WORKING_BYTES`'s claim
+//!   rests on this workload: each shape's working-memory high must leave a working pin's slack
+//!   under the line.
 //! - **Maximum coordinator workload**: all five at once, the 64-member groups of condition 4
-//!   built on the service's coordinator. The service's budgets (`DIRTY_PLAN_BYTES`,
-//!   `SERVICE_HELD_PAYLOAD_BYTES`, `TRANSACTION_WORKING_BYTES`) are sized for this one.
+//!   built on the service's coordinator in the coordinator's larger configuration. The
+//!   service's `DIRTY_PLAN_BYTES` was sized for this one; it is documented headroom, not the
+//!   service's configuration (owner decision on #731). The coordinator's other maxima measured
+//!   for #731 (64 operations of eight 255-byte renames; 1,024 queued operations) are not run
+//!   here: their figures are in `docs/SLATEFS-CORE.md`, the #731 entry.
 //!
-//! Every run, both workloads included, must leave the service's `HEADROOM_FLOOR_BYTES` (1 MiB,
+//! Every run, every workload included, must leave the service's `HEADROOM_FLOOR_BYTES` (1 MiB,
 //! adopted by the owner 2026-12-09) of the heap above its high-water mark, and in the
 //! maximum coordinator workload each group's transient must stay within
 //! `GROUP_TRANSIENT_BOUND_BYTES`.
@@ -70,6 +82,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::{Cell, UnsafeCell};
+use std::collections::BTreeSet;
 use std::io::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -82,10 +95,11 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_service_fixtures::{OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES};
 use clean_slate_store::heap::{FreeListHeap, HEAP_ALIGN};
 use clean_slate_store::slatefs::{
-    alloc_purpose, commit_objects, format, Begun, Coordinator, DatasetClass, Disposition,
-    MountOptions, Mutation, ObjectError, ObjectKind, RequestTag, Scope, SessionId, Volume,
-    DIRTY_PLAN_BYTES, MAX_GROUP_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS, MAX_TEMPORARIES,
-    PAGE_SIZE,
+    alloc_purpose, commit_objects, format, BTree, Begun, Coordinator, CoordinatorOptions,
+    DatasetClass, Disposition, MountOptions, Mutation, ObjectError, ObjectKind, RequestTag,
+    ResultObject, Scope, SessionId, TreeId, TreeIdentity, Volume, DATA_CHILD_TAG, DIRTY_PLAN_BYTES,
+    MAX_GROUP_OPERATIONS, MAX_OUTSTANDING_OPERATIONS, MAX_PAYLOAD_PAGES, MAX_SESSIONS,
+    MAX_TEMPORARIES, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
@@ -632,6 +646,20 @@ const GROUP_TRANSIENT_BOUND_BYTES: usize =
 
 const STRESS_ENV: &str = "SLATEFS_SERVICE_STRESS";
 
+/// The coordinator's maximum configuration on the service's other bounds: the service's
+/// options with the coordinator's default outstanding cap (`MAX_OUTSTANDING_OPERATIONS`,
+/// one operation per admitted session) in place of the service's one (#731). The
+/// 64-member groups (condition 4, the maximum coordinator workload) need it: they are the
+/// coordinator's maximum, NOT the service's configuration, and are kept as documented
+/// headroom until group commit is wired into the service (owner decision on #731,
+/// 2026-12-09).
+fn maximum_options() -> CoordinatorOptions {
+    CoordinatorOptions {
+        max_outstanding: MAX_OUTSTANDING_OPERATIONS,
+        ..service_options()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Size {
     /// Admit-and-end cycles of the churn, alone and in the combined run.
@@ -734,8 +762,10 @@ fn fixture() -> Fixture {
     let mut device = plain.clone();
     for boot in 0..2 {
         let volume = Volume::mount(device, MountOptions::default()).unwrap();
+        // The service's options with the coordinator's own outstanding cap: these boots
+        // queue 64 operations at a time, which the service's configuration does not allow.
         let mut coordinator =
-            Coordinator::start_boot(volume, ServiceNames, service_options()).unwrap();
+            Coordinator::start_boot(volume, ServiceNames, maximum_options()).unwrap();
         let epoch = coordinator.boot_epoch();
         for chunk in 0..MAX_SESSIONS / GROUP {
             for i in 0..GROUP {
@@ -1233,6 +1263,42 @@ const REQUEST_PINS: [Pin; SERVICE_MAX_REQUESTS] = [
 /// service-reachable run and the combined run, measured as `GROUP_PINS`.
 const LARGEST_CALL_PINS: [usize; 2] = [324_997, 342_562];
 
+/// The service coordinator maximum's pins (#731), alone then in the combined state, in the
+/// order of `service_coordinator_maximum`: bytes by owner, measured 2026-12-09 in release.
+#[rustfmt::skip]
+const OPERATION_PINS: [Pin; 2 * SERVICE_OPERATIONS] = [
+    Pin { what: "alone, 8 creates", transient: 165_209, pages: 77_824, payload: 0, working: 33_401, max_pages: 77_824, max_working: 44_565 },
+    Pin { what: "alone, 8 renames", transient: 189_784, pages: 69_632, payload: 0, working: 36_216, max_pages: 69_632, max_working: 39_324 },
+    Pin { what: "alone, write at the cap beside 7 renames", transient: 301_144, pages: 139_264, payload: 61_966, working: 37_002, max_pages: 139_264, max_working: 100_592 },
+    Pin { what: "alone, write at the cap beside 7 creates", transient: 298_918, pages: 139_264, payload: 63_751, working: 41_919, max_pages: 143_360, max_working: 101_629 },
+    Pin { what: "alone, 8 removes", transient: 195_747, pages: 65_536, payload: 0, working: 38_083, max_pages: 69_632, max_working: 38_431 },
+    Pin { what: "alone, 8 truncates to 0", transient: 262_194, pages: 86_016, payload: 0, working: 30_418, max_pages: 90_112, max_working: 33_624 },
+    Pin { what: "alone, 64 KiB write and 7 truncates to 0", transient: 405_328, pages: 163_840, payload: 65_536, working: 27_440, max_pages: 163_840, max_working: 101_101 },
+    Pin { what: "alone, 8 create-temporaries", transient: 108_176, pages: 40_960, payload: 0, working: 34_256, max_pages: 45_056, max_working: 34_256 },
+    Pin { what: "alone, write at the cap into a temporary beside 7 links", transient: 292_164, pages: 147_456, payload: 63_751, working: 38_173, max_pages: 151_552, max_working: 106_148 },
+    Pin { what: "alone, 8 create-datasets", transient: 105_374, pages: 49_152, payload: 0, working: 22_718, max_pages: 53_248, max_working: 22_718 },
+    Pin { what: "alone, write at the cap beside 7 creates in 7 folders", transient: 293_974, pages: 172_032, payload: 63_751, working: 34_383, max_pages: 176_128, max_working: 103_118 },
+    Pin { what: "alone, write at the cap into a fragmented file beside 7 creates in 7 folders", transient: 308_521, pages: 167_936, payload: 63_751, working: 34_914, max_pages: 172_032, max_working: 102_489 },
+    Pin { what: "alone, 8 renames between folders", transient: 225_827, pages: 94_208, payload: 0, working: 33_155, max_pages: 94_208, max_working: 36_378 },
+    Pin { what: "alone, 8 renames between folders replacing files with data", transient: 208_565, pages: 110_592, payload: 0, working: 33_973, max_pages: 110_592, max_working: 39_759 },
+    Pin { what: "alone, 8 removes in 8 folders", transient: 179_820, pages: 98_304, payload: 0, working: 31_276, max_pages: 98_304, max_working: 36_674 },
+    Pin { what: "combined, 8 creates", transient: 117_796, pages: 77_824, payload: 0, working: 39_972, max_pages: 81_920, max_working: 45_095 },
+    Pin { what: "combined, 8 renames", transient: 112_394, pages: 69_632, payload: 0, working: 42_762, max_pages: 77_824, max_working: 44_735 },
+    Pin { what: "combined, write at the cap beside 7 renames", transient: 249_214, pages: 143_360, payload: 61_966, working: 44_624, max_pages: 147_456, max_working: 106_562 },
+    Pin { what: "combined, write at the cap beside 7 creates", transient: 251_635, pages: 151_552, payload: 63_751, working: 36_524, max_pages: 155_648, max_working: 108_041 },
+    Pin { what: "combined, 8 removes", transient: 115_941, pages: 77_824, payload: 0, working: 38_597, max_pages: 86_016, max_working: 39_065 },
+    Pin { what: "combined, 8 truncates to 0", transient: 121_542, pages: 94_208, payload: 0, working: 26_822, max_pages: 98_304, max_working: 33_330 },
+    Pin { what: "combined, 64 KiB write and 7 truncates to 0", transient: 267_918, pages: 172_032, payload: 65_536, working: 30_446, max_pages: 176_128, max_working: 102_707 },
+    Pin { what: "combined, 8 create-temporaries", transient: 93_088, pages: 61_440, payload: 0, working: 31_840, max_pages: 65_536, max_working: 34_671 },
+    Pin { what: "combined, write at the cap into a temporary beside 7 links", transient: 261_127, pages: 159_744, payload: 63_751, working: 37_568, max_pages: 163_840, max_working: 107_826 },
+    Pin { what: "combined, 8 create-datasets", transient: 89_682, pages: 65_536, payload: 0, working: 24_530, max_pages: 69_632, max_working: 25_759 },
+    Pin { what: "combined, write at the cap beside 7 creates in 7 folders", transient: 274_201, pages: 180_224, payload: 63_751, working: 32_626, max_pages: 184_320, max_working: 105_304 },
+    Pin { what: "combined, write at the cap into a fragmented file beside 7 creates in 7 folders", transient: 272_684, pages: 176_128, payload: 63_751, working: 33_253, max_pages: 180_224, max_working: 103_499 },
+    Pin { what: "combined, 8 renames between folders", transient: 128_660, pages: 90_112, payload: 0, working: 39_220, max_pages: 98_304, max_working: 39_220 },
+    Pin { what: "combined, 8 renames between folders replacing files with data", transient: 149_125, pages: 118_784, payload: 0, working: 32_997, max_pages: 118_784, max_working: 42_905 },
+    Pin { what: "combined, 8 removes in 8 folders", transient: 134_447, pages: 106_496, payload: 0, working: 29_423, max_pages: 106_496, max_working: 35_859 },
+];
+
 /// The joint group: at the payload budget and as near the metadata budget as one more
 /// mutation allows.
 #[derive(Clone, Copy, Debug, Default)]
@@ -1414,6 +1480,13 @@ fn groups(
     sequence: &mut u64,
     refill: Option<u64>,
 ) -> Groups {
+    // The maximum coordinator workload, NOT the service's configuration (#731): the service's
+    // coordinator is reconfigured for 64 outstanding operations for the groups (allocating
+    // nothing) and set back to the service's cap after them.
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    coordinator
+        .set_max_outstanding(maximum_options().max_outstanding)
+        .unwrap();
     let fill = |rig: &mut Rig| {
         if let Some(reader) = refill {
             rig.list_home(reader);
@@ -1524,6 +1597,11 @@ fn groups(
     }
     joint.extra = fits;
     joint.cut_at = cut;
+    rig.service
+        .coordinator_mut()
+        .unwrap()
+        .set_max_outstanding(service_options().max_outstanding)
+        .unwrap();
     Groups {
         one_page,
         straddling,
@@ -1694,6 +1772,634 @@ fn service_max_requests(
             },
         }
     })
+}
+
+/// One operation at the service coordinator's limits: what it came to.
+#[derive(Clone, Copy, Debug, Default)]
+struct OperationMax {
+    what: &'static str,
+    /// What the operation added to live memory at its peak.
+    transient: usize,
+    /// Its memory at the peak, by owner. The write data the test builds is marked as payload
+    /// (`payload`); the names it builds are not, so they are working memory.
+    categories: Categories,
+    /// The write data and the name bytes (at capacity) staged.
+    data: usize,
+    names: usize,
+    /// `held_payload()` with the operation queued, which must be `data + names` exactly (#731:
+    /// the coordinator counts data and names together); and the payload by owner then, which
+    /// must be `data` exactly.
+    held: usize,
+    payload_queued: usize,
+    /// For a spread shape: its entries, and the distinct leaves of the dataset's tree they fall
+    /// in, read before it ran (0 for the others).
+    leaves: (usize, usize),
+}
+
+/// The shapes of the service coordinator maximum.
+const SERVICE_OPERATIONS: usize = 15;
+
+/// A 255-byte name: `tag`, padding and `n`, built with its exact capacity.
+fn long_name(tag: u8, n: usize) -> Vec<u8> {
+    let mut name = Vec::with_capacity(255);
+    name.resize(255 - 6, tag);
+    write!(name, "{n:06}").unwrap();
+    name
+}
+
+/// The name bytes a mutation carries, at capacity (as the coordinator counts them).
+fn name_bytes(mutation: &Mutation) -> usize {
+    match mutation {
+        Mutation::Create { name, .. }
+        | Mutation::Remove { name, .. }
+        | Mutation::Link { name, .. } => name.capacity(),
+        Mutation::Rename {
+            from_name, to_name, ..
+        } => from_name.capacity() + to_name.capacity(),
+        _ => 0,
+    }
+}
+
+/// The write data a mutation carries.
+fn data_bytes(mutation: &Mutation) -> usize {
+    match mutation {
+        Mutation::Write { data, .. } => data.len(),
+        _ => 0,
+    }
+}
+
+/// One operation of `session` at `*sequence` (advanced) on the service's coordinator,
+/// unmeasured; its result object.
+fn operation(
+    rig: &mut Rig,
+    session: u64,
+    sequence: &mut u64,
+    mutations: Vec<Mutation>,
+) -> ResultObject {
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let id = SessionId::new(coordinator.boot_epoch(), session);
+    let Begun::Operation(operation) = coordinator
+        .begin(id, *sequence, RequestTag(*sequence))
+        .unwrap()
+    else {
+        panic!("a new operation");
+    };
+    *sequence += 1;
+    for mutation in mutations {
+        coordinator.stage(operation, mutation).unwrap();
+    }
+    coordinator.commit(operation).unwrap();
+    let done = coordinator.run().unwrap();
+    let Disposition::Durable(outcome) = &done[0].disposition else {
+        panic!("{done:?}");
+    };
+    assert!(outcome.failure().is_none(), "{done:?}");
+    ResultObject::decode(&outcome.result).unwrap()
+}
+
+/// The service's own cap (#731): with one operation outstanding, its coordinator refuses to
+/// begin another (`NoSpace`), holding nothing.
+fn prove_service_cap(rig: &mut Rig, (one, one_at): (u64, u64), (two, two_at): (u64, u64)) {
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let epoch = coordinator.boot_epoch();
+    let Begun::Operation(operation) = coordinator
+        .begin(SessionId::new(epoch, one), one_at, RequestTag(0))
+        .unwrap()
+    else {
+        panic!("a new operation");
+    };
+    assert_eq!(coordinator.outstanding(), 1);
+    assert_eq!(
+        coordinator.begin(SessionId::new(epoch, two), two_at, RequestTag(0)),
+        Err(ObjectError::NoSpace),
+        "the service's coordinator holds one operation at a time (#731)"
+    );
+    coordinator.abandon(operation).unwrap();
+    assert_eq!(coordinator.outstanding(), 0);
+}
+
+/// Runs one measured operation of `session` at `*sequence` (advanced), the cache listed full
+/// by `refill` first when given.
+fn run_operation(
+    rig: &mut Rig,
+    session: u64,
+    sequence: &mut u64,
+    refill: Option<u64>,
+    what: &'static str,
+    make: &dyn Fn() -> Vec<Mutation>,
+) -> OperationMax {
+    if let Some(reader) = refill {
+        rig.list_home(reader);
+        prove_cache_full(rig);
+    }
+    let generation = rig.coordinator().volume().generation();
+    let before = heap_now().requested;
+    start_phase();
+    let (start, _) = phase_owned();
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let id = SessionId::new(coordinator.boot_epoch(), session);
+    let Begun::Operation(operation) = coordinator
+        .begin(id, *sequence, RequestTag(*sequence))
+        .unwrap()
+    else {
+        panic!("{what}: a new operation");
+    };
+    *sequence += 1;
+    let mutations = make();
+    let names = mutations.iter().map(name_bytes).sum();
+    let data = mutations.iter().map(data_bytes).sum();
+    for mutation in mutations {
+        coordinator.stage(operation, mutation).unwrap();
+    }
+    coordinator.commit(operation).unwrap();
+    let held = coordinator.held_payload();
+    let payload_queued = owned_now().payload - start.payload;
+    let done = coordinator.run().unwrap();
+    let categories = Categories::of_phase();
+    assert_eq!(
+        categories.transient as usize,
+        phase_peak() - before,
+        "{what}"
+    );
+    assert!(categories.partition_holds(), "{what}: {categories:?}");
+    let Disposition::Durable(outcome) = &done[0].disposition else {
+        panic!("{what}: {done:?}");
+    };
+    assert!(outcome.failure().is_none(), "{what}: {done:?}");
+    drop(done);
+    assert_eq!(coordinator.held_payload(), 0, "{what}");
+    assert_eq!(
+        coordinator.volume().generation(),
+        generation + 1,
+        "{what}: one transaction"
+    );
+    OperationMax {
+        what,
+        transient: phase_peak() - before,
+        categories,
+        data,
+        names,
+        held,
+        payload_queued,
+        leaves: (0, 0),
+    }
+}
+
+/// The service coordinator maximum (#731, owner decision 2026-12-09): the largest single
+/// operations the service's coordinator accepts through the engine API under the service's
+/// options (one operation outstanding, at most `MAX_OPERATION_MUTATIONS` mutations, data and
+/// names within `SERVICE_HELD_PAYLOAD_BYTES`), each from `session` (at sequences from
+/// `*sequence` on), with the cache listed full by `refill` first when given. This is the
+/// workload `TRANSACTION_WORKING_BYTES`'s claim rests on. Names are 255 bytes; a write beside
+/// names carries exactly what the cap leaves.
+fn service_coordinator_maximum(
+    rig: &mut Rig,
+    fixture: &Fixture,
+    session: u64,
+    sequence: &mut u64,
+    refill: Option<u64>,
+) -> [OperationMax; SERVICE_OPERATIONS] {
+    let scope = fixture.scope;
+    let home = fixture.home.id;
+    let population = &fixture.population;
+    let targets = &fixture.targets;
+    // The most data beside `names` 255-byte names: the cap exactly.
+    let data_beside = |names: usize| SERVICE_HELD_PAYLOAD_BYTES - names * 255;
+    let rename = |from: Vec<u8>, to: Vec<u8>| Mutation::Rename {
+        from: scope,
+        from_parent: home,
+        from_name: from,
+        to: scope,
+        to_parent: home,
+        to_name: to,
+        replace: false,
+        expected_revision: None,
+    };
+    let create = |name: Vec<u8>| Mutation::Create {
+        scope,
+        folder: home,
+        name,
+        kind: ObjectKind::File,
+        expected_revision: None,
+    };
+    let remove = |name: Vec<u8>| Mutation::Remove {
+        scope,
+        folder: home,
+        name,
+        expected_revision: None,
+    };
+    let write = |file: File, len: usize| Mutation::Write {
+        scope,
+        file: file.id,
+        epoch: file.epoch,
+        offset: 2048,
+        data: payload(0x7B, len),
+        expected_revision: None,
+    };
+    let truncate = |file: &File| Mutation::Truncate {
+        scope,
+        file: file.id,
+        epoch: file.epoch,
+        length: 0,
+        expected_revision: None,
+    };
+    // Even indices of the population: not targets, and untouched elsewhere in the run.
+    let file = |n: usize| population[2 * n + 2];
+    let mut results = [OperationMax::default(); SERVICE_OPERATIONS];
+    let mut run =
+        |n: usize, rig: &mut Rig, what: &'static str, make: &dyn Fn() -> Vec<Mutation>| {
+            results[n] = run_operation(rig, session, sequence, refill, what, make);
+        };
+    run(0, rig, "8 creates", &|| {
+        (0..8).map(|k| create(long_name(b'a', k))).collect()
+    });
+    run(1, rig, "8 renames", &|| {
+        (0..8)
+            .map(|k| rename(long_name(b'a', k), long_name(b'b', k)))
+            .collect()
+    });
+    run(2, rig, "write at the cap beside 7 renames", &|| {
+        let mut m = vec![write(file(0), data_beside(14))];
+        m.extend((0..7).map(|k| rename(long_name(b'b', k), long_name(b'c', k))));
+        m
+    });
+    run(3, rig, "write at the cap beside 7 creates", &|| {
+        let mut m = vec![write(file(1), data_beside(7))];
+        m.extend((0..7).map(|k| create(long_name(b'd', k))));
+        m
+    });
+    run(4, rig, "8 removes", &|| {
+        let mut m: Vec<Mutation> = (0..7).map(|k| remove(long_name(b'c', k))).collect();
+        m.push(remove(long_name(b'b', 7)));
+        m
+    });
+    run(5, rig, "8 truncates to 0", &|| {
+        targets[..8].iter().map(truncate).collect()
+    });
+    run(6, rig, "64 KiB write and 7 truncates to 0", &|| {
+        let mut m = vec![write(file(2), SERVICE_HELD_PAYLOAD_BYTES)];
+        m.extend(targets[8..15].iter().map(truncate));
+        m
+    });
+    run(7, rig, "8 create-temporaries", &|| {
+        (0..8)
+            .map(|_| Mutation::CreateTemporary {
+                scope,
+                folder: home,
+            })
+            .collect()
+    });
+    // Seven more temporaries (the session then holds 15 of its `MAX_TEMPORARIES`), one an
+    // operation so that each one's ID is known, unmeasured: the next shape fills and links them.
+    let temporaries: Vec<ResultObject> = (0..7)
+        .map(|_| {
+            operation(
+                rig,
+                session,
+                sequence,
+                vec![Mutation::CreateTemporary {
+                    scope,
+                    folder: home,
+                }],
+            )
+        })
+        .collect();
+    results[8] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "write at the cap into a temporary beside 7 links",
+        &|| {
+            let filled = &temporaries[0];
+            let mut m = vec![Mutation::Write {
+                scope,
+                file: filled.id,
+                epoch: filled.epoch,
+                offset: 2048,
+                data: payload(0x7C, data_beside(7)),
+                expected_revision: None,
+            }];
+            m.extend(temporaries.iter().enumerate().map(|(k, t)| Mutation::Link {
+                scope,
+                file: t.id,
+                epoch: t.epoch,
+                folder: home,
+                name: long_name(b'l', k),
+                expected_replaced: None,
+            }));
+            m
+        },
+    );
+    results[9] = run_operation(rig, session, sequence, refill, "8 create-datasets", &|| {
+        (0..8)
+            .map(|_| Mutation::CreateDataset {
+                class: DatasetClass::User,
+                owner: 7,
+            })
+            .collect()
+    });
+    // Spread shapes (#731 review, L1): one operation acting across folders whose entries sit
+    // in different leaves of the dataset's tree, and across a fragmented file's extents.
+    let spread = spread_setup(rig, fixture, session, sequence);
+    let folders = &spread.folders;
+    let dataset = fixture.scope.dataset;
+    let in_folder = |folder: &File, name: Vec<u8>| Mutation::Create {
+        scope,
+        folder: folder.id,
+        name,
+        kind: ObjectKind::File,
+        expected_revision: None,
+    };
+    let between = |k: usize, from: Vec<u8>, to: Vec<u8>, replace: bool| Mutation::Rename {
+        from: scope,
+        from_parent: folders[k].id,
+        from_name: from,
+        to: scope,
+        to_parent: folders[(k + 1) % SPREAD_FOLDERS].id,
+        to_name: to,
+        replace,
+        expected_revision: None,
+    };
+    // Before each shape runs, its entries are proved to fall in at least `least` distinct
+    // leaves of the dataset's tree (one a folder: entries of the same folder may share one).
+    let distinct = |rig: &mut Rig, keys: &[(usize, Vec<u8>)], least: usize| {
+        let keys: Vec<Vec<u8>> = keys
+            .iter()
+            .map(|(k, name)| child_key(folders[*k].id, name))
+            .collect();
+        let leaves = leaves_of(rig, dataset, &keys);
+        assert!(
+            leaves.len() >= least,
+            "{} distinct leaves for {} entries",
+            leaves.len(),
+            keys.len()
+        );
+        (keys.len(), leaves.len())
+    };
+    let leaves = distinct(
+        rig,
+        &(0..7).map(|k| (k, long_name(b'e', k))).collect::<Vec<_>>(),
+        7,
+    );
+    results[10] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "write at the cap beside 7 creates in 7 folders",
+        &|| {
+            let mut m = vec![write(file(3), data_beside(7))];
+            m.extend((0..7).map(|k| in_folder(&folders[k], long_name(b'e', k))));
+            m
+        },
+    );
+    results[10].leaves = leaves;
+    let leaves = distinct(
+        rig,
+        &(0..7).map(|k| (k, long_name(b'f', k))).collect::<Vec<_>>(),
+        7,
+    );
+    results[11] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "write at the cap into a fragmented file beside 7 creates in 7 folders",
+        &|| {
+            let fragmented = spread.fragmented;
+            let mut m = vec![Mutation::Write {
+                scope,
+                file: fragmented.id,
+                epoch: fragmented.epoch,
+                offset: SPREAD_WRITE_PAGE * PAGE_SIZE as u64 + 2048,
+                data: payload(0x7D, data_beside(7)),
+                expected_revision: None,
+            }];
+            m.extend((0..7).map(|k| in_folder(&folders[k], long_name(b'f', k))));
+            m
+        },
+    );
+    results[11].leaves = leaves;
+    let ends = |tag: u8| -> Vec<(usize, Vec<u8>)> {
+        (0..SPREAD_FOLDERS)
+            .flat_map(|k| {
+                [
+                    (k, long_name(tag, k)),
+                    ((k + 1) % SPREAD_FOLDERS, long_name(tag + 1, k)),
+                ]
+            })
+            .collect()
+    };
+    let leaves = distinct(rig, &ends(b's'), SPREAD_FOLDERS);
+    results[12] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 renames between folders",
+        &|| {
+            (0..SPREAD_FOLDERS)
+                .map(|k| between(k, long_name(b's', k), long_name(b't', k), false))
+                .collect()
+        },
+    );
+    results[12].leaves = leaves;
+    let leaves = distinct(rig, &ends(b'u'), SPREAD_FOLDERS);
+    results[13] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 renames between folders replacing files with data",
+        &|| {
+            (0..SPREAD_FOLDERS)
+                .map(|k| between(k, long_name(b'u', k), long_name(b'v', k), true))
+                .collect()
+        },
+    );
+    results[13].leaves = leaves;
+    let moved: Vec<(usize, Vec<u8>)> = (0..SPREAD_FOLDERS)
+        .map(|k| ((k + 1) % SPREAD_FOLDERS, long_name(b't', k)))
+        .collect();
+    let leaves = distinct(rig, &moved, SPREAD_FOLDERS);
+    results[14] = run_operation(
+        rig,
+        session,
+        sequence,
+        refill,
+        "8 removes in 8 folders",
+        &|| {
+            moved
+                .iter()
+                .map(|(k, name)| Mutation::Remove {
+                    scope,
+                    folder: folders[*k].id,
+                    name: name.clone(),
+                    expected_revision: None,
+                })
+                .collect()
+        },
+    );
+    results[14].leaves = leaves;
+    results
+}
+
+/// Folders of the spread shapes.
+const SPREAD_FOLDERS: usize = 8;
+/// Files each spread folder is populated with, with long names, so that each folder's entries
+/// fill leaves of their own.
+const SPREAD_POPULATION: usize = 64;
+/// Pages of the fragmented file, written one page a mutation in an interleaved order.
+const SPREAD_FRAGMENTED_PAGES: u64 = 600;
+/// The first page the write into the fragmented file touches (17 pages from here).
+const SPREAD_WRITE_PAGE: u64 = 300;
+
+/// What the spread shapes act on.
+struct Spread {
+    folders: [File; SPREAD_FOLDERS],
+    fragmented: File,
+}
+
+/// A child entry's key in a dataset's tree: the child tag, the parent's ID, the name (as
+/// `objects.rs` builds it).
+fn child_key(parent: u64, name: &[u8]) -> Vec<u8> {
+    let mut key = vec![DATA_CHILD_TAG];
+    key.extend_from_slice(&parent.to_be_bytes());
+    key.extend_from_slice(name);
+    key
+}
+
+/// The distinct leaves of `dataset`'s tree that `keys` fall in (where each is, or would be
+/// inserted).
+fn leaves_of(rig: &mut Rig, dataset: u64, keys: &[Vec<u8>]) -> BTreeSet<u64> {
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let root = coordinator.read(|r| r.dataset(dataset)).unwrap().data_root;
+    let tree = BTree::open(
+        TreeIdentity::new(TreeId::DatasetData, dataset).unwrap(),
+        root,
+    )
+    .unwrap();
+    let mut reader = coordinator.volume_mut().reader().unwrap();
+    keys.iter()
+        .map(|key| *tree.path(&mut reader, key).unwrap().last().unwrap())
+        .collect()
+}
+
+/// The spread shapes' setup, unmeasured, by operations of `session` within the service's
+/// options: `SPREAD_FOLDERS` folders in home, each populated with `SPREAD_POPULATION` files
+/// of long names and holding the renames' sources (255-byte names) and, in the next folder,
+/// the replaced targets (one page each); and a file of `SPREAD_FRAGMENTED_PAGES` pages
+/// written one page a mutation, eight pages 75 apart an operation, so that neighbouring
+/// pages were allocated by different commits.
+fn spread_setup(rig: &mut Rig, fixture: &Fixture, session: u64, sequence: &mut u64) -> Spread {
+    let scope = fixture.scope;
+    let home = fixture.home.id;
+    let create = |folder: u64, name: Vec<u8>, kind: ObjectKind| Mutation::Create {
+        scope,
+        folder,
+        name,
+        kind,
+        expected_revision: None,
+    };
+    let folders: [File; SPREAD_FOLDERS] = core::array::from_fn(|k| {
+        let mut name = Vec::new();
+        write!(name, "spread-folder-{k}").unwrap();
+        let made = operation(
+            rig,
+            session,
+            sequence,
+            vec![create(home, name, ObjectKind::Folder)],
+        );
+        File {
+            id: made.id,
+            epoch: made.epoch,
+        }
+    });
+    let mut buffer = Vec::new();
+    for folder in &folders {
+        for batch in 0..SPREAD_POPULATION / 8 {
+            let mutations = (0..8)
+                .map(|i| {
+                    name(&mut buffer, LONG_PREFIX, batch * 8 + i);
+                    create(folder.id, buffer.clone(), ObjectKind::File)
+                })
+                .collect();
+            operation(rig, session, sequence, mutations);
+        }
+    }
+    // Sources of both rename shapes, and the replaced targets, which get a page each.
+    for tag in [b's', b'u'] {
+        let mutations = (0..SPREAD_FOLDERS)
+            .map(|k| create(folders[k].id, long_name(tag, k), ObjectKind::File))
+            .collect();
+        operation(rig, session, sequence, mutations);
+    }
+    let targets: Vec<(usize, Vec<u8>)> = (0..SPREAD_FOLDERS)
+        .map(|k| ((k + 1) % SPREAD_FOLDERS, long_name(b'v', k)))
+        .collect();
+    operation(
+        rig,
+        session,
+        sequence,
+        targets
+            .iter()
+            .map(|(k, name)| create(folders[*k].id, name.clone(), ObjectKind::File))
+            .collect(),
+    );
+    let page = vec![0x5B; PAGE_SIZE];
+    let writes = targets
+        .iter()
+        .map(|(k, name)| {
+            let target = rig
+                .service
+                .coordinator_mut()
+                .unwrap()
+                .read(|r| r.lookup(&scope, folders[*k].id, name))
+                .unwrap();
+            Mutation::Write {
+                scope,
+                file: target.id,
+                epoch: target.epoch,
+                offset: 0,
+                data: page.clone(),
+                expected_revision: None,
+            }
+        })
+        .collect();
+    operation(rig, session, sequence, writes);
+    let made = operation(
+        rig,
+        session,
+        sequence,
+        vec![create(
+            home,
+            b"spread-fragmented".to_vec(),
+            ObjectKind::File,
+        )],
+    );
+    let fragmented = File {
+        id: made.id,
+        epoch: made.epoch,
+    };
+    let stride = SPREAD_FRAGMENTED_PAGES / 8;
+    for first in 0..stride {
+        let writes = (0..8)
+            .map(|m| Mutation::Write {
+                scope,
+                file: fragmented.id,
+                epoch: fragmented.epoch,
+                offset: (first + m * stride) * PAGE_SIZE as u64,
+                data: page.clone(),
+                expected_revision: None,
+            })
+            .collect();
+        operation(rig, session, sequence, writes);
+    }
+    Spread {
+        folders,
+        fragmented,
+    }
 }
 
 /// `count` temporaries for each of `sessions` (at sequences from `*sequence` on), then one
@@ -1963,7 +2669,9 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         .map(|i| SESSIONS + i * (MAX_SESSIONS / GROUP) as u64)
         .collect();
     let churn_file = fixture.population[POPULATION - 1];
-    let mut runs = Vec::with_capacity(8);
+    let mut runs = Vec::with_capacity(10);
+    let mut operations_alone = [OperationMax::default(); SERVICE_OPERATIONS];
+    let mut operations_combined = [OperationMax::default(); SERVICE_OPERATIONS];
     let mut groups_alone = Groups::default();
     let mut groups_combined = Groups::default();
     let mut churn_alone = Churn::default();
@@ -2042,6 +2750,39 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         checkpoint(cp, "cache full", &rig);
         churn_alone = churn(&mut rig, CHURN, size.churn_cycles, churn_file, CHURN - 1);
         checkpoint(cp, "churned, cache full again", &rig);
+        drop(rig.into_device());
+    }));
+
+    // The service coordinator maximum (#731): the largest single operations the service's
+    // coordinator accepts under the service's options, alone, then in the combined run's state
+    // when its groups start (backlog, full cache, 1,024 recorded sessions).
+    let device = fixture.plain.clone();
+    runs.push(measure("service maximum, alone", |cp| {
+        let mut rig = Rig::start(device, scopes, home);
+        checkpoint(cp, "started", &rig);
+        for session in [SESSIONS, SESSIONS + 1] {
+            assert_eq!(rig.create(session, "c"), V2Status::Ok);
+        }
+        prove_service_cap(&mut rig, (SESSIONS, 2), (SESSIONS + 1, 2));
+        checkpoint(cp, "2 sessions", &rig);
+        operations_alone = service_coordinator_maximum(&mut rig, &fixture, SESSIONS, &mut 2, None);
+        checkpoint(cp, "largest operations run", &rig);
+        drop(rig.into_device());
+    }));
+    let device = fixture.backlog.clone();
+    runs.push(measure("service maximum, combined", |cp| {
+        let mut rig = Rig::start(device, scopes, home);
+        prove_backlog_at_open(&mut rig);
+        checkpoint(cp, "opened with the backlog", &rig);
+        rig.list_home(SESSIONS);
+        prove_cache_full(&rig);
+        admit_all(&mut rig, SESSIONS, MAX_SESSIONS);
+        prove_sessions(&mut rig, SESSIONS);
+        checkpoint(cp, "1,024 recorded", &rig);
+        prove_service_cap(&mut rig, (SESSIONS + 1, 2), (SESSIONS + 2, 2));
+        operations_combined =
+            service_coordinator_maximum(&mut rig, &fixture, SESSIONS + 1, &mut 2, Some(SESSIONS));
+        checkpoint(cp, "largest operations run", &rig);
         drop(rig.into_device());
     }));
 
@@ -2291,6 +3032,49 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             c.max_working
         );
     }
+    let operations = operations_alone
+        .iter()
+        .map(|op| ("alone", op))
+        .chain(operations_combined.iter().map(|op| ("combined", op)));
+    for (pin, (label, op)) in OPERATION_PINS.iter().zip(operations.clone()) {
+        let c = &op.categories;
+        eprintln!(
+            "  service coordinator maximum, {label}, {}: data {} B, names {} B, held {} B; entries              in distinct leaves {:?}; transient \
+             {} B; at the peak: page buffers {} B ({} pages), payload {} B, working {} B (of it \
+             node encode buffers {} B, unclaimed page-sized {} B), cache frames {:+} B, cache \
+             index {:+} B; highest: page buffers {} B, working {} B ({} B under the line)",
+            op.what,
+            op.data,
+            op.names,
+            op.held,
+            op.leaves,
+            op.transient,
+            c.pages,
+            c.pages / PAGE_SIZE as isize,
+            c.payload,
+            c.working,
+            c.node_encode,
+            c.unclaimed_page_sized,
+            c.cache,
+            c.cache_index,
+            c.max_pages,
+            c.max_working,
+            TRANSACTION_WORKING_BYTES as isize - c.max_working,
+        );
+        eprintln!(
+            "  measured for the pin \"{}\" ({label}, {}): Pin {{ what: \"{label}, {}\", transient: {}, \
+             pages: {}, payload: {}, working: {}, max_pages: {}, max_working: {} }}",
+            pin.what,
+            op.what,
+            op.what,
+            c.transient,
+            c.pages,
+            c.payload,
+            c.working,
+            c.max_pages,
+            c.max_working
+        );
+    }
     for (label, groups) in [("alone", &groups_alone), ("all five", &groups_combined)] {
         for (n, tried) in groups.joint.tries[..groups.joint.attempts]
             .iter()
@@ -2331,7 +3115,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             churn.allocations / churn.cycles,
         );
     }
-    let combined = runs.last().unwrap();
+    let combined = runs.iter().find(|run| run.name == "all five").unwrap();
     // Per-item figures against their bounds, from one run each.
     let cache_run = &runs[1];
     let cache_index = grew(
@@ -2566,6 +3350,32 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             &mut failed,
             within_lines(categories, max.data_len) && categories.payload == max.data_len as isize,
             || format!("service-reachable, {}: categories {categories:?}", max.what),
+        );
+    }
+    // The service coordinator maximum (#731): the workload the working-memory line's claim
+    // rests on. Each shape's own pins (two-sided, the same slacks), its categories against
+    // their lines on the highs, the working-memory high with at least a working pin's slack
+    // (16 KiB) to spare, and the held count exact: data and names, with the payload by owner
+    // the data alone.
+    for (pin, (label, op)) in OPERATION_PINS.iter().zip(operations) {
+        let what = format!("service coordinator maximum, {label}, {}", op.what);
+        let categories = &op.categories;
+        let rose = pin.exceeded(categories);
+        check(&mut failed, rose.is_empty(), || {
+            format!("{what}: {rose:?} rose past its pin {pin:?}: {categories:?}")
+        });
+        let fell = pin.undershot(categories);
+        check(&mut failed, fell.is_empty(), || {
+            format!("{what}: {fell:?} {rebaseline}: pin {pin:?}: {categories:?}")
+        });
+        check(
+            &mut failed,
+            within_lines(categories, op.held)
+                && categories.max_working + PIN_WORKING_SLACK <= TRANSACTION_WORKING_BYTES as isize
+                && op.held == op.data + op.names
+                && op.payload_queued == op.data
+                && categories.payload == op.data as isize,
+            || format!("{what}: {op:?}"),
         );
     }
     // The largest service call of each run that sends them, pinned two-sided.

@@ -136,9 +136,10 @@ use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
 pub const SERVICE_HEAP_BYTES: usize = STORAGE_SERVICE_HEAP_BYTES as usize;
 /// The clean page cache (section 9: 4 MiB).
 pub const SERVICE_CACHE_BYTES: usize = DEFAULT_CACHE_BYTES;
-/// The most `Write` payload the coordinator may hold. One request runs at a time and is
-/// begun, staged and committed in one step, so it never holds more than one request's data:
-/// the 64 KiB a request carries, the least the coordinator accepts.
+/// The most client bytes the coordinator may hold: write data and names together (#731). One
+/// request runs at a time and is begun, staged and committed in one step (and the coordinator
+/// holds one operation at most, [`SERVICE_MAX_OUTSTANDING`]), so it never holds more than one
+/// request's bytes: the 64 KiB a request carries, the least the coordinator accepts.
 pub const SERVICE_HELD_PAYLOAD_BYTES: usize = MAX_IO_BYTES;
 /// The bound on the cache's index per cached page that the #557 tests pin (125 bytes
 /// measured; 160 allowed).
@@ -176,23 +177,31 @@ pub const ENDS_PER_STEP: usize = 4;
 /// each heap block (the engine marks those allocations under `test-hooks`), and checks each
 /// against its own line and against per-group regression pins.
 ///
-/// What it covers, as measured by `slatefs_service_memory_stress.rs`: the service-reachable
-/// workload (one operation a transaction; the largest request's working memory is about
-/// 29 KB at its peak and 110 KB at its high), and the coordinator group shapes that test
-/// builds, 64 members of one-page or straddling writes, writes with up to seven extending
-/// truncates each, and the joint group of 64 writes with as many truncates as fit one
-/// transaction. Of those, the largest committed transaction (the transactions-alone run's
-/// joint group: 158 extra truncates, 318 pages newly held) holds 171,767 B of working
-/// memory, and the highest during any attempt (a cut try of that search, 224 extra truncates
-/// queued) is 182,404 B, 14,204 B under the line. The 128 KiB of the line's first version
-/// would not have covered them.
+/// **The line for the service as configured** (#731, owner decision 2026-12-09):
+/// [`service_options`] lets its coordinator hold at most one operation outstanding
+/// ([`SERVICE_MAX_OUTSTANDING`]), of at most eight mutations, with its write data and names
+/// together within [`SERVICE_HELD_PAYLOAD_BYTES`]; so everything the service's coordinator can
+/// hold, through `serve` or its engine API, is one such operation. Measured by
+/// `slatefs_service_memory_stress.rs` (the service coordinator maximum: fifteen shapes, each
+/// at the cap where it carries data or names, alone and in the combined state of a full
+/// cache, both outcome-record backlogs and 1,024 recorded sessions), the highest working
+/// memory of the shapes measured, including shapes that spread one operation across folders
+/// and extents: 108,041 B (a write at the cap beside seven 255-byte creates in one folder,
+/// combined), 88,567 B under the line; the service-reachable workload's largest request
+/// reaches 110,108 B at its high. That is a measurement, not a proof; what bounds an
+/// operation structurally is its at most eight mutations, the held cap on its data and names,
+/// and the planner's per-transaction page budgets (`MAX_METADATA_PAGES`,
+/// `MAX_PAYLOAD_PAGES`), which refuse a transaction that would dirty more, so no shape far
+/// beyond the measured ones is expected. Names are counted twice over, conservatively: in the
+/// held cap and, as the test classifies them, in this line.
 ///
-/// What it does not cover: groups whose mutations carry names (create, remove, rename,
-/// link) up to the group bound. The coordinator counts only `Write` data as held payload, so
-/// a full queue of 512 renames with two 255-byte names each would hold 261,120 B of name data
-/// alone (arithmetic, not measured), above this line. The service cannot form such a group;
-/// bounding queued name bytes in the coordinator is tracked as #731 (owner decision,
-/// 2026-12-09).
+/// **What it does not cover**: the coordinator's larger configurations, which the service
+/// does not use: 64-member groups (the stress test's maximum coordinator workload, run with
+/// the coordinator's default outstanding cap: writes and truncates up to a 182,404 B high,
+/// and, measured once and not asserted, 64 operations of eight 255-byte renames at
+/// 430,948 B) and a full queue of 1,024 operations (1,354,338 B for eight truncates each).
+/// Those are documented headroom, to be re-derived when group commit or queued operations
+/// are wired into the service.
 pub const TRANSACTION_WORKING_BYTES: usize = 192 * 1024;
 /// The least of the heap that must stay untouched above the service's high-water mark: the
 /// headroom gate (owner decision 1, 2026-12-09, #719: 1 MiB, adopted subject to production
@@ -213,10 +222,14 @@ pub struct MemoryBudget {
     pub cache: usize,
     /// [`DIRTY_PLAN_BYTES`]: sized for the maximum coordinator workload, a 64-member group at
     /// both planner budgets (owner decision 3, 2026-12-09, #719: kept although the service
-    /// commits one operation a transaction and does not reach it today).
+    /// commits one operation a transaction and does not reach it). Since #731 the service's
+    /// coordinator holds one operation at most (at most 184,320 B of page buffers in the
+    /// shapes measured); the rest is documented headroom, to be re-derived when group commit
+    /// is wired in.
     pub dirty_plan: usize,
-    /// [`SERVICE_HELD_PAYLOAD_BYTES`] in the service: one request's 64 KiB, which is also the
-    /// most a 64-member group may hold, so it serves both workloads.
+    /// [`SERVICE_HELD_PAYLOAD_BYTES`] in the service: the client bytes its coordinator holds,
+    /// write data and names together (#731), one request's 64 KiB; also the most a 64-member
+    /// group may hold in the coordinator's larger configuration.
     pub held_payload: usize,
     /// The cache's index at its full page count.
     pub cache_index: usize,
@@ -226,8 +239,9 @@ pub struct MemoryBudget {
     /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
     pub session_tables: usize,
     /// [`TRANSACTION_WORKING_BYTES`]: what a committing transaction holds beyond its dirty
-    /// pages and its held payload, for the workloads that constant's comment names (not
-    /// name-heavy coordinator groups, #731).
+    /// pages and its held payload; for the service as configured it covers the highest of the
+    /// shapes measured with room to spare, not the coordinator's larger configurations (that
+    /// constant's comment, #731).
     pub transaction_working: usize,
     /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's own
     /// overhead. Nothing here grows with the number of sessions ended in a boot.
@@ -286,10 +300,20 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
     })
 }
 
+/// The most operations the service's coordinator holds outstanding at once (#731, owner
+/// decision 2026-12-09): one. The service begins, stages, commits and runs each request in one
+/// step, so it never has more; the cap makes that a bound on the coordinator itself, so that
+/// everything it can hold is one operation of at most `MAX_OPERATION_MUTATIONS` mutations
+/// within [`SERVICE_HELD_PAYLOAD_BYTES`] of data and names: the workload
+/// [`TRANSACTION_WORKING_BYTES`] is measured against. `max_group` is left at its default: with
+/// one operation outstanding a group never has more than one member.
+pub const SERVICE_MAX_OUTSTANDING: usize = 1;
+
 /// The coordinator's bounds in the service.
 pub fn service_options() -> CoordinatorOptions {
     CoordinatorOptions {
         max_held_payload: SERVICE_HELD_PAYLOAD_BYTES,
+        max_outstanding: SERVICE_MAX_OUTSTANDING,
         ..CoordinatorOptions::default()
     }
 }

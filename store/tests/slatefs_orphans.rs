@@ -3090,3 +3090,146 @@ fn s2_on_a_full_volume_housekeeping_proceeds_or_waits_and_a_remove_still_commits
     let (mut volume, _) = coord.into_parts();
     check_scrub(&mut volume).unwrap();
 }
+
+/// #731: the name bytes of begun operations a fail-closed coordinator strands are released with
+/// their answers, as `n2_when_the_coordinator_fails_closed_...` does with write data
+/// (`fail_closed` releases queued ones through the same `finish`).
+#[test]
+fn held_name_bytes_of_stranded_operations_are_released_when_the_coordinator_fails_closed() {
+    let (mut coord, _) = coordinator_with_temporary(coordinator_device());
+    let epoch = coord.boot_epoch();
+    let admin = SessionId::new(epoch, 1);
+    let named = ok_object(&request(
+        &mut coord,
+        admin,
+        2,
+        Mutation::Create {
+            scope: scope(),
+            folder: A,
+            name: b"named".to_vec(),
+            kind: ObjectKind::File,
+            expected_revision: None,
+        },
+    ));
+    let orphan = Orphan {
+        dataset: A,
+        object: named.id,
+        epoch: named.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    // A queued rename (two names) and a begun create (one name), of two sessions.
+    let queued = SessionId::new(epoch, 10);
+    let begun = SessionId::new(epoch, 11);
+    coord.admit(queued).unwrap();
+    coord.admit(begun).unwrap();
+    let Begun::Operation(op_q) = coord.begin(queued, 1, RequestTag::default()).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_q,
+            Mutation::Rename {
+                from: scope(),
+                from_parent: A,
+                from_name: b"named".to_vec(),
+                to: scope(),
+                to_parent: A,
+                to_name: b"renamed".to_vec(),
+                replace: false,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    coord.commit(op_q).unwrap();
+    let Begun::Operation(op_b) = coord.begin(begun, 1, RequestTag::default()).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_b,
+            Mutation::Create {
+                scope: scope(),
+                folder: A,
+                name: b"begun-name".to_vec(),
+                kind: ObjectKind::File,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(coord.held_payload(), 5 + 7 + 10);
+    // The queued rename is answered durably: its bytes come back; the begun create's stay.
+    assert_eq!(status(&coord.run().unwrap()[0]), STATUS_OK);
+    assert_eq!(coord.held_payload(), 10);
+    coord
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+    // A session that ends with a temporary, so cleanup has work and meets the planted record.
+    let ender = SessionId::new(epoch, 12);
+    coord.admit(ender).unwrap();
+    let made = request(
+        &mut coord,
+        ender,
+        1,
+        Mutation::CreateTemporary {
+            scope: scope(),
+            folder: A,
+        },
+    );
+    assert_eq!(status(&made), STATUS_OK);
+    assert_eq!(coord.held_payload(), 10);
+    // A second begun operation with a name: both are stranded when the coordinator fails closed.
+    let Begun::Operation(op_q2) = coord.begin(queued, 2, RequestTag::default()).unwrap() else {
+        panic!()
+    };
+    coord
+        .stage(
+            op_q2,
+            Mutation::Remove {
+                scope: scope(),
+                folder: A,
+                name: b"renamed".to_vec(),
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(coord.held_payload(), 10 + 7);
+    assert_eq!(coord.outstanding(), 2);
+    coord.end_session(ender).unwrap();
+    assert!(coord.orphans_waiting());
+    for _ in 0..4 {
+        if coord.cleanup_error().is_some() {
+            break;
+        }
+        assert!(coord.run_once().unwrap().is_empty());
+    }
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert_eq!(coord.held_payload(), 0, "stranded by fail_closed: released");
+    assert_eq!(coord.outstanding(), 0, "stranded by fail_closed");
+    let answered = coord.run_once().unwrap();
+    let mut operations: Vec<_> = answered.iter().map(|c| c.operation).collect();
+    operations.sort();
+    let mut expected = vec![op_b, op_q2];
+    expected.sort();
+    assert_eq!(operations, expected);
+    for completion in &answered {
+        assert_eq!(
+            completion.disposition,
+            Disposition::Refused(ObjectError::Corrupt)
+        );
+    }
+}

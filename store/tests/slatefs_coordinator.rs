@@ -1784,3 +1784,258 @@ fn a_failed_closed_coordinator_refuses_client_reads_and_inquiries() {
         Ok(named.id)
     );
 }
+
+/// #731: names are client bytes the coordinator holds, counted with write data against
+/// `max_held_payload` at `stage`, at their buffers' capacity, and released on every exit.
+fn named(name: &[u8]) -> Mutation {
+    Mutation::Create {
+        scope: Scope::dataset(A),
+        folder: A,
+        name: name.to_vec(),
+        kind: ObjectKind::File,
+        expected_revision: None,
+    }
+}
+
+fn renamed(from: &[u8], to: &[u8]) -> Mutation {
+    Mutation::Rename {
+        from: Scope::dataset(A),
+        from_parent: A,
+        from_name: from.to_vec(),
+        to: Scope::dataset(A),
+        to_parent: A,
+        to_name: to.to_vec(),
+        replace: false,
+        expected_revision: None,
+    }
+}
+
+fn begun(
+    coord: &mut Coord,
+    session: SessionId,
+    sequence: u64,
+) -> clean_slate_store::slatefs::OperationId {
+    match coord
+        .begin(session, sequence, RequestTag::default())
+        .unwrap()
+    {
+        Begun::Operation(operation) => operation,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn held_bytes_count_names_at_stage_and_refuse_past_the_cap_holding_nothing() {
+    let cap = clean_slate_store::slatefs::MAX_IO_BYTES;
+    let (_, mut coord) = setup(CoordinatorOptions {
+        max_held_payload: cap,
+        ..CoordinatorOptions::default()
+    });
+    let client = SessionId::new(1, 2000);
+    coord.admit(client).unwrap();
+    let long = [b'a'; 255];
+    let other = [b'b'; 255];
+    // A rename holds both names; a create its one.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, named(&long)).unwrap();
+    assert_eq!(coord.held_payload(), 255);
+    coord.stage(operation, renamed(&long, &other)).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510);
+    // Counted at capacity: a name buffer with room to spare holds all of it.
+    let mut roomy = Vec::with_capacity(cap - 255 - 510);
+    roomy.extend_from_slice(b"roomy");
+    let filler = SessionId::new(1, 2001);
+    coord.admit(filler).unwrap();
+    let filling = begun(&mut coord, filler, 1);
+    coord
+        .stage(
+            filling,
+            Mutation::Remove {
+                scope: Scope::dataset(A),
+                folder: A,
+                name: roomy,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(coord.held_payload(), cap);
+    // At the cap: one more name byte is refused for space and nothing is held.
+    assert_eq!(
+        coord.stage(operation, named(b"x")),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(coord.held_payload(), cap);
+    // The refused stage left the operation as it was: it commits and runs with its two.
+    coord.abandon(filling).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510);
+    coord.commit(operation).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510, "queued, still held");
+    let done = coord.run().unwrap();
+    assert_eq!(durable(&done[0]).status, STATUS_OK);
+    assert_eq!(coord.held_payload(), 0, "answered durably: released");
+    assert!(exists(&mut coord, core::str::from_utf8(&other).unwrap()));
+}
+
+#[test]
+fn held_name_bytes_come_back_on_every_exit() {
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    let client = SessionId::new(1, 2100);
+    coord.admit(client).unwrap();
+    // Abandoned.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, renamed(b"from", b"to")).unwrap();
+    assert_eq!(coord.held_payload(), 6);
+    // A session with a request outstanding cannot end, so no bytes outlive a session.
+    assert_eq!(coord.end_session(client), Err(ObjectError::InvalidName));
+    coord.abandon(operation).unwrap();
+    assert_eq!(coord.held_payload(), 0, "abandoned");
+    // Dropped at `commit`: an over-long name is held (and counted) until `commit` refuses it.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, named(&[b'c'; 300])).unwrap();
+    assert_eq!(coord.held_payload(), 300);
+    assert_eq!(coord.commit(operation), Err(ObjectError::InvalidName));
+    assert_eq!(coord.held_payload(), 0, "dropped at commit");
+    // Answered durably.
+    let outcome = request(&mut coord, client, 1, vec![named(b"kept")]);
+    assert_eq!(outcome.status, STATUS_OK);
+    assert_eq!(coord.held_payload(), 0, "answered durably");
+    // Refused: a planted record the commit would lower (as
+    // `a_commit_that_would_lower_an_outcome_record_is_refused_and_writes_nothing`).
+    let generation = coord.volume().generation() + 1;
+    let planted = Outcome {
+        sequence: 9,
+        tag: RequestTag::default(),
+        status: STATUS_OK,
+        result: Vec::new(),
+        generation,
+    };
+    plant(
+        coord.volume_mut(),
+        &outcome_key(&client),
+        &planted.encode().unwrap(),
+    );
+    submit(&mut coord, client, 2, vec![renamed(b"kept", b"moved")]);
+    assert_eq!(coord.held_payload(), 9);
+    let done = coord.run().unwrap();
+    assert_eq!(
+        done[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.held_payload(), 0, "refused");
+    // Unknown: the commit's first selector copy fails to flush and the writer is poisoned.
+    let unknown = SessionId::new(1, 2101);
+    coord.admit(unknown).unwrap();
+    submit(&mut coord, unknown, 1, vec![named(b"maybe")]);
+    assert_eq!(coord.held_payload(), 5);
+    let first_copy_flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    let done = coord.run().unwrap();
+    assert_eq!(done[0].disposition, Disposition::Unknown);
+    assert_eq!(coord.held_payload(), 0, "unknown outcome");
+}
+
+#[test]
+fn the_outstanding_cap_is_validated_and_its_default_admits_one_operation_per_session() {
+    use clean_slate_store::slatefs::MAX_OUTSTANDING_OPERATIONS;
+    assert_eq!(MAX_OUTSTANDING_OPERATIONS, MAX_SESSIONS);
+    assert_eq!(
+        CoordinatorOptions::default().max_outstanding,
+        MAX_OUTSTANDING_OPERATIONS
+    );
+    for max_outstanding in [0, MAX_OUTSTANDING_OPERATIONS + 1] {
+        let options = CoordinatorOptions {
+            max_outstanding,
+            ..CoordinatorOptions::default()
+        };
+        let device = formatted(INCOMPAT_OUTCOME_RECORDS);
+        assert!(
+            Coordinator::start_boot(mount(device), Nfc, options).is_err(),
+            "{max_outstanding}"
+        );
+    }
+}
+
+/// #731: at most `max_outstanding` operations begun or queued; past it `begin` is refused with
+/// `NoSpace` before anything is held, and the room comes back on every exit.
+#[test]
+fn the_outstanding_cap_refuses_begin_past_it_and_comes_back_on_every_exit() {
+    let (device, mut coord) = setup(CoordinatorOptions {
+        max_outstanding: 1,
+        ..CoordinatorOptions::default()
+    });
+    let first = SessionId::new(1, 2200);
+    let second = SessionId::new(1, 2201);
+    coord.admit(first).unwrap();
+    coord.admit(second).unwrap();
+    // Refused past the cap: nothing held, the operation counter unmoved, the sequence free.
+    let operation = begun(&mut coord, first, 1);
+    assert_eq!(coord.outstanding(), 1);
+    assert_eq!(
+        coord.begin(second, 1, RequestTag::default()),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(coord.outstanding(), 1);
+    // A duplicate is still answered from its record at the cap (the setup's request).
+    assert!(matches!(
+        coord.begin(SessionId::new(1, 1), 1, RequestTag::default()),
+        Ok(Begun::Duplicate(_))
+    ));
+    // The room comes back on each exit: another session then begins.
+    let next_is_free = |coord: &mut Coord, why: &str| {
+        assert_eq!(coord.outstanding(), 0, "{why}");
+        let other = begun(coord, second, 1);
+        coord.abandon(other).unwrap();
+    };
+    // Abandoned.
+    coord.abandon(operation).unwrap();
+    next_is_free(&mut coord, "abandoned");
+    // Dropped at `commit` (no mutations).
+    let operation = begun(&mut coord, first, 1);
+    assert_eq!(coord.commit(operation), Err(ObjectError::InvalidName));
+    next_is_free(&mut coord, "dropped at commit");
+    // Queued: still outstanding until answered; answered durably.
+    submit(&mut coord, first, 1, vec![named(b"one")]);
+    assert_eq!(coord.outstanding(), 1, "queued");
+    assert_eq!(
+        coord.begin(second, 1, RequestTag::default()),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(durable(&coord.run().unwrap()[0]).status, STATUS_OK);
+    next_is_free(&mut coord, "answered durably");
+    // Refused: a planted record the commit would lower.
+    let generation = coord.volume().generation() + 1;
+    let planted = Outcome {
+        sequence: 9,
+        tag: RequestTag::default(),
+        status: STATUS_OK,
+        result: Vec::new(),
+        generation,
+    };
+    plant(
+        coord.volume_mut(),
+        &outcome_key(&first),
+        &planted.encode().unwrap(),
+    );
+    submit(&mut coord, first, 2, vec![named(b"two")]);
+    assert_eq!(
+        coord.run().unwrap()[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    next_is_free(&mut coord, "refused");
+    // Unknown: the writer is poisoned; nothing is outstanding (and nothing more begins).
+    submit(&mut coord, second, 1, vec![named(b"maybe")]);
+    let first_copy_flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    assert_eq!(coord.run().unwrap()[0].disposition, Disposition::Unknown);
+    assert_eq!(coord.outstanding(), 0, "unknown outcome");
+}
