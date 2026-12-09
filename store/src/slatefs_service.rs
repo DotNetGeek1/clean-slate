@@ -84,7 +84,8 @@
 //! one kernel boot retires the previous boot's outcome records one boot early.
 //!
 //! **Memory** ([`memory_budget`]): the 8 MiB heap split by checked arithmetic over the real
-//! constants, the session tables at `MAX_SESSIONS` included. An ended session is kept only
+//! constants, the session tables at `MAX_SESSIONS` and a transaction's working memory
+//! ([`TRANSACTION_WORKING_BYTES`]) included. An ended session is kept only
 //! until its outcome record is retired, so nothing grows with the sessions ended in a boot.
 
 use alloc::boxed::Box;
@@ -139,6 +140,33 @@ pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
 pub const ENDS_PER_STEP: usize = 4;
+/// What a committing transaction needs beyond its dirty pages and its held payload, a line of
+/// [`memory_budget`] of its own (owner decision 2, 2026-12-09, #719: initially 128 KiB).
+///
+/// It covers a transaction's working memory while it is queued, planned and committed, other
+/// than page bytes and payload bytes: the queued operations (608 B each), the ordered maps of
+/// page numbers (the free-tree rebuild's records, the planner's page sets), the dirty page
+/// map's own nodes, vector buffers (the service allocator has no `realloc`, so a growing
+/// vector is briefly held twice) and small allocations.
+///
+/// It is not part of the dirty plan or the held payload, and stands for exactly what the
+/// stress test measures beyond them: a transaction's peak transient less the whole
+/// `dirty_plan` line ([`DIRTY_PLAN_BYTES`], filled or not) and less `held_payload`. So no
+/// byte is counted twice: page buffers are the dirty plan's, the write data the held
+/// payload's. Sized for the maximum coordinator workload: the joint 64-member group (64
+/// payload pages, 317 pages newly held) needed 1,485,447 B with the cache full, 109,191 B
+/// above the dirty plan and held payload (1,376,256 B). Its non-page, non-payload memory at
+/// the peak was larger, about 153 KB, while its page buffers stayed 10 pages under the dirty
+/// plan's 320: the line holds only together with the dirty plan's own bound (the breakdown is
+/// in `docs/SLATEFS-CORE.md`, the #719 decisions entry). The largest request the service
+/// itself accepts needs far less (one operation a transaction; the service-reachable workload
+/// of `slatefs_service_memory_stress.rs`).
+pub const TRANSACTION_WORKING_BYTES: usize = 128 * 1024;
+/// The least of the heap that must stay untouched above the service's high-water mark: the
+/// headroom gate (owner decision 1, 2026-12-09, #719: 1 MiB, adopted subject to production
+/// QEMU validation). The host stress test applies it now; the QEMU gate of the wiring slice
+/// is to use this same constant.
+pub const HEADROOM_FLOOR_BYTES: usize = 1024 * 1024;
 
 const _: () = assert!(SERVICE_CACHE_BYTES == 4 * 1024 * 1024);
 const _: () = assert!(DIRTY_PLAN_BYTES == 5 * 256 * 1024);
@@ -151,7 +179,12 @@ const _: () = assert!(V2_HEADER_BYTES + V2_ATTESTATION_BYTES == V2_FRAME_PAYLOAD
 pub struct MemoryBudget {
     pub heap: usize,
     pub cache: usize,
+    /// [`DIRTY_PLAN_BYTES`]: sized for the maximum coordinator workload, a 64-member group at
+    /// both planner budgets (owner decision 3, 2026-12-09, #719: kept although the service
+    /// commits one operation a transaction and does not reach it today).
     pub dirty_plan: usize,
+    /// [`SERVICE_HELD_PAYLOAD_BYTES`] in the service: one request's 64 KiB, which is also the
+    /// most a 64-member group may hold, so it serves both workloads.
     pub held_payload: usize,
     /// The cache's index at its full page count.
     pub cache_index: usize,
@@ -160,6 +193,9 @@ pub struct MemoryBudget {
     pub ipc: usize,
     /// The session tables at `MAX_SESSIONS` ([`SESSION_TABLE_BYTES_PER_SESSION`] each).
     pub session_tables: usize,
+    /// [`TRANSACTION_WORKING_BYTES`]: what a committing transaction holds beyond its dirty
+    /// pages and its held payload.
+    pub transaction_working: usize,
     /// What is left for the engine's other indexes, decoded nodes, scratch and the heap's own
     /// overhead. Nothing here grows with the number of sessions ended in a boot.
     pub remainder: usize,
@@ -196,6 +232,7 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
         cache_index,
         ipc,
         session_tables,
+        TRANSACTION_WORKING_BYTES,
     ]
     .iter()
     .try_fold(0usize, |sum, part| sum.checked_add(*part))
@@ -211,6 +248,7 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
         cache_index,
         ipc,
         session_tables,
+        transaction_working: TRANSACTION_WORKING_BYTES,
         remainder,
     })
 }
@@ -1600,4 +1638,45 @@ fn answer_outcome(outcome: &Outcome, name: &[u8], out: &mut [u8]) -> Result<(u64
         ..answer
     })?;
     Ok((outcome.generation, written))
+}
+
+#[cfg(test)]
+mod tests {
+    //! The budget's arithmetic with the transaction working-memory line (#719).
+    use super::*;
+
+    /// The new line is taken from the remainder, nothing else moves, and every line plus the
+    /// remainder is still the whole heap.
+    #[test]
+    fn transaction_working_memory_is_its_own_line_out_of_the_remainder() {
+        let budget = memory_budget(SERVICE_CACHE_BYTES, SERVICE_HELD_PAYLOAD_BYTES).unwrap();
+        assert_eq!(budget.transaction_working, TRANSACTION_WORKING_BYTES);
+        assert_eq!(TRANSACTION_WORKING_BYTES, 128 * 1024);
+        assert_eq!(
+            [
+                budget.cache,
+                budget.dirty_plan,
+                budget.held_payload,
+                budget.cache_index,
+                budget.ipc,
+                budget.session_tables,
+                budget.transaction_working,
+                budget.remainder,
+            ]
+            .iter()
+            .sum::<usize>(),
+            SERVICE_HEAP_BYTES
+        );
+        // The other lines are as before #719's decision; the remainder is 128 KiB smaller.
+        assert_eq!(budget.heap, 8 * 1024 * 1024);
+        assert_eq!(budget.cache, 4_194_304);
+        assert_eq!(budget.dirty_plan, 1_310_720);
+        assert_eq!(budget.held_payload, 65_536);
+        assert_eq!(budget.cache_index, 163_840);
+        assert_eq!(budget.ipc, 197_224);
+        assert_eq!(budget.session_tables, 262_144);
+        assert_eq!(budget.remainder, 2_194_840 - TRANSACTION_WORKING_BYTES);
+        // The headroom floor fits in what no named line claims.
+        assert!(HEADROOM_FLOOR_BYTES <= budget.remainder);
+    }
 }

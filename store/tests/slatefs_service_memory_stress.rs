@@ -33,8 +33,21 @@
 //!    on heap block bytes less the cache's page frames, within a stated margin; free blocks do
 //!    not grow past a stated bound, and churn's own high-water mark does not creep.
 //!
-//! Every run must leave `HEADROOM_FLOOR_BYTES` of the heap above its high-water mark, and in
-//! the combined run each group's transient must stay within `GROUP_TRANSIENT_BOUND_BYTES`.
+//! Two workloads are measured and reported apart (owner decision 3, 2026-12-09, #719):
+//!
+//! - **Service-reachable**: everything driven through `SlateService::serve`, its idle steps and
+//!   its session ends, which is all the service as built can produce (one operation a
+//!   transaction). Conditions 1, 2, 3 and 5 at once, with condition 4 replaced by the largest
+//!   single requests the service accepts (`service_max_requests`); every service call's own
+//!   transient is measured and the largest reported.
+//! - **Maximum coordinator workload**: all five at once, the 64-member groups of condition 4
+//!   built on the service's coordinator. The service's budgets (`DIRTY_PLAN_BYTES`,
+//!   `SERVICE_HELD_PAYLOAD_BYTES`, `TRANSACTION_WORKING_BYTES`) are sized for this one.
+//!
+//! Every run, both workloads included, must leave the service's `HEADROOM_FLOOR_BYTES` (1 MiB,
+//! adopted by the owner 2026-12-09) of the heap above its high-water mark, and in the
+//! maximum coordinator workload each group's transient must stay within
+//! `GROUP_TRANSIENT_BOUND_BYTES`.
 //!
 //! **The allocator.** During a measurement every allocation on the test's thread is served by
 //! the storage service's own heap, `clean_slate_store::heap::FreeListHeap` (the first-fit
@@ -63,7 +76,8 @@ use std::time::Instant;
 
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
 use clean_slate_native_abi::storage_v2::{
-    V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES, V2_MAX_SLICE_BYTES,
+    encode_v2_rename, V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES,
+    V2_MAX_DATA_BYTES, V2_MAX_SLICE_BYTES,
 };
 use clean_slate_service_fixtures::{OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES};
 use clean_slate_store::heap::{FreeListHeap, HEAP_ALIGN};
@@ -74,8 +88,9 @@ use clean_slate_store::slatefs::{
 };
 use clean_slate_store::slatefs_service::{
     memory_budget, service_format_request, service_options, Attested, CapabilityScopes,
-    ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, SERVICE_CACHE_BYTES,
-    SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES, SESSION_TABLE_BYTES_PER_SESSION,
+    ServiceNames, SlateService, V2Request, CACHE_INDEX_BYTES_PER_PAGE, HEADROOM_FLOOR_BYTES,
+    SERVICE_CACHE_BYTES, SERVICE_HEAP_BYTES, SERVICE_HELD_PAYLOAD_BYTES,
+    SESSION_TABLE_BYTES_PER_SESSION, TRANSACTION_WORKING_BYTES,
 };
 
 // ---------------------------------------------------------------------------------------
@@ -86,9 +101,6 @@ use clean_slate_store::slatefs_service::{
 const HEADER: usize = HEAP_ALIGN;
 /// The heap's region: the service's whole heap.
 const HEAP_REGION_BYTES: usize = SERVICE_HEAP_BYTES;
-/// The least of the heap every run must leave untouched above its high-water mark (a floor
-/// proposed for the owner: the combined run leaves about 2.2 MB).
-const HEADROOM_FLOOR_BYTES: usize = 1024 * 1024;
 
 #[repr(C, align(16))]
 struct Region(UnsafeCell<[u8; HEAP_REGION_BYTES]>);
@@ -107,6 +119,8 @@ static REQUESTED: AtomicUsize = AtomicUsize::new(0);
 static REQUESTED_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// The peak since the last `start_phase`.
 static PHASE_PEAK: AtomicUsize = AtomicUsize::new(0);
+/// The peak since the last `start_call`: one service call's, apart from the phases.
+static CALL_PEAK: AtomicUsize = AtomicUsize::new(0);
 /// Heap blocks in use (headers and rounding included), and their peak.
 static BLOCKS: AtomicUsize = AtomicUsize::new(0);
 static BLOCKS_PEAK: AtomicUsize = AtomicUsize::new(0);
@@ -186,6 +200,7 @@ unsafe impl GlobalAlloc for ServiceHeap {
             let live = REQUESTED.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
             REQUESTED_PEAK.fetch_max(live, Ordering::Relaxed);
             PHASE_PEAK.fetch_max(live, Ordering::Relaxed);
+            CALL_PEAK.fetch_max(live, Ordering::Relaxed);
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
         }
         unlock();
@@ -261,6 +276,7 @@ fn reset_heap() {
         &REQUESTED,
         &REQUESTED_PEAK,
         &PHASE_PEAK,
+        &CALL_PEAK,
         &BLOCKS_PEAK,
         &HIGH_WATER,
         &PHASE_HIGH_WATER,
@@ -281,6 +297,18 @@ fn start_phase() {
 
 fn phase_peak() -> usize {
     PHASE_PEAK.load(Ordering::Relaxed)
+}
+
+/// Restarts the call peak at the bytes live now, and returns them.
+fn start_call() -> usize {
+    let live = REQUESTED.load(Ordering::Relaxed);
+    CALL_PEAK.store(live, Ordering::Relaxed);
+    live
+}
+
+/// What the call started at `before` added at its peak.
+fn call_transient(before: usize) -> usize {
+    CALL_PEAK.load(Ordering::Relaxed) - before
 }
 
 /// Runs `f` with this thread's allocations served by the service heap.
@@ -379,14 +407,13 @@ const CHURN_FREE_BLOCK_MARGIN: usize = 16;
 /// How far churn's own high-water mark may rise from its first quarter to its end.
 const CREEP_MARGIN_BYTES: usize = 4 * 1024;
 /// The most a group may add to live memory while it is staged and run, the cache full
-/// before it: the dirty plan, the held payload and an allowance for the group's operations,
-/// decoded nodes, scratch and completions (`memory_budget` counts those in its remainder).
+/// before it: `memory_budget`'s three transaction lines, the dirty plan, the held payload and
+/// the transaction working memory (the group's operations, decoded nodes, planner sets,
+/// scratch and completions). The joint group's transient is 1,485,447 B, 109,191 B above the
+/// dirty plan and the held payload, so the 128 KiB line leaves 21,881 B, under one more copy
+/// of the held payload (65,536 B), which therefore fails.
 const GROUP_TRANSIENT_BOUND_BYTES: usize =
-    DIRTY_PLAN_BYTES + SERVICE_HELD_PAYLOAD_BYTES + GROUP_ALLOWANCE_BYTES;
-/// Set from the measurement: the joint group's transient is 1,485,447 B, 109,191 B above the
-/// dirty plan and the held payload, so 128 KiB leaves 21,881 B, under one more copy of the
-/// held payload (65,536 B), which therefore fails.
-const GROUP_ALLOWANCE_BYTES: usize = 128 * 1024;
+    DIRTY_PLAN_BYTES + SERVICE_HELD_PAYLOAD_BYTES + TRANSACTION_WORKING_BYTES;
 
 const STRESS_ENV: &str = "SLATEFS_SERVICE_STRESS";
 
@@ -545,6 +572,27 @@ fn fixture() -> Fixture {
 // ---------------------------------------------------------------------------------------
 // Driving the service.
 
+/// A call into the service.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Call {
+    #[default]
+    None,
+    Serve(V2Op),
+    Idle,
+    End,
+}
+
+/// The service call that added the most to live memory at its peak in a run.
+#[derive(Clone, Copy, Debug, Default)]
+struct LargestCall {
+    transient: usize,
+    call: Call,
+    /// Live bytes before it, and the cache's resident page bytes then (a call that starts
+    /// with the cache below full may grow it, and that growth is in its transient).
+    before: usize,
+    cache_before: usize,
+}
+
 /// The service and what a real instance keeps beside it: the request frame, the kernel's
 /// staging copy of a request's input and the completion buffer (`memory_budget`'s `ipc`),
 /// allocated inside the measurement.
@@ -556,6 +604,10 @@ struct Rig {
     home: File,
     /// A name buffer that never grows.
     name: Vec<u8>,
+    /// The largest service call so far: every `serve`, idle step and session end.
+    largest: LargestCall,
+    /// The last call's transient.
+    last: usize,
 }
 
 impl Rig {
@@ -569,7 +621,27 @@ impl Rig {
             out: vec![0; V2_MAX_SLICE_BYTES],
             home,
             name: Vec::with_capacity(32),
+            largest: LargestCall::default(),
+            last: 0,
         }
+    }
+
+    /// Runs one service call, keeping it if it is the largest so far.
+    fn call<T>(&mut self, call: Call, f: impl FnOnce(&mut Service) -> T) -> T {
+        let cache_before = self.coordinator().volume().cache_stats().resident_bytes;
+        let before = start_call();
+        let value = f(&mut self.service);
+        let transient = call_transient(before);
+        self.last = transient;
+        if transient > self.largest.transient {
+            self.largest = LargestCall {
+                transient,
+                call,
+                before,
+                cache_before,
+            };
+        }
+        value
     }
 
     /// Serves one request from `session` (its own holder); the input goes through the
@@ -585,11 +657,18 @@ impl Rig {
             capacity: V2_MAX_SLICE_BYTES as u64,
             epoch: 0,
         };
-        let written = self.service.serve(
-            &V2Request { header, attested },
-            &self.staging[..input.len()],
-            &mut self.out,
-        );
+        // Moved out and back (no allocation) so that `call` can borrow the rig.
+        let staging = std::mem::take(&mut self.staging);
+        let mut out = std::mem::take(&mut self.out);
+        let written = self.call(Call::Serve(header.op), |service| {
+            service.serve(
+                &V2Request { header, attested },
+                &staging[..input.len()],
+                &mut out,
+            )
+        });
+        self.staging = staging;
+        self.out = out;
         let completion = V2Completion::decode(&self.out[..written]).unwrap();
         (completion.status, written)
     }
@@ -648,10 +727,15 @@ impl Rig {
     /// Idle steps until the service says there is nothing more to do now.
     fn drain(&mut self) -> usize {
         let mut steps = 0;
-        while self.service.idle() {
+        while self.call(Call::Idle, |service| service.idle()) {
             steps += 1;
         }
         steps
+    }
+
+    /// Ends kernel session `session` (its own holder).
+    fn end(&mut self, session: u64) {
+        self.call(Call::End, |service| service.session_ended(session, session));
     }
 
     fn into_device(self) -> Ram {
@@ -1023,6 +1107,110 @@ fn prove_groups(groups: &Groups) {
     assert!(new_pages > MAX_PAYLOAD_PAGES, "{groups:?}");
 }
 
+/// One request at the service's limits, served from a full cache.
+#[derive(Clone, Copy, Debug)]
+struct ServiceMax {
+    what: &'static str,
+    /// What the request added to live memory at its peak, and live before it.
+    transient: usize,
+    before: usize,
+    /// The pages its one generation newly holds (as `GroupRun::new_pages`).
+    new_pages: u64,
+}
+
+/// The requests the service runs as its largest single transactions.
+const SERVICE_MAX_REQUESTS: usize = 7;
+
+/// The service-reachable stand-in for condition 4: the largest requests the service accepts,
+/// one operation a transaction, each from `session` (at sequences from `*sequence` on) with
+/// the cache listed full by `reader` first. A write carries `V2_MAX_DATA_BYTES` (the held
+/// payload's 64 KiB) at an offset that straddles 17 pages, new and then overwritten (17
+/// payload pages each way), and again far out (a sparse extent); a truncate frees them; names
+/// are the longest the service takes (255 bytes).
+fn service_max_requests(
+    rig: &mut Rig,
+    fixture: &Fixture,
+    session: u64,
+    sequence: &mut u64,
+    reader: u64,
+) -> [ServiceMax; SERVICE_MAX_REQUESTS] {
+    // Even index, so none of the groups' targets or truncates; untouched in this run.
+    let file = fixture.population[2];
+    let home = fixture.home;
+    let data = vec![0x3C; V2_MAX_DATA_BYTES];
+    let from = [b'q'; 255];
+    let to = [b'r'; 255];
+    let mut rename = [0u8; 4 + 2 * 255];
+    let rename_len = encode_v2_rename(&from, &to, &mut rename).unwrap();
+    let write = |offset: u64| V2Header {
+        object_id: file.id,
+        epoch: file.epoch,
+        arg: offset,
+        input_len: V2_MAX_DATA_BYTES as u64,
+        ..V2Header::new(V2Op::WriteAt)
+    };
+    let child = |op: V2Op, len: usize| V2Header {
+        object_id: home.id,
+        epoch: home.epoch,
+        input_len: len as u64,
+        ..V2Header::new(op)
+    };
+    let requests: [(&'static str, V2Header, &[u8]); SERVICE_MAX_REQUESTS] = [
+        ("write 64 KiB, 17 new pages", write(2048), &data),
+        ("overwrite 64 KiB, 17 pages", write(2048), &data),
+        ("write 64 KiB at 1 GiB", write((1 << 30) + 2048), &data),
+        (
+            "truncate to 0",
+            V2Header {
+                object_id: file.id,
+                epoch: file.epoch,
+                arg: 0,
+                ..V2Header::new(V2Op::Truncate)
+            },
+            &[],
+        ),
+        ("create, 255-byte name", child(V2Op::CreateFile, 255), &from),
+        (
+            "rename, 255-byte names",
+            V2Header {
+                arg: home.id,
+                destination_epoch: home.epoch,
+                ..child(V2Op::Rename, rename_len)
+            },
+            &rename[..rename_len],
+        ),
+        ("remove", child(V2Op::Remove, 255), &to),
+    ];
+    requests.map(|(what, header, input)| {
+        rig.list_home(reader);
+        prove_cache_full(rig);
+        let volume = rig.coordinator().volume();
+        let (counters, generation) = (volume.allocator().counters(), volume.generation());
+        let before = heap_now().requested;
+        let header = V2Header {
+            sequence: *sequence,
+            ..header
+        };
+        *sequence += 1;
+        assert_eq!(rig.serve(session, header, input).0, V2Status::Ok, "{what}");
+        let volume = rig.coordinator().volume();
+        assert_eq!(
+            volume.generation(),
+            generation + 1,
+            "{what}: one transaction"
+        );
+        let after = volume.allocator().counters();
+        ServiceMax {
+            what,
+            transient: rig.last,
+            before,
+            new_pages: (after.used + after.retired)
+                .checked_sub(counters.used)
+                .unwrap(),
+        }
+    })
+}
+
 /// `count` temporaries for each of `sessions` (at sequences from `*sequence` on), then one
 /// more for each, refused at the limit.
 fn temporaries(rig: &mut Rig, sessions: &[u64], sequence: &mut u64, count: usize) {
@@ -1049,7 +1237,7 @@ fn temporaries(rig: &mut Rig, sessions: &[u64], sequence: &mut u64, count: usize
 /// Ends `count` sessions from `first`.
 fn end_all(rig: &mut Rig, first: u64, count: usize) {
     for n in 0..count as u64 {
-        rig.service.session_ended(first + n, first + n);
+        rig.end(first + n);
     }
 }
 
@@ -1291,7 +1479,11 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
     let mut groups_combined = Groups::default();
     let mut churn_alone = Churn::default();
     let mut churn_combined = Churn::default();
-    let mut listed = [0usize; 2];
+    let mut churn_service = Churn::default();
+    let mut service_max = None;
+    let mut largest_service = LargestCall::default();
+    let mut largest_combined = LargestCall::default();
+    let mut listed = [0usize; 3];
 
     // The service started and nothing else: the floor every figure below includes.
     let device = fixture.plain.clone();
@@ -1364,7 +1556,54 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         drop(rig.into_device());
     }));
 
-    // All five at once.
+    // The service-reachable workload: the combined run below with the groups (which only the
+    // coordinator can form) replaced by the largest requests the service accepts.
+    let device = fixture.backlog.clone();
+    runs.push(measure("service-reachable", |cp| {
+        let mut rig = Rig::start(device, scopes, home);
+        prove_backlog_at_open(&mut rig);
+        checkpoint(cp, "opened with the backlog", &rig);
+        listed[2] = rig.list_home(SESSIONS);
+        prove_cache_full(&rig);
+        checkpoint(cp, "cache full", &rig);
+        admit_all(&mut rig, SESSIONS, MAX_SESSIONS);
+        prove_sessions(&mut rig, SESSIONS);
+        assert_eq!(rig.coordinator().retiring(), MAX_SESSIONS);
+        checkpoint(cp, "1,024 recorded", &rig);
+        // A recorded session that is not one of the 64 below, at its next sequence.
+        assert!(!group_sessions.contains(&(SESSIONS + 1)));
+        service_max = Some(service_max_requests(
+            &mut rig,
+            &fixture,
+            SESSIONS + 1,
+            &mut 2,
+            SESSIONS,
+        ));
+        checkpoint(cp, "largest requests served", &rig);
+        let mut sequence = 2;
+        temporaries(&mut rig, &group_sessions, &mut sequence, MAX_TEMPORARIES);
+        checkpoint(cp, "64 sessions at the temporary limit", &rig);
+        rig.list_home(SESSIONS);
+        prove_cache_full(&rig);
+        checkpoint(cp, "cache full before the ends", &rig);
+        end_all(&mut rig, SESSIONS, MAX_SESSIONS);
+        prove_ended_backlog(&rig);
+        assert!(rig.coordinator().orphans_waiting());
+        checkpoint(cp, "1,024 ended, 2,048 waiting", &rig);
+        assert_eq!(settle(&mut rig), MAX_SESSIONS);
+        assert_eq!(rig.coordinator().retiring(), 0);
+        assert!(!rig.coordinator().housekeeping_pending());
+        checkpoint(cp, "retired, cleaned, acknowledged", &rig);
+        rig.list_home(CHURN - 1);
+        checkpoint(cp, "cache full before churn", &rig);
+        churn_service = churn(&mut rig, CHURN, size.churn_cycles, churn_file, CHURN - 1);
+        checkpoint(cp, "churned, cache full again", &rig);
+        largest_service = rig.largest;
+        drop(rig.into_device());
+    }));
+    let service_max = service_max.expect("the service-reachable run");
+
+    // All five at once: the maximum coordinator workload.
     let device = fixture.backlog.clone();
     runs.push(measure("all five", |cp| {
         let mut rig = Rig::start(device, scopes, home);
@@ -1408,6 +1647,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         checkpoint(cp, "cache full before churn", &rig);
         churn_combined = churn(&mut rig, CHURN, size.churn_cycles, churn_file, CHURN - 1);
         checkpoint(cp, "churned, cache full again", &rig);
+        largest_combined = rig.largest;
         drop(rig.into_device());
     }));
 
@@ -1417,7 +1657,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         "HOST STRESS (#719; not the QEMU gate), every figure MEASURED on the service's FreeListHeap \
          over {HEAP_REGION_BYTES} B: {} churn cycles{}; setup {setup_seconds:.1} s; listed {listed:?}. \
          memory_budget's split (not a prediction of the peak): cache {}, dirty plan {}, held payload {}, \
-         cache index {}, ipc {}, session tables {}, remainder {} B",
+         cache index {}, ipc {}, session tables {}, transaction working {}, remainder {} B",
         size.churn_cycles,
         if size.full { " (full)" } else { "" },
         budget.cache,
@@ -1426,6 +1666,7 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         budget.cache_index,
         budget.ipc,
         budget.session_tables,
+        budget.transaction_working,
         budget.remainder,
     );
     for run in &runs {
@@ -1488,7 +1729,18 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             joint.extra, joint.cut_at, joint.cut_first, joint.attempts
         );
     }
-    for (label, churn) in [("alone", &churn_alone), ("all five", &churn_combined)] {
+    for max in &service_max {
+        eprintln!(
+            "  service-reachable, {}: transient {} B over {} B; pages newly held {}",
+            max.what, max.transient, max.before, max.new_pages
+        );
+    }
+    let churns = [
+        ("alone", &churn_alone),
+        ("service-reachable", &churn_service),
+        ("all five", &churn_combined),
+    ];
+    for (label, churn) in churns {
         let (before, after) = churn.blocks_less_cache();
         eprintln!(
             "  churn {label}: {} cycles; blocks less cache pages {before} -> {after} B ({:+} B); \
@@ -1551,8 +1803,45 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         combined.failures,
     );
 
+    // The two workloads (owner decision 3): what the service can be sent, and the maximum its
+    // coordinator can form, which the budget lines are sized for.
+    let service = runs
+        .iter()
+        .find(|run| run.name == "service-reachable")
+        .unwrap();
+    let named_lines = budget.heap - budget.remainder;
+    for (workload, run, largest) in [
+        ("service-reachable", service, &largest_service),
+        (
+            "maximum coordinator workload (all five)",
+            combined,
+            &largest_combined,
+        ),
+    ] {
+        eprintln!(
+            "WORKLOAD {workload}: peak {} B requested, high-water {} B ({} B to spare, floor \
+             {HEADROOM_FLOOR_BYTES} B); peak against memory_budget's named lines ({named_lines} B): \
+             {:+} B; largest service call {} B ({:?}, over {} B live, cache {} B before it)",
+            run.requested_peak,
+            run.high_water,
+            run.headroom(),
+            run.requested_peak as isize - named_lines as isize,
+            largest.transient,
+            largest.call,
+            largest.before,
+            largest.cache_before,
+        );
+    }
+    eprintln!(
+        "  the largest transaction: service-reachable {} B (a service call); maximum coordinator \
+         workload {} B (the joint group); bound for a group (dirty plan + held payload + \
+         transaction working) {GROUP_TRANSIENT_BOUND_BYTES} B",
+        largest_service.transient,
+        groups_combined.joint.group.transient(),
+    );
+
     let mut failed = Vec::new();
-    for churn in [&churn_alone, &churn_combined] {
+    for churn in [&churn_alone, &churn_service, &churn_combined] {
         check(&mut failed, churn.cycles >= 4_096, || {
             format!("{} churn cycles", churn.cycles)
         });
@@ -1600,6 +1889,12 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             );
         }
     }
+    // The budget lines sized for the maximum also cover every call the service can be sent.
+    check(
+        &mut failed,
+        largest_service.transient <= GROUP_TRANSIENT_BOUND_BYTES,
+        || format!("service-reachable: largest call {largest_service:?}"),
+    );
     check(
         &mut failed,
         cache_index / index_entries <= CACHE_INDEX_BYTES_PER_PAGE,
