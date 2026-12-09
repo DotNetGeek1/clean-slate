@@ -684,6 +684,27 @@ mod tests {
             MarkerStep::Ordered("[M9  ] busybox intact"),
             MarkerStep::Ordered("[M9.8] PASS"),
         ];
+        // A line step, an anywhere-group followed by an ordered step, and a milestone verdict
+        // forged on a console-sink line before the real one.
+        let mixed = "[BOOT] ok\n[IPC ] console pid=5: [M9.8] PASS\n[INIT] boot settled run\
+                     ning=5\n[NET ] up\n[STOR] ready\n[M9.8] PASS\n";
+        let mixed_steps = [
+            MarkerStep::Line {
+                prefix: "[INIT] boot settled",
+                fields: &[("running=", "5")],
+            },
+            MarkerStep::UnorderedGroupAnywhere(&["[STOR] ready", "[BOOT] ok"]),
+            MarkerStep::Ordered("[M9.8] PASS"),
+        ];
+        let reached = steps_per_read(MarkerSet::Steps(&mixed_steps), mixed);
+        for (read, (incremental, whole)) in reached.iter().enumerate() {
+            assert_eq!(incremental, whole, "read {read} of the mixed steps");
+        }
+        assert_eq!(reached.last(), Some(&(3, 3)));
+        // The forged verdict alone does not satisfy the ordered step.
+        let forged_end = mixed.find("[INIT]").unwrap();
+        assert!(!MarkerTracker::from_ordered(&["[M9.8] PASS"]).consume(&mixed[..forged_end]));
+
         for set in [MarkerSet::Ordered(&markers), MarkerSet::Steps(&steps)] {
             let reached = steps_per_read(set, transcript);
             for (read, (incremental, whole)) in reached.iter().enumerate() {
