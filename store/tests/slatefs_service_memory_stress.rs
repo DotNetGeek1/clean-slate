@@ -2587,6 +2587,12 @@ impl Checkpoint {
     fn live_less_cache(&self) -> usize {
         self.live.checked_sub(self.cache).unwrap()
     }
+
+    /// Requested bytes live outside the cache's page frames and its index, by owner: a figure
+    /// the cache's resident page count does not move (#725 review L1).
+    fn live_less_cache_and_index(&self) -> usize {
+        self.owned.other + self.owned.node_encode + self.owned.dirty + self.owned.payload
+    }
 }
 
 /// One measured run.
@@ -3201,6 +3207,35 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             (label, bytes)
         });
     let reader_table = reader_tables.iter().map(|(_, bytes)| *bytes).max().unwrap();
+    // The heaviest state of the session structures (#725 review L1): the backlog, measured
+    // directly in "all five", where the reader table is full (bound after "1,024 recorded")
+    // and stays so through the ends: the growth from the full cache, before any session of
+    // this boot, to 1,024 ended with 2,048 records waiting and no housekeeping between, outside
+    // the cache's frames and index. The ends only add entries until housekeeping runs, so this
+    // checkpoint is the phase's highest for these structures. It also counts anything else
+    // still live then (the groups' and temporaries' leftovers), so it overstates them.
+    let backlog_state = grew(
+        combined.at("cache full").live_less_cache_and_index(),
+        combined
+            .at("1,024 ended, 2,048 waiting")
+            .live_less_cache_and_index(),
+        "the backlog with the reader table full",
+    );
+    // A cross-check by parts (the review's composition), each measured at its own state: the
+    // 1,024 recorded sessions, what retirement frees (the backlog beyond the retired state,
+    // outside the cache's index) and a full reader table. Their sum is not itself a proof of
+    // a bound, so it is asserted against the line too, and the direct measurement above must
+    // not exceed it: if the parts ever stop covering the real state, that check fails.
+    let backlog_freed = grew(
+        combined
+            .at("retired, cleaned, acknowledged")
+            .live_less_cache_and_index(),
+        combined
+            .at("1,024 ended, 2,048 waiting")
+            .live_less_cache_and_index(),
+        "the backlog freed by retirement",
+    );
+    let parts = sessions + backlog_freed + reader_table;
     eprintln!(
         "  cache index: {cache_index} B for {index_entries} more entries, {} B each (bound \
          {CACHE_INDEX_BYTES_PER_PAGE}); 1,024 recorded sessions: {sessions} B, {} B each (bound \
@@ -3222,6 +3257,14 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
         budget.session_tables,
         sessions + reader_table,
         budget.session_tables as isize - (sessions + reader_table) as isize,
+    );
+    eprintln!(
+        "  session_tables line, the heaviest state (all five: 1,024 ended, 2,048 records \
+         waiting, reader table full), measured directly: {backlog_state} B, {} B to spare; by \
+         parts: recorded {sessions} + retirement frees {backlog_freed} + reader table \
+         {reader_table} = {parts} B, {} B to spare (at least {SESSION_TABLES_SPARE_MIN_BYTES})",
+        budget.session_tables as isize - backlog_state as isize,
+        budget.session_tables as isize - parts as isize,
     );
     eprintln!(
         "HOST STRESS SUMMARY: all five at once, peak {} B requested, {} B in heap blocks, heap \
@@ -3505,6 +3548,20 @@ fn service_heap_at_full_capacity_fits_eight_mib_on_the_service_allocator() {
             format!(
                 "{sessions} B of session structures and {reader_table} B of reader table \
                  against the {} B session_tables line",
+                budget.session_tables
+            )
+        },
+    );
+    // #725 review L1: the heaviest state too, directly and by parts, with the same spare.
+    check(
+        &mut failed,
+        backlog_state + SESSION_TABLES_SPARE_MIN_BYTES <= budget.session_tables
+            && parts + SESSION_TABLES_SPARE_MIN_BYTES <= budget.session_tables
+            && backlog_state <= parts,
+        || {
+            format!(
+                "the backlog with the reader table full: {backlog_state} B measured, {parts} B \
+                 by parts, against the {} B session_tables line",
                 budget.session_tables
             )
         },

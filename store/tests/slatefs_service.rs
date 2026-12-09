@@ -3194,3 +3194,200 @@ fn n725r_the_tables_stay_consistent_under_a_random_sequence() {
     }
     assert!(fresh > 25, "the sequence ended sessions");
 }
+
+/// #725 review L2: the random sequence again, near and at both caps. 1,020 writers and 1,020
+/// readers are bound first and stay bound, so the random sessions fill the last slots of each
+/// table, are refused at the caps and free slots by ending; a reopen (a write whose outcome is
+/// unknown) is one of the random steps. After every step the invariants hold and: a stranger
+/// is `Invalid`; a reader's mutation with the writer table full is `NoSpace` and leaves it a
+/// bound reader; a new reader with the reader table full is `NoSpace` and binds nothing; a new
+/// writer with the writer table full likewise. Each case is counted and must occur.
+#[test]
+fn n725r_the_tables_stay_consistent_at_their_caps_under_a_random_sequence() {
+    use clean_slate_store::slatefs_service::MAX_READER_SESSIONS;
+    const PREFILLED: u64 = 1_020;
+    const WRITERS: u64 = 10_000;
+    const READERS: u64 = 20_000;
+    let fixture = provision();
+    let mut service = start(&fixture, None);
+    // The reopen writer holds a file and a record; the other writers hold none.
+    let file = handle(&create(&mut service, WRITERS, 1, &fixture.home, b"reopen"));
+    let mut reopen_sequence = 1;
+    for session in WRITERS + 1..WRITERS + PREFILLED {
+        assert_eq!(
+            create(&mut service, session, 1, &fixture.outside, b"x").status(),
+            V2Status::NotFound
+        );
+    }
+    for session in READERS..READERS + PREFILLED {
+        assert_eq!(
+            call(&mut service, session, V2Header::new(V2Op::Commit), &[]).status(),
+            V2Status::Ok
+        );
+    }
+    assert_eq!(service.writer_bindings(), PREFILLED as usize);
+    assert_eq!(service.reader_bindings(), PREFILLED as usize);
+    let mut seen: Vec<u64> = (WRITERS..WRITERS + PREFILLED)
+        .chain(READERS..READERS + PREFILLED)
+        .collect();
+    let mut state: u64 = 0x725_0002;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut live: Vec<u64> = (1..=16).collect();
+    let mut fresh = 17;
+    seen.extend(live.iter().copied());
+    let mut sequences: BTreeMap<u64, u64> = BTreeMap::new();
+    let read = V2Header {
+        input_len: 1,
+        ..child(V2Op::Lookup, 0, &fixture.home)
+    };
+    // Counts: promotions refused at the writer cap, new readers and new writers refused at
+    // their caps, promotions, reopens, strangers refused, steps with each table full.
+    let mut counts = [0usize; 8];
+    for step in 0..1500u64 {
+        let slot = (next() % live.len() as u64) as usize;
+        let session = live[slot];
+        let before = service.bindings_of(session);
+        let bound = before.0.or(before.1);
+        let readers_full = service.reader_bindings() == MAX_READER_SESSIONS;
+        let writers_full = service.writer_bindings() == MAX_SESSIONS;
+        counts[6] += usize::from(readers_full);
+        counts[7] += usize::from(writers_full);
+        let who = if next() % 6 == 0 {
+            stranger(session)
+        } else {
+            attested(session)
+        };
+        let choice = next() % 12;
+        let (status, mutation) = match choice {
+            0..=2 => (call_with(&mut service, who, read, b"a").status(), false),
+            3 => (
+                call_with(&mut service, who, V2Header::new(V2Op::Commit), &[]).status(),
+                false,
+            ),
+            4..=5 => {
+                let sequence = sequences.get(&session).copied().unwrap_or(0) + 1;
+                let name = format!("m{step}");
+                let header = V2Header {
+                    input_len: name.len() as u64,
+                    ..child(V2Op::CreateFile, sequence, &fixture.home)
+                };
+                let status = call_with(&mut service, who, header, name.as_bytes()).status();
+                if status == V2Status::Ok {
+                    sequences.insert(session, sequence);
+                }
+                (status, true)
+            }
+            6 => {
+                let header = V2Header {
+                    input_len: 1,
+                    ..child(V2Op::CreateFile, 1, &fixture.outside)
+                };
+                (call_with(&mut service, who, header, b"x").status(), true)
+            }
+            7 => (
+                call_with(
+                    &mut service,
+                    Attested {
+                        capability: NOWHERE,
+                        ..who
+                    },
+                    read,
+                    b"a",
+                )
+                .status(),
+                false,
+            ),
+            8 => {
+                // A reopen: the writer's next write has an unknown outcome; its identical
+                // re-send then answers it.
+                reopen_sequence += 1;
+                fail_first_copy_flush(&fixture.device);
+                assert_eq!(
+                    write_at(&mut service, WRITERS, reopen_sequence, file, 0, b"r").status(),
+                    V2Status::UnknownOutcome
+                );
+                assert!(service.take_notices().contains(&Notice::Reopened));
+                assert_eq!(
+                    write_at(&mut service, WRITERS, reopen_sequence, file, 0, b"r").status(),
+                    V2Status::Ok
+                );
+                counts[4] += 1;
+                n725r_check_tables(&service, &seen);
+                continue;
+            }
+            9..=10 if next() % 3 == 0 => {
+                service.session_ended(40 + session, session);
+                while service.idle() {}
+                service.take_acknowledgeable();
+                if service.bindings_of(session) == (None, None) && service.ended_sessions().0 == 0 {
+                    live[slot] = fresh;
+                    seen.push(fresh);
+                    fresh += 1;
+                }
+                n725r_check_tables(&service, &seen);
+                continue;
+            }
+            _ => (call_with(&mut service, who, read, b"a").status(), false),
+        };
+        let after = service.bindings_of(session);
+        let authorised = choice != 7;
+        match bound {
+            Some(holder) if holder != who.holder => {
+                assert_eq!(
+                    status,
+                    V2Status::Invalid,
+                    "step {step}: stranger on {session}"
+                );
+                assert_eq!(after, before);
+                counts[5] += 1;
+            }
+            _ if !authorised => assert_eq!(after, before, "step {step}"),
+            // A bound reader's mutation.
+            Some(_) if mutation && before.0.is_some() => {
+                if writers_full {
+                    assert_eq!(status, V2Status::NoSpace, "step {step}: promotion");
+                    assert_eq!(after, before, "step {step}: still a reader");
+                    counts[0] += 1;
+                } else {
+                    assert_eq!(after, (None, before.0), "step {step}: moved");
+                    counts[3] += 1;
+                }
+            }
+            Some(_) => assert_eq!(after, before, "step {step}"),
+            // A new session.
+            None if mutation && writers_full => {
+                assert_eq!(status, V2Status::NoSpace, "step {step}: new writer");
+                assert_eq!(after, (None, None));
+                counts[2] += 1;
+            }
+            None if !mutation && readers_full => {
+                assert_eq!(status, V2Status::NoSpace, "step {step}: new reader");
+                assert_eq!(after, (None, None));
+                counts[1] += 1;
+            }
+            None if mutation => assert_eq!(after, (None, Some(who.holder)), "step {step}"),
+            None => assert_eq!(after, (Some(who.holder), None), "step {step}"),
+        }
+        n725r_check_tables(&service, &seen);
+    }
+    eprintln!(
+        "n725r at the caps: promotions refused at the writer cap {}, new readers refused {}, \
+         new writers refused {}, promotions {}, reopens {}, strangers refused {}; steps with the \
+         reader table full {}, with the writer table full {}; sessions ended {}",
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        counts[4],
+        counts[5],
+        counts[6],
+        counts[7],
+        fresh - 17,
+    );
+    assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
+}
