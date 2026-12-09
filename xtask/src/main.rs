@@ -7068,11 +7068,65 @@ mod tests {
         assert_eq!(seen, 1);
     }
 
-    /// Runs as a stand-in guest when `XTASK_FAKE_GUEST` is set: prints it and exits, or keeps
-    /// running if `XTASK_FAKE_GUEST_STAY` is set too. Otherwise it does nothing.
+    /// The extra test-name filter [`run_fake_guest`] passes (it matches no test under
+    /// `--exact`), ending in the nonce it also puts in `XTASK_FAKE_GUEST_NONCE`.
+    const FAKE_GUEST_NONCE_ARG: &str = "fake-guest-nonce-";
+
+    /// The text [`fake_guest`] prints as a stand-in guest, or `None` to stay a no-op test. It
+    /// acts only when started by [`run_fake_guest`]: run as `--exact tests::fake_guest` with a
+    /// nonce argument equal to `XTASK_FAKE_GUEST_NONCE`, so a stray `XTASK_FAKE_GUEST` in a
+    /// shell cannot make an ordinary test run print and exit the whole process.
+    fn fake_guest_text(
+        args: &[String],
+        text: Option<String>,
+        nonce: Option<String>,
+    ) -> Option<String> {
+        let nonce = nonce.filter(|nonce| !nonce.is_empty())?;
+        let has = |wanted: &str| args.iter().any(|arg| arg == wanted);
+        let launched = has("--exact")
+            && has("tests::fake_guest")
+            && has(&format!("{FAKE_GUEST_NONCE_ARG}{nonce}"));
+        launched.then_some(text).flatten()
+    }
+
+    #[test]
+    fn a_stray_fake_guest_variable_does_not_start_the_stand_in() {
+        let args = |list: &[&str]| list.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
+        let text = || Some("[FAIL] x".to_owned());
+        let nonce = || Some("42".to_owned());
+        let launched = args(&[
+            "xtask",
+            "tests::fake_guest",
+            "--exact",
+            "fake-guest-nonce-42",
+        ]);
+        assert_eq!(fake_guest_text(&launched, text(), nonce()), text());
+        // The variable alone, as an ordinary `cargo test` run would see it.
+        assert_eq!(fake_guest_text(&args(&["xtask"]), text(), None), None);
+        assert_eq!(fake_guest_text(&args(&["xtask"]), text(), nonce()), None);
+        assert_eq!(fake_guest_text(&launched, text(), None), None);
+        assert_eq!(
+            fake_guest_text(&launched, text(), Some(String::new())),
+            None
+        );
+        assert_eq!(
+            fake_guest_text(&launched, text(), Some("43".to_owned())),
+            None
+        );
+        let not_exact = args(&["xtask", "tests::fake_guest", "fake-guest-nonce-42"]);
+        assert_eq!(fake_guest_text(&not_exact, text(), nonce()), None);
+        assert_eq!(fake_guest_text(&launched, None, nonce()), None);
+    }
+
+    /// A stand-in guest when [`fake_guest_text`] says it was started as one: prints the text and
+    /// exits, or keeps running if `XTASK_FAKE_GUEST_STAY` is set too. Otherwise a no-op.
     #[test]
     fn fake_guest() {
-        let Ok(text) = std::env::var("XTASK_FAKE_GUEST") else {
+        let Some(text) = fake_guest_text(
+            &std::env::args().collect::<Vec<_>>(),
+            std::env::var("XTASK_FAKE_GUEST").ok(),
+            std::env::var("XTASK_FAKE_GUEST_NONCE").ok(),
+        ) else {
             return;
         };
         print!("{text}");
@@ -7085,15 +7139,25 @@ mod tests {
 
     /// The acceptance loop run on [`fake_guest`] instead of QEMU.
     fn run_fake_guest(text: &str, stay: bool, markers: &'static [&'static str]) -> XtaskError {
+        let nonce = format!(
+            "{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
                 "tests::fake_guest",
+                &format!("{FAKE_GUEST_NONCE_ARG}{nonce}"),
                 "--exact",
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env("XTASK_FAKE_GUEST", text);
+            .env("XTASK_FAKE_GUEST", text)
+            .env("XTASK_FAKE_GUEST_NONCE", &nonce);
         if stay {
             command.env("XTASK_FAKE_GUEST_STAY", "1");
         }

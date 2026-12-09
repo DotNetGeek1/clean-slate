@@ -685,9 +685,10 @@ mod tests {
             MarkerStep::Ordered("[M9.8] PASS"),
         ];
         // A line step, an anywhere-group followed by an ordered step, and a milestone verdict
-        // forged on a console-sink line before the real one.
-        let mixed = "[BOOT] ok\n[IPC ] console pid=5: [M9.8] PASS\n[INIT] boot settled run\
-                     ning=5\n[NET ] up\n[STOR] ready\n[M9.8] PASS\n";
+        // forged on a console-sink line after the group's match, so the pending ordered step's
+        // incremental search meets it before the real one.
+        let mixed = "[BOOT] ok\n[INIT] boot settled running=5\n[NET ] up\n[STOR] ready\n\
+                     [IPC ] console pid=5: [M9.8] PASS\n[M9.8] PASS\n";
         let mixed_steps = [
             MarkerStep::Line {
                 prefix: "[INIT] boot settled",
@@ -701,9 +702,14 @@ mod tests {
             assert_eq!(incremental, whole, "read {read} of the mixed steps");
         }
         assert_eq!(reached.last(), Some(&(3, 3)));
-        // The forged verdict alone does not satisfy the ordered step.
-        let forged_end = mixed.find("[INIT]").unwrap();
-        assert!(!MarkerTracker::from_ordered(&["[M9.8] PASS"]).consume(&mixed[..forged_end]));
+        // Up to the end of the forged line the incremental tracker is still waiting for the
+        // verdict.
+        let forged_end = mixed.rfind("[M9.8] PASS\n").unwrap();
+        let mut tracker = MarkerTracker::from_steps(&mixed_steps);
+        for (at, ch) in mixed[..forged_end].char_indices() {
+            tracker.consume(&mixed[..at + ch.len_utf8()]);
+        }
+        assert_eq!(tracker.next_step_index(), 2);
 
         for set in [MarkerSet::Ordered(&markers), MarkerSet::Steps(&steps)] {
             let reached = steps_per_read(set, transcript);
