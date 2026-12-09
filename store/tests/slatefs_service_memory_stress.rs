@@ -1201,35 +1201,37 @@ impl Pin {
 
 /// The groups' pins, alone and in the combined run (the maximum coordinator workload), in
 /// the order of `Groups::each`: bytes by owner, measured 2026-12-09 in release (identical in
-/// two release runs and in debug).
+/// two release runs and in debug), and re-baselined after #730 merged (identical in two
+/// release runs): only the combined run's transients and the service requests' moved, each
+/// by exactly the cache index's change at the peak.
 #[rustfmt::skip]
 const GROUP_PINS: [Pin; 8] = [
     Pin { what: "alone, one-page", transient: 1_715_682, pages: 659_456, payload: 65_536, working: 96_802, max_pages: 663_552, max_working: 99_755 },
     Pin { what: "alone, straddling", transient: 970_274, pages: 491_520, payload: 32_768, working: 69_602, max_pages: 495_616, max_working: 97_383 },
     Pin { what: "alone, 8 mutations", transient: 4_541_021, pages: 1_089_536, payload: 36_864, working: 152_349, max_pages: 1_105_920, max_working: 164_532 },
     Pin { what: "alone, joint", transient: 2_508_535, pages: 1_257_472, payload: 65_536, working: 171_767, max_pages: 1_261_568, max_working: 171_767 },
-    Pin { what: "all five, one-page", transient: 1_053_192, pages: 884_736, payload: 65_536, working: 99_976, max_pages: 888_832, max_working: 99_976 },
-    Pin { what: "all five, straddling", transient: 756_918, pages: 598_016, payload: 65_536, working: 90_902, max_pages: 606_208, max_working: 98_067 },
-    Pin { what: "all five, 8 mutations", transient: 1_303_885, pages: 1_101_824, payload: 65_536, working: 138_253, max_pages: 1_105_920, max_working: 146_653 },
-    Pin { what: "all five, joint", transient: 1_485_447, pages: 1_253_376, payload: 65_536, working: 163_271, max_pages: 1_257_472, max_working: 163_271 },
+    Pin { what: "all five, one-page", transient: 1_052_040, pages: 884_736, payload: 65_536, working: 99_976, max_pages: 888_832, max_working: 99_976 },
+    Pin { what: "all five, straddling", transient: 755_542, pages: 598_016, payload: 65_536, working: 90_902, max_pages: 606_208, max_working: 98_067 },
+    Pin { what: "all five, 8 mutations", transient: 1_304_525, pages: 1_101_824, payload: 65_536, working: 138_253, max_pages: 1_105_920, max_working: 146_653 },
+    Pin { what: "all five, joint", transient: 1_485_383, pages: 1_253_376, payload: 65_536, working: 163_271, max_pages: 1_257_472, max_working: 163_271 },
 ];
 
 /// The service-reachable workload's largest requests' pins, in the order of
 /// `service_max_requests`, measured as `GROUP_PINS`.
 #[rustfmt::skip]
 const REQUEST_PINS: [Pin; SERVICE_MAX_REQUESTS] = [
-    Pin { what: "write 64 KiB, 17 new pages", transient: 226_148, pages: 131_072, payload: 65_536, working: 29_188, max_pages: 135_168, max_working: 106_440 },
+    Pin { what: "write 64 KiB, 17 new pages", transient: 225_604, pages: 131_072, payload: 65_536, working: 29_188, max_pages: 135_168, max_working: 106_440 },
     Pin { what: "overwrite 64 KiB, 17 pages", transient: 224_378, pages: 131_072, payload: 65_536, working: 28_506, max_pages: 135_168, max_working: 107_961 },
     Pin { what: "write 64 KiB at 1 GiB", transient: 227_864, pages: 135_168, payload: 65_536, working: 27_352, max_pages: 139_264, max_working: 110_108 },
     Pin { what: "truncate to 0", transient: 80_330, pages: 57_344, payload: 0, working: 23_722, max_pages: 61_440, max_working: 39_864 },
     Pin { what: "create, 255-byte name", transient: 98_211, pages: 73_728, payload: 0, working: 24_675, max_pages: 77_824, max_working: 42_033 },
-    Pin { what: "rename, 255-byte names", transient: 91_439, pages: 65_536, payload: 0, working: 25_359, max_pages: 69_632, max_working: 42_612 },
-    Pin { what: "remove", transient: 93_609, pages: 69_632, payload: 0, working: 23_977, max_pages: 73_728, max_working: 35_428 },
+    Pin { what: "rename, 255-byte names", transient: 91_727, pages: 65_536, payload: 0, working: 25_359, max_pages: 69_632, max_working: 42_612 },
+    Pin { what: "remove", transient: 93_897, pages: 69_632, payload: 0, working: 23_977, max_pages: 73_728, max_working: 35_428 },
 ];
 
 /// The largest service call's transient (a session end in both), pinned two-sided, in the
 /// service-reachable run and the combined run, measured as `GROUP_PINS`.
-const LARGEST_CALL_PINS: [usize; 2] = [324_997, 343_666];
+const LARGEST_CALL_PINS: [usize; 2] = [324_997, 342_562];
 
 /// The joint group: at the payload budget and as near the metadata budget as one more
 /// mutation allows.
