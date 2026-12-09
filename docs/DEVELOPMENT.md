@@ -266,6 +266,14 @@ linux-abi / elf / rootfs / M9-gated kernel host tests, every `test-m9-*` constit
 the BusyBox convergence boot `test-m9-userspace` with host serial validation. Prints
 `[M9  ] PASS` only after every step succeeds. See [M9.md](M9.md).
 
+`test-m9-userspace` is one QEMU boot with a 300 s deadline (`M9_USERSPACE_ACCEPTANCE_TIMEOUT`)
+covering the setup probes and all nine BusyBox cycles. The guest finishes in about 95 s on a
+fast host: about 13 s to the end of cycle 1, then about 10.4 s a cycle, of which 6 s are the three
+busy probes that each wait out their 2,000-tick bound (#688). It prints about 376 KB of serial
+output. Before #720 the harness rescanned the whole transcript on every serial read (about
+95,000 reads): it ended 16 s behind the guest on a fast host, far enough behind on slow CI
+runners to reach the deadline, and then reported markers it had already read as a timeout.
+
 ```bash
 cargo xtask test-m9
 ```
@@ -1088,6 +1096,17 @@ Representative tests:
 - update rollback.
 
 The VM should shut down automatically with a machine-readable pass/fail result.
+
+A lane's deadline bounds QEMU, not the harness loop (#720). Output read before the deadline is
+still matched after it, so an awaited marker that arrived in time is never reported as a
+timeout; output read after the deadline is not. Each serial read is checked only where it adds
+to the transcript (the marker search, the guest failure scan and the early pass-marker check), so
+the loop keeps up with QEMU however long the transcript grows. A timeout error names the awaited
+marker, says whether it is in the output read after the deadline, whether QEMU had exited (with
+its status) and the elapsed time. Every run that passes or times out prints one
+`[XTASK] marker N/M read at Xs, matched at Ys: <marker>` line per matched step, from QEMU's
+start: `read` is when the serial read holding the marker arrived, `matched` when the loop
+matched it.
 
 ### QMP harness (#197)
 
