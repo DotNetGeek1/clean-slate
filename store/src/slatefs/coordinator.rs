@@ -90,10 +90,13 @@
 //! [`BACKLOG_NOTICE_RECORDS`] the storage service reports the backlog. Every exactly-once
 //! answer reads the persistent record, as before.
 //!
-//! **Write payload (#545).** Everything the coordinator holds of `Write` payload, staged in
-//! begun operations and queued, is under one hard cap ([`CoordinatorOptions::max_held_payload`],
-//! reserved at [`Coordinator::stage`], refused with [`ObjectError::NoSpace`] past it and released
-//! on every exit), with at most 64 KiB per write and per operation. A requirement on the storage
+//! **Held client bytes (#545, #731).** Everything the coordinator holds of its clients' bytes,
+//! `Write` data and the names of create, remove, rename and link mutations (counted at their
+//! buffers' capacity), staged in begun operations and queued, is under one hard cap
+//! ([`CoordinatorOptions::max_held_payload`], reserved at [`Coordinator::stage`], refused with
+//! [`ObjectError::NoSpace`] past it and released on every exit), with at most 64 KiB of data
+//! per write and per operation. A name's length is still checked at `commit`, so a staged
+//! over-long name is held, and counted, until then. A requirement on the storage
 //! service (#550): it runs `begin`, `stage` and `commit` for one client request in one step (a
 //! v2 request arrives whole), so no client holds a begun operation across its own round-trips;
 //! an operation it begins and cannot finish it drops with [`Coordinator::abandon`], which
@@ -608,11 +611,28 @@ impl Mutation {
         }
     }
 
-    /// The payload bytes the mutation holds (a `Write`'s data).
+    /// The payload bytes the mutation carries (a `Write`'s data): what the 64 KiB limits on a
+    /// write and an operation count.
     fn payload(&self) -> usize {
         match self {
             Self::Write { data, .. } => data.len(),
             _ => 0,
+        }
+    }
+
+    /// The client bytes the mutation holds on the heap (#731): a `Write`'s data and the name
+    /// buffers of a create, remove, link or rename, each counted at its buffer's capacity,
+    /// since the coordinator keeps the caller's buffer as given.
+    fn held_bytes(&self) -> usize {
+        match self {
+            Self::Write { data, .. } => data.capacity(),
+            Self::Create { name, .. } | Self::Remove { name, .. } | Self::Link { name, .. } => {
+                name.capacity()
+            }
+            Self::Rename {
+                from_name, to_name, ..
+            } => from_name.capacity() + to_name.capacity(),
+            Self::CreateDataset { .. } | Self::CreateTemporary { .. } | Self::Truncate { .. } => 0,
         }
     }
 }
@@ -678,11 +698,12 @@ pub struct CoordinatorOptions {
     pub max_group: usize,
     /// The most sessions counted at once, 1 to [`MAX_SESSIONS`].
     pub max_sessions: usize,
-    /// The hard cap on all `Write` payload the coordinator holds (#545): staged in begun
-    /// operations plus queued and not yet answered, at least [`MAX_IO_BYTES`]. Reserved at
-    /// `stage` (past it the stage is refused with [`ObjectError::NoSpace`] and holds nothing),
-    /// released on every exit; never exceeded. Default [`DEFAULT_HELD_PAYLOAD`] (a proposal for
-    /// the owner).
+    /// The hard cap on the client bytes the coordinator holds (#545; names since #731): the
+    /// `Write` data and the names of create, remove, rename and link mutations, at their
+    /// buffers' capacity, staged in begun operations plus queued and not yet answered, at
+    /// least [`MAX_IO_BYTES`]. Reserved at `stage` (past it the stage is refused with
+    /// [`ObjectError::NoSpace`] and holds nothing), released on every exit; never exceeded.
+    /// Default [`DEFAULT_HELD_PAYLOAD`] (a proposal for the owner).
     pub max_held_payload: usize,
     /// The most live temporaries one session may hold (#545), 1 to
     /// [`MAX_TEMPORARIES_LIMIT`]; counted from the durable records, so it holds across a
@@ -690,7 +711,8 @@ pub struct CoordinatorOptions {
     pub max_temporaries: usize,
 }
 
-/// The default hard cap on `Write` payload held by begun and queued operations: 1 MiB.
+/// The default hard cap on client bytes (write data and names) held by begun and queued
+/// operations: 1 MiB.
 pub const DEFAULT_HELD_PAYLOAD: usize = 1 << 20;
 /// Consecutive idle housekeeping steps that may fail (a device error before writing, or
 /// anything unclassified; never a refusal for space or budget, which only waits) before
@@ -1085,9 +1107,14 @@ struct Pending {
 }
 
 impl Pending {
-    /// The `Write` payload bytes the operation holds.
+    /// The `Write` payload bytes the operation carries.
     fn payload(&self) -> usize {
         self.mutations.iter().map(Mutation::payload).sum()
+    }
+
+    /// The client bytes (data and names) the operation holds, as `stage` counted them.
+    fn held_bytes(&self) -> usize {
+        self.mutations.iter().map(Mutation::held_bytes).sum()
     }
 }
 
@@ -1178,7 +1205,8 @@ pub struct Coordinator<D, N> {
     /// it, or the reclaim itself, was refused for space, #717): no end reclaims again until
     /// something else advances the generation.
     futile_reclaim: Option<u64>,
-    /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered.
+    /// Client bytes held (write data and names, #731): staged in begun operations plus queued
+    /// and not yet answered.
     held_payload: usize,
 
     /// Set when cleanup or a session end found the orphan state inconsistent (#545): the
@@ -1602,8 +1630,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.cleanup_error
     }
 
-    /// `Write` payload bytes held: staged in begun operations plus queued and not yet answered;
-    /// never above `max_held_payload`.
+    /// Client bytes held: `Write` data and names (#731), at their buffers' capacity, staged in
+    /// begun operations plus queued and not yet answered; never above `max_held_payload`.
     pub const fn held_payload(&self) -> usize {
         self.held_payload
     }
@@ -1948,13 +1976,14 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             return Err(ObjectError::TooLarge);
         }
         // Payload is bounded where it is accepted (#545): a write and the whole operation at
-        // most 64 KiB (section 7), and everything the coordinator holds, staged or queued, at
-        // most `max_held_payload`, reserved here.
+        // most 64 KiB (section 7). Everything the coordinator holds of its clients' bytes,
+        // staged or queued, write data and names alike (#731), is at most `max_held_payload`,
+        // reserved here before the mutation is kept.
         let bytes = mutation.payload();
         if bytes > MAX_IO_BYTES || pending.payload() + bytes > MAX_IO_BYTES {
             return Err(ObjectError::TooLarge);
         }
-        match self.held_payload.checked_add(bytes) {
+        match self.held_payload.checked_add(mutation.held_bytes()) {
             Some(held) if held <= self.options.max_held_payload => self.held_payload = held,
             _ => return Err(ObjectError::NoSpace),
         }
@@ -1965,7 +1994,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// The engine API's `commit(operation_id)`: validates the operation and queues it for the
     /// next group commit. Its completion comes from [`Coordinator::run_once`] once its
     /// generation is durable. An operation refused here (no mutations, a name of the wrong
-    /// length) is dropped, its sequence unused and its payload released.
+    /// length) is dropped, its sequence unused and its held bytes released.
     pub fn commit(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         self.check_live()?;
         let pending = self.take_begun(operation)?;
@@ -1982,9 +2011,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(())
     }
 
-    /// Drops a begun operation that was not committed: its staged payload is released, the
-    /// session stays admitted with no request outstanding, and the same sequence can be
-    /// begun again. The storage service's way to drop an operation without ending the session
+    /// Drops a begun operation that was not committed: its staged bytes (data and names) are
+    /// released, the session stays admitted with no request outstanding, and the same sequence
+    /// can be begun again. The storage service's way to drop an operation without ending the session
     /// (#545; it also works on a fail-closed coordinator).
     pub fn abandon(&mut self, operation: OperationId) -> Result<(), ObjectError> {
         let pending = self.take_begun(operation)?;
@@ -2007,13 +2036,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// An operation leaves the coordinator (answered durably, refused, unknown, dropped at
-    /// `commit` or abandoned): its session may begin another, and the payload `stage` reserved
-    /// for it is released. The accounting is exact: a release of more than is held is a bug,
-    /// caught in debug builds.
+    /// `commit`, abandoned or stranded by `fail_closed`): its session may begin another, and
+    /// the client bytes (data and names) `stage` reserved for it are released. The accounting
+    /// is exact: a release of more than is held is a bug, caught in debug builds.
     fn finish(&mut self, member: &Pending) {
         self.clear_outstanding(&member.session);
-        let held = self.held_payload.checked_sub(member.payload());
-        debug_assert!(held.is_some(), "payload released twice");
+        let held = self.held_payload.checked_sub(member.held_bytes());
+        debug_assert!(held.is_some(), "held bytes released twice");
         self.held_payload = held.unwrap_or(0);
     }
 

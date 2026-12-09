@@ -1784,3 +1784,157 @@ fn a_failed_closed_coordinator_refuses_client_reads_and_inquiries() {
         Ok(named.id)
     );
 }
+
+/// #731: names are client bytes the coordinator holds, counted with write data against
+/// `max_held_payload` at `stage`, at their buffers' capacity, and released on every exit.
+fn named(name: &[u8]) -> Mutation {
+    Mutation::Create {
+        scope: Scope::dataset(A),
+        folder: A,
+        name: name.to_vec(),
+        kind: ObjectKind::File,
+        expected_revision: None,
+    }
+}
+
+fn renamed(from: &[u8], to: &[u8]) -> Mutation {
+    Mutation::Rename {
+        from: Scope::dataset(A),
+        from_parent: A,
+        from_name: from.to_vec(),
+        to: Scope::dataset(A),
+        to_parent: A,
+        to_name: to.to_vec(),
+        replace: false,
+        expected_revision: None,
+    }
+}
+
+fn begun(
+    coord: &mut Coord,
+    session: SessionId,
+    sequence: u64,
+) -> clean_slate_store::slatefs::OperationId {
+    match coord
+        .begin(session, sequence, RequestTag::default())
+        .unwrap()
+    {
+        Begun::Operation(operation) => operation,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn held_bytes_count_names_at_stage_and_refuse_past_the_cap_holding_nothing() {
+    let cap = clean_slate_store::slatefs::MAX_IO_BYTES;
+    let (_, mut coord) = setup(CoordinatorOptions {
+        max_held_payload: cap,
+        ..CoordinatorOptions::default()
+    });
+    let client = SessionId::new(1, 2000);
+    coord.admit(client).unwrap();
+    let long = [b'a'; 255];
+    let other = [b'b'; 255];
+    // A rename holds both names; a create its one.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, named(&long)).unwrap();
+    assert_eq!(coord.held_payload(), 255);
+    coord.stage(operation, renamed(&long, &other)).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510);
+    // Counted at capacity: a name buffer with room to spare holds all of it.
+    let mut roomy = Vec::with_capacity(cap - 255 - 510);
+    roomy.extend_from_slice(b"roomy");
+    let filler = SessionId::new(1, 2001);
+    coord.admit(filler).unwrap();
+    let filling = begun(&mut coord, filler, 1);
+    coord
+        .stage(
+            filling,
+            Mutation::Remove {
+                scope: Scope::dataset(A),
+                folder: A,
+                name: roomy,
+                expected_revision: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(coord.held_payload(), cap);
+    // At the cap: one more name byte is refused for space and nothing is held.
+    assert_eq!(
+        coord.stage(operation, named(b"x")),
+        Err(ObjectError::NoSpace)
+    );
+    assert_eq!(coord.held_payload(), cap);
+    // The refused stage left the operation as it was: it commits and runs with its two.
+    coord.abandon(filling).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510);
+    coord.commit(operation).unwrap();
+    assert_eq!(coord.held_payload(), 255 + 510, "queued, still held");
+    let done = coord.run().unwrap();
+    assert_eq!(durable(&done[0]).status, STATUS_OK);
+    assert_eq!(coord.held_payload(), 0, "answered durably: released");
+    assert!(exists(&mut coord, core::str::from_utf8(&other).unwrap()));
+}
+
+#[test]
+fn held_name_bytes_come_back_on_every_exit() {
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    let client = SessionId::new(1, 2100);
+    coord.admit(client).unwrap();
+    // Abandoned.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, renamed(b"from", b"to")).unwrap();
+    assert_eq!(coord.held_payload(), 6);
+    // A session with a request outstanding cannot end, so no bytes outlive a session.
+    assert_eq!(coord.end_session(client), Err(ObjectError::InvalidName));
+    coord.abandon(operation).unwrap();
+    assert_eq!(coord.held_payload(), 0, "abandoned");
+    // Dropped at `commit`: an over-long name is held (and counted) until `commit` refuses it.
+    let operation = begun(&mut coord, client, 1);
+    coord.stage(operation, named(&[b'c'; 300])).unwrap();
+    assert_eq!(coord.held_payload(), 300);
+    assert_eq!(coord.commit(operation), Err(ObjectError::InvalidName));
+    assert_eq!(coord.held_payload(), 0, "dropped at commit");
+    // Answered durably.
+    let outcome = request(&mut coord, client, 1, vec![named(b"kept")]);
+    assert_eq!(outcome.status, STATUS_OK);
+    assert_eq!(coord.held_payload(), 0, "answered durably");
+    // Refused: a planted record the commit would lower (as
+    // `a_commit_that_would_lower_an_outcome_record_is_refused_and_writes_nothing`).
+    let generation = coord.volume().generation() + 1;
+    let planted = Outcome {
+        sequence: 9,
+        tag: RequestTag::default(),
+        status: STATUS_OK,
+        result: Vec::new(),
+        generation,
+    };
+    plant(
+        coord.volume_mut(),
+        &outcome_key(&client),
+        &planted.encode().unwrap(),
+    );
+    submit(&mut coord, client, 2, vec![renamed(b"kept", b"moved")]);
+    assert_eq!(coord.held_payload(), 9);
+    let done = coord.run().unwrap();
+    assert_eq!(
+        done[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.held_payload(), 0, "refused");
+    // Unknown: the commit's first selector copy fails to flush and the writer is poisoned.
+    let unknown = SessionId::new(1, 2101);
+    coord.admit(unknown).unwrap();
+    submit(&mut coord, unknown, 1, vec![named(b"maybe")]);
+    assert_eq!(coord.held_payload(), 5);
+    let first_copy_flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    let done = coord.run().unwrap();
+    assert_eq!(done[0].disposition, Disposition::Unknown);
+    assert_eq!(coord.held_payload(), 0, "unknown outcome");
+}
