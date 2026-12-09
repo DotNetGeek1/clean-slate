@@ -106,22 +106,28 @@ fn the_open_s_peak_does_not_grow_with_the_backlog() {
             "{entry:?}: peaks {peaks:?} differ by more than {OPEN_BOUND} B"
         );
     }
-    // What the open keeps: the current boot's recorded sessions in room reserved at the bound,
-    // the ended sessions' room at twice it, and nothing else.
+    // What the open keeps: a writable coordinator, the current boot's recorded sessions in
+    // room reserved at the bound and the ended sessions' room at twice it; a read-only one,
+    // which admits and ends nothing, no room at all (review L3); nothing else.
     for (epoch, disk) in volumes() {
         for entry in ENTRIES {
             let (coord, _) = measured_open(disk, entry, CoordinatorFaults::default());
-            let current = match entry {
-                Entry::StartBoot => 0,
-                _ => MAX_SESSIONS,
+            let expected = match entry {
+                Entry::StartBoot => [
+                    ("sessions", 0, 0),
+                    ("durable", 0, MAX_SESSIONS),
+                    ("ended", 0, 2 * MAX_SESSIONS),
+                ],
+                Entry::Resume => [
+                    ("sessions", 0, 0),
+                    ("durable", MAX_SESSIONS, MAX_SESSIONS),
+                    ("ended", 0, 2 * MAX_SESSIONS),
+                ],
+                Entry::ReadOnly => [("sessions", 0, 0), ("durable", 0, 0), ("ended", 0, 0)],
             };
             assert_eq!(
                 coord.session_vectors(),
-                [
-                    ("sessions", 0, 0),
-                    ("durable", current, MAX_SESSIONS),
-                    ("ended", 0, 2 * MAX_SESSIONS)
-                ],
+                expected,
                 "{entry:?} at epoch {epoch}"
             );
         }

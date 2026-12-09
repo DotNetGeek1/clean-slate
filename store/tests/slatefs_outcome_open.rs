@@ -21,9 +21,9 @@ mod outcome_backlog;
 
 use clean_slate_store::slatefs::{
     check_outcome_records, inspect_outcome_records, outcome_key, Begun, Coordinator,
-    CoordinatorFaults, CoordinatorOptions, EpochCount, MountOptions, ObjectError, OpenError,
-    OutcomeFault, OutcomeProblem, RequestTag, SessionId, Volume, MAX_SESSIONS, REPORT_EPOCHS,
-    RETIRE_BATCH,
+    CoordinatorFaults, CoordinatorOptions, Disposition, EpochCount, MountOptions, ObjectError,
+    OpenError, OutcomeFault, OutcomeProblem, RequestTag, SessionId, Volume, MAX_SESSIONS,
+    REPORT_EPOCHS, RETIRE_BATCH,
 };
 use clean_slate_store::slatefs_service::ServiceNames;
 use outcome_backlog::{boots, outcome, plant, plant_raw, record_sessions, Coord, Ram};
@@ -547,5 +547,100 @@ fn the_outcome_report_lists_the_highest_epochs_and_totals_the_rest() {
     assert_eq!(
         check_outcome_records(&mut volume),
         Err(ObjectError::Corrupt)
+    );
+}
+
+/// Review L1: were the recorded set ever full at a commit (an invariant broken; only a test
+/// hook can fill it), the set does not grow and the membership is not dropped silently: the
+/// committed request is answered as committed, the coordinator fails closed, the request still
+/// queued behind it is refused `Corrupt` (nothing of it written), and the outcome on the volume
+/// answers after a restart.
+#[test]
+fn a_full_recorded_set_at_a_commit_fails_closed_and_never_grows() {
+    let disk = boots(&[4]);
+    let volume = Volume::mount(disk, MountOptions::default()).unwrap();
+    let options = CoordinatorOptions {
+        max_group: 1,
+        ..CoordinatorOptions::default()
+    };
+    let mut coord = Coordinator::resume(volume, ServiceNames, options, 1).unwrap();
+    let first = SessionId::new(1, 500);
+    let second = SessionId::new(1, 501);
+    for session in [first, second] {
+        assert_eq!(coord.admit(session), Ok(0));
+        let Begun::Operation(operation) = coord.begin(session, 1, RequestTag(7)).unwrap() else {
+            panic!("new session");
+        };
+        coord
+            .stage(operation, outcome_backlog::missing_truncate())
+            .unwrap();
+        coord.commit(operation).unwrap();
+    }
+    coord.fill_recorded_set();
+    assert_eq!(
+        coord.session_vectors()[1],
+        ("durable", MAX_SESSIONS, MAX_SESSIONS)
+    );
+    let generation = coord.volume().generation();
+    let done = coord.run_once().unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].session, first);
+    assert!(
+        matches!(done[0].disposition, Disposition::Durable(_)),
+        "{done:?}"
+    );
+    assert_eq!(coord.volume().generation(), generation + 1);
+    assert_eq!(
+        coord.session_vectors()[1],
+        ("durable", MAX_SESSIONS, MAX_SESSIONS),
+        "the set did not grow"
+    );
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    let stranded = coord.run_once().unwrap();
+    assert_eq!(stranded.len(), 1);
+    assert_eq!(stranded[0].session, second);
+    assert_eq!(
+        stranded[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.volume().generation(), generation + 1, "nothing more");
+    assert_eq!(
+        coord.admit(SessionId::new(1, 502)),
+        Err(ObjectError::Corrupt)
+    );
+    assert_eq!(coord.end_session(first), Err(ObjectError::Corrupt));
+    // The committed outcome is on the volume, and a restart answers it.
+    let disk = coord.into_parts().0.into_device();
+    let mut coord = open(disk, Entry::Resume).unwrap();
+    assert_eq!(coord.inquire(first, 1).map(|o| o.tag), Ok(RequestTag(7)));
+    assert_eq!(coord.inquire(second, 1), Err(ObjectError::UnknownOutcome));
+}
+
+/// Review L2: the session sets' room is reserved before `start_boot`'s epoch commit, so a heap
+/// that cannot give it refuses the open (`NoSpace`) with nothing written: the disk is
+/// byte-identical and the boot epoch unchanged. `resume` likewise; a read-only coordinator
+/// reserves nothing (L3) and opens.
+#[test]
+fn a_refused_session_room_refuses_the_open_before_anything_is_written() {
+    let disk = boots(&[4, 4]);
+    let faults = CoordinatorFaults {
+        refuse_session_room: true,
+        ..CoordinatorFaults::default()
+    };
+    for entry in [Entry::StartBoot, Entry::Resume] {
+        let refused = match open_with(disk.clone(), entry, faults) {
+            Ok(_) => panic!("{entry:?} opened"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.error, ObjectError::NoSpace, "{entry:?}");
+        assert_eq!(refused.volume.volume_record().boot_epoch, 2, "{entry:?}");
+        let after = refused.volume.into_device();
+        assert_eq!(after.writes, 0, "{entry:?} wrote");
+        assert!(after.bytes == disk.bytes, "{entry:?} changed the disk");
+    }
+    let coord = open_with(disk, Entry::ReadOnly, faults).unwrap();
+    assert_eq!(
+        coord.session_vectors(),
+        [("sessions", 0, 0), ("durable", 0, 0), ("ended", 0, 0)]
     );
 }
