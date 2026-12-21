@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
-use crate::marker_spec::first_guest_failure_in_bytes;
+use crate::marker_spec::GuestFailureScan;
 use crate::{
     announce_qemu_version, prepare_vm, xtask_artifact_root, ReapOnDrop, VmLaunchConfig, XtaskError,
     QEMU_DEBUG_EXIT_SUCCESS,
@@ -346,28 +346,125 @@ pub(crate) enum SerialEvent {
     Failed(std::io::Error),
 }
 
+/// A [`SerialEvent`] and when the reader had it, whenever a loop gets to it.
+pub(crate) struct SerialRead {
+    event: SerialEvent,
+    received_at: Instant,
+}
+
+impl From<SerialEvent> for SerialRead {
+    /// Stamps an event that was read just now.
+    fn from(event: SerialEvent) -> Self {
+        Self {
+            event,
+            received_at: Instant::now(),
+        }
+    }
+}
+
+/// Most serial bytes one [`receive_until`] takes before the loop checks them, so a guest that
+/// never stops printing still gets its output checked.
+pub(crate) const MAX_RECEIVE_BYTES: usize = 64 * 1024;
+
+/// How [`receive_until`] ended.
+#[derive(Debug)]
+pub(crate) enum Received {
+    /// The serial port is still open; the transcript holds whatever arrived.
+    Open,
+    /// The deadline has passed and no output read before it is left. Holds the first output
+    /// read at or after the deadline, if any was taken; it is not in the transcript.
+    Deadline(Option<Late>),
+    Closed,
+    Failed(std::io::Error),
+    ReaderStopped,
+}
+
+/// Output read at or after the deadline of the wait that took it.
+#[derive(Debug)]
+pub(crate) struct Late {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) received_at: Instant,
+}
+
+/// Waits up to `wait`, but not past `deadline`, for serial output, then takes every chunk
+/// already queued behind it, until it has taken `limit` bytes or more, into `transcript`.
+///
+/// This is the shared acceptance loop's deadline rule (`next_acceptance_event`, #720) for the
+/// loops that drive COM1 over a socket (#733): output read before `deadline` is taken however
+/// late the loop gets to it, output read at or after it is not, and past the deadline only what
+/// is already queued is drained. The port closing or failing is reported whenever it is reached:
+/// it ends the session either way.
+///
+/// The reader hands over whatever one socket read returned, often a byte or two. Taking one
+/// chunk per pass and checking the transcript after each made a lane's reading slower as the
+/// transcript grew, while the audit service's steady store writes kept the guest printing kernel
+/// lines: by the later steps the lane read the guest's lines a minute after they were printed,
+/// and a step timed out although the guest had answered it (#433, #349).
+pub(crate) fn receive_until<R: Into<SerialRead>>(
+    rx: &mpsc::Receiver<R>,
+    deadline: Instant,
+    wait: Duration,
+    limit: usize,
+    transcript: &mut Vec<u8>,
+) -> Received {
+    let start = transcript.len();
+    let now = Instant::now();
+    let mut read = if now < deadline {
+        match rx.recv_timeout(wait.min(deadline - now)) {
+            Ok(read) => read,
+            Err(mpsc::RecvTimeoutError::Timeout) => return Received::Open,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Received::ReaderStopped,
+        }
+    } else {
+        match rx.try_recv() {
+            Ok(read) => read,
+            Err(mpsc::TryRecvError::Empty) => return Received::Deadline(None),
+            Err(mpsc::TryRecvError::Disconnected) => return Received::ReaderStopped,
+        }
+    };
+    loop {
+        let SerialRead { event, received_at } = read.into();
+        match event {
+            SerialEvent::Bytes(bytes) if received_at >= deadline => {
+                return Received::Deadline(Some(Late { bytes, received_at }))
+            }
+            SerialEvent::Bytes(bytes) => transcript.extend_from_slice(&bytes),
+            SerialEvent::Closed => return Received::Closed,
+            SerialEvent::Failed(error) => return Received::Failed(error),
+        }
+        if transcript.len() - start >= limit {
+            return Received::Open;
+        }
+        read = match rx.try_recv() {
+            Ok(next) => next,
+            Err(mpsc::TryRecvError::Empty) => return Received::Open,
+            Err(mpsc::TryRecvError::Disconnected) => return Received::ReaderStopped,
+        };
+    }
+}
+
 pub(crate) fn spawn_serial_reader(
     mut stream: TcpStream,
-    tx: mpsc::Sender<SerialEvent>,
+    tx: mpsc::Sender<SerialRead>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut buffer = [0u8; 4096];
         loop {
             match stream.read(&mut buffer) {
                 Ok(0) => {
-                    let _ = tx.send(SerialEvent::Closed);
+                    let _ = tx.send(SerialEvent::Closed.into());
                     return;
                 }
                 Ok(read) => {
                     if tx
-                        .send(SerialEvent::Bytes(buffer[..read].to_vec()))
+                        .send(SerialEvent::Bytes(buffer[..read].to_vec()).into())
                         .is_err()
                     {
                         return;
                     }
                 }
                 Err(error) => {
-                    let _ = tx.send(SerialEvent::Failed(error));
+                    let _ = tx.send(SerialEvent::Failed(error).into());
                     return;
                 }
             }
@@ -440,6 +537,119 @@ fn save_transcript(transcript: &[u8]) -> Result<(), XtaskError> {
     Ok(())
 }
 
+/// Takes the output still queued once QEMU is gone, for the checks of the whole transcript.
+fn drain_queued(rx: &mpsc::Receiver<SerialRead>, transcript: &mut Vec<u8>) {
+    while let Ok(SerialRead {
+        event: SerialEvent::Bytes(bytes),
+        ..
+    }) = rx.try_recv()
+    {
+        transcript.extend_from_slice(&bytes);
+    }
+}
+
+/// For a timeout error: whether the guest printed anything after the deadline, which is added to
+/// `transcript` to be saved with it. Everything read before it had been checked.
+pub(crate) fn after_deadline(late: Option<Late>, transcript: &mut Vec<u8>) -> &'static str {
+    let Some(late) = late else {
+        return "no output was read after the deadline";
+    };
+    print!("{}", String::from_utf8_lossy(&late.bytes));
+    let _ = std::io::stdout().flush();
+    transcript.extend_from_slice(&late.bytes);
+    "the guest was still printing after the deadline"
+}
+
+/// Sends the script to `writer` as the guest's records allow, reading its output into
+/// `transcript`, until the `done` record. Returns where the output after `ready` starts.
+///
+/// No step is sent once `deadline` has passed. The acknowledgement of a `done` read in time is:
+/// it ends the exchange, and the guest needs it to exit.
+fn exchange(
+    rx: &mpsc::Receiver<SerialRead>,
+    writer: &mut impl Write,
+    steps: &[Step],
+    deadline: Instant,
+    transcript: &mut Vec<u8>,
+) -> Result<usize, XtaskError> {
+    let mut reboot_detector = GuestRebootDetector::default();
+    let mut failures = GuestFailureScan::default();
+    let mut ready_end: Option<usize> = None;
+    let mut sent = 0usize;
+    loop {
+        let read_from = transcript.len();
+        // One read per pass, checked before the next is taken.
+        let received = receive_until(rx, deadline, Duration::from_millis(50), 1, transcript);
+        print!("{}", String::from_utf8_lossy(&transcript[read_from..]));
+        let _ = std::io::stdout().flush();
+        match received {
+            Received::Open => {}
+            Received::Deadline(late) => {
+                let pending = steps
+                    .get(sent.saturating_sub(1))
+                    .map_or("ready", |step| step.name);
+                let note = after_deadline(late, transcript);
+                break Err(XtaskError::Validation(format!(
+                    "serial input: timed out after {}s in step {pending:?}; {note}; tail {:?}",
+                    TIMEOUT.as_secs(),
+                    tail(transcript)
+                )));
+            }
+            Received::Closed => {
+                break Err(XtaskError::Validation(format!(
+                    "serial input: QEMU closed the serial port early; tail {:?}",
+                    tail(transcript)
+                )))
+            }
+            Received::Failed(error) => break Err(XtaskError::Io(error)),
+            Received::ReaderStopped => {
+                break Err(XtaskError::Validation(
+                    "serial input: serial reader stopped".to_owned(),
+                ))
+            }
+        }
+        if let Some(reboot) = reboot_detector.observe(transcript) {
+            break Err(XtaskError::Validation(format!(
+                "serial input: {reboot}; tail {:?}",
+                tail(transcript)
+            )));
+        }
+        if let Some(failure) = failures.next_in(transcript) {
+            break Err(XtaskError::Validation(format!(
+                "serial input: guest failed: {failure}; tail {:?}",
+                tail(transcript)
+            )));
+        }
+        if ready_end.is_none() {
+            ready_end = find(transcript, READY).map(|start| start + READY.len());
+        }
+        let Some(start) = ready_end else {
+            continue;
+        };
+        let (_, records) = split_records(&transcript[start..]);
+        while sent < steps.len() && Instant::now() < deadline {
+            let owed: usize = steps[..sent].iter().map(|step| step.records.len()).sum();
+            if records.len() < owed {
+                break;
+            }
+            writer.write_all(&steps[sent].send)?;
+            writer.flush()?;
+            sent += 1;
+        }
+        if records.iter().any(|record| record == DONE) {
+            if let Err(missing) = reboot_detector.require_kernel_banner() {
+                break Err(XtaskError::Validation(format!(
+                    "serial input: {missing}; tail {:?}",
+                    tail(transcript)
+                )));
+            }
+            writer.write_all(&[DONE_ACK])?;
+            writer.flush()?;
+            break Ok(start);
+        }
+    }
+}
+
 pub(crate) fn run() -> Result<(), XtaskError> {
     let steps = script();
     let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
@@ -459,80 +669,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let reader = spawn_serial_reader(stream, tx);
 
     let mut transcript = Vec::new();
-    let mut reboot_detector = GuestRebootDetector::default();
-    let mut ready_end: Option<usize> = None;
-    let mut sent = 0usize;
-    let result = loop {
-        if Instant::now() >= deadline {
-            let pending = steps
-                .get(sent.saturating_sub(1))
-                .map_or("ready", |step| step.name);
-            break Err(XtaskError::Validation(format!(
-                "serial input: timed out after {}s in step {pending:?}; tail {:?}",
-                TIMEOUT.as_secs(),
-                tail(&transcript)
-            )));
-        }
-        match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(SerialEvent::Bytes(bytes)) => {
-                print!("{}", String::from_utf8_lossy(&bytes));
-                let _ = std::io::stdout().flush();
-                transcript.extend_from_slice(&bytes);
-            }
-            Ok(SerialEvent::Closed) => {
-                break Err(XtaskError::Validation(format!(
-                    "serial input: QEMU closed the serial port early; tail {:?}",
-                    tail(&transcript)
-                )))
-            }
-            Ok(SerialEvent::Failed(error)) => break Err(XtaskError::Io(error)),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                break Err(XtaskError::Validation(
-                    "serial input: serial reader stopped".to_owned(),
-                ))
-            }
-        }
-        if let Some(reboot) = reboot_detector.observe(&transcript) {
-            break Err(XtaskError::Validation(format!(
-                "serial input: {reboot}; tail {:?}",
-                tail(&transcript)
-            )));
-        }
-        if let Some(failure) = first_guest_failure_in_bytes(&transcript, false) {
-            break Err(XtaskError::Validation(format!(
-                "serial input: guest failed: {failure}; tail {:?}",
-                tail(&transcript)
-            )));
-        }
-        if ready_end.is_none() {
-            ready_end = find(&transcript, READY).map(|start| start + READY.len());
-        }
-        let Some(start) = ready_end else {
-            continue;
-        };
-        let (_, records) = split_records(&transcript[start..]);
-        while sent < steps.len() {
-            let owed: usize = steps[..sent].iter().map(|step| step.records.len()).sum();
-            if records.len() < owed {
-                break;
-            }
-            writer.write_all(&steps[sent].send)?;
-            writer.flush()?;
-            sent += 1;
-        }
-        if records.iter().any(|record| record == DONE) {
-            if let Err(missing) = reboot_detector.require_kernel_banner() {
-                break Err(XtaskError::Validation(format!(
-                    "serial input: {missing}; tail {:?}",
-                    tail(&transcript)
-                )));
-            }
-            writer.write_all(&[DONE_ACK])?;
-            writer.flush()?;
-            break Ok(start);
-        }
-    };
+    let result = exchange(&rx, &mut writer, &steps, deadline, &mut transcript);
     let start = match result {
         Ok(start) => start,
         Err(error) => {
@@ -543,9 +680,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let status = wait_for_exit(&mut child)?;
     drop(writer);
     let _ = reader.join();
-    while let Ok(SerialEvent::Bytes(bytes)) = rx.try_recv() {
-        transcript.extend_from_slice(&bytes);
-    }
+    drain_queued(&rx, &mut transcript);
     save_transcript(&transcript)?;
     if status.code() != Some(QEMU_DEBUG_EXIT_SUCCESS) {
         return Err(XtaskError::Validation(format!(
@@ -563,9 +698,181 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     Ok(())
 }
 
+/// Stand-ins for the serial reader and QEMU, for the tests of the loops that use them.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) fn read_at(text: &str, received_at: Instant) -> SerialRead {
+        SerialRead {
+            event: SerialEvent::Bytes(text.as_bytes().to_vec()),
+            received_at,
+        }
+    }
+
+    /// A process that outlives the test unless it is dropped, which kills it.
+    pub(crate) fn running_child() -> ReapOnDrop {
+        let mut command = if cfg!(windows) {
+            let mut command = std::process::Command::new("ping");
+            command.args(["-n", "120", "127.0.0.1"]);
+            command
+        } else {
+            let mut command = std::process::Command::new("sleep");
+            command.arg("120");
+            command
+        };
+        ReapOnDrop(command.stdout(Stdio::null()).spawn().expect("child"))
+    }
+
+    /// Prints a line every millisecond, each read just now, until the receiver is gone.
+    pub(crate) fn keep_printing(tx: mpsc::Sender<SerialRead>) {
+        thread::spawn(move || {
+            while tx
+                .send(SerialEvent::Bytes(b"tick\n".to_vec()).into())
+                .is_ok()
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{keep_printing, read_at};
     use super::*;
+
+    const POLL: Duration = Duration::from_millis(50);
+
+    /// #733: past the deadline, what was read before it is still taken, in passes of `limit`
+    /// bytes, and what was read at it is handed back instead.
+    #[test]
+    fn output_read_before_the_deadline_is_taken_after_it() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        for limit in [1, 3, MAX_RECEIVE_BYTES] {
+            let (tx, rx) = mpsc::channel();
+            for text in ["ab", "c", "de"] {
+                tx.send(read_at(text, early)).unwrap();
+            }
+            tx.send(read_at("late", deadline)).unwrap();
+            let mut transcript = Vec::new();
+            let late = loop {
+                match receive_until(&rx, deadline, POLL, limit, &mut transcript) {
+                    Received::Open => {}
+                    Received::Deadline(late) => break late.expect("the late read"),
+                    other => panic!("{other:?}"),
+                }
+            };
+            assert_eq!(transcript, b"abcde", "limit {limit}");
+            assert_eq!(
+                (&late.bytes[..], late.received_at),
+                (&b"late"[..], deadline)
+            );
+            let done = receive_until(&rx, deadline, POLL, limit, &mut transcript);
+            assert!(matches!(done, Received::Deadline(None)), "{done:?}");
+        }
+    }
+
+    /// The stamp decides before the deadline too, and the port closing is reported after it.
+    #[test]
+    fn a_read_at_the_deadline_is_not_taken_and_a_closed_port_is_always_reported() {
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let (tx, rx) = mpsc::channel();
+        let mut transcript = Vec::new();
+        let idle = receive_until(&rx, deadline, Duration::ZERO, 1, &mut transcript);
+        assert!(matches!(idle, Received::Open), "{idle:?}");
+        tx.send(read_at("in", deadline - Duration::from_nanos(1)))
+            .unwrap();
+        tx.send(read_at("late", deadline)).unwrap();
+        let late = receive_until(&rx, deadline, POLL, MAX_RECEIVE_BYTES, &mut transcript);
+        assert!(matches!(late, Received::Deadline(Some(_))), "{late:?}");
+        assert_eq!(transcript, b"in");
+
+        tx.send(SerialEvent::Closed.into()).unwrap();
+        let past = Instant::now();
+        let closed = receive_until(&rx, past, POLL, 1, &mut transcript);
+        assert!(matches!(closed, Received::Closed), "{closed:?}");
+        drop(tx);
+        let stopped = receive_until(&rx, past, POLL, 1, &mut transcript);
+        assert!(matches!(stopped, Received::ReaderStopped), "{stopped:?}");
+    }
+
+    /// [`exchange`] on `reads`, with what it sent.
+    fn exchange_on(
+        reads: Vec<SerialRead>,
+        deadline: Instant,
+    ) -> (Result<usize, XtaskError>, Vec<u8>) {
+        let (tx, rx) = mpsc::channel();
+        for read in reads {
+            tx.send(read).unwrap();
+        }
+        let mut sent = Vec::new();
+        let result = exchange(&rx, &mut sent, &script(), deadline, &mut Vec::new());
+        (result, sent)
+    }
+
+    const BOOTED: &str = "[BOOT] UEFI memory map acquired\n[TTY ] ready\n";
+
+    /// A `done` read in time ends the exchange however late the loop gets to it. No step is
+    /// sent then, only the acknowledgement the guest needs to exit.
+    #[test]
+    fn a_done_record_read_before_the_deadline_ends_the_exchange_after_it() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        let records = || vec![read_at(BOOTED, early), read_at("[TTY ] do", early)];
+        let mut reads = records();
+        reads.push(read_at("ne\n", early));
+        let (result, sent) = exchange_on(reads, deadline);
+        assert_eq!(result.unwrap(), BOOTED.len());
+        assert_eq!(sent, [DONE_ACK]);
+
+        let mut reads = records();
+        reads.push(read_at("ne\n", deadline));
+        let (result, sent) = exchange_on(reads, deadline);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out"), "{error}");
+        assert!(
+            error.contains("still printing after the deadline"),
+            "{error}"
+        );
+        assert_eq!(sent, [0u8; 0]);
+    }
+
+    /// Whether or not its line ends, a guest failure fails the exchange.
+    #[test]
+    fn a_guest_failure_fails_the_exchange_even_unterminated() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(600);
+        let (result, _) = exchange_on(
+            vec![read_at(BOOTED, now), read_at("[X] FAIL boom\n", now)],
+            deadline,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("guest failed: [X] FAIL boom"), "{error}");
+        let (result, _) = exchange_on(
+            vec![
+                read_at(BOOTED, now),
+                read_at("[X] FAIL boom", now),
+                SerialEvent::Closed.into(),
+            ],
+            deadline,
+        );
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("closed the serial port early"), "{error}");
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    #[test]
+    fn a_guest_that_keeps_printing_still_times_out() {
+        let (tx, rx) = mpsc::channel();
+        keep_printing(tx);
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let error = exchange(&rx, &mut Vec::new(), &script(), deadline, &mut Vec::new())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("timed out"), "{error}");
+    }
 
     /// What a correct guest prints for `steps`, with each step's echo split around its
     /// records the way an interrupt can split it.

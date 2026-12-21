@@ -4342,6 +4342,12 @@ impl NanosleepWallClock {
             self.starts.push(received_at);
             self.next_search += offset + M9_RUNTIME_WALL_START.len();
         }
+        // The rest holds no marker, so the next one can start at most this far back.
+        self.next_search = self.next_search.max(rescan_from(
+            output,
+            output.len(),
+            M9_RUNTIME_WALL_START.len(),
+        ));
     }
 
     fn validate(self, serial: &str) -> Result<(), XtaskError> {
@@ -4748,6 +4754,21 @@ fn timeout_context(output: &str, pending_marker: Option<&str>) -> String {
     context
 }
 
+/// For a timeout error: whether QEMU, started at `start`, had exited, and how long it ran.
+fn qemu_at_timeout(exited: Option<ExitStatus>, start: Instant) -> String {
+    let state = match exited {
+        Some(status) => format!("QEMU had exited: {status}"),
+        None => "QEMU was still running".to_owned(),
+    };
+    format!("; {state}; elapsed {:.1}s", start.elapsed().as_secs_f64())
+}
+
+/// Makes `copy`, a copy of `output` as it was at an earlier read, a copy of it now. `output` only
+/// grows, so what `copy` holds is its beginning and only the rest is copied.
+fn append_new_output(copy: &mut String, output: &str) {
+    copy.push_str(&output[copy.len()..]);
+}
+
 /// What an acceptance loop that has not passed yet handles next.
 enum NextEvent {
     Event(OutputEvent),
@@ -5036,11 +5057,7 @@ fn run_driven_acceptance_command(
                     } else {
                         "; the awaited marker is not in the output"
                     });
-                    match exited {
-                        Some(status) => context.push_str(&format!("; QEMU had exited: {status}")),
-                        None => context.push_str("; QEMU was still running"),
-                    }
-                    context.push_str(&format!("; elapsed {:.1}s", start.elapsed().as_secs_f64()));
+                    context.push_str(&qemu_at_timeout(exited, start));
                     if let Some(pending) = driver.0.pending() {
                         context.push_str(&format!("; {pending}"));
                     }
@@ -5101,7 +5118,7 @@ fn run_driven_acceptance_command(
                 M9_RUNTIME_WALL_CLOCK.with(|slot| {
                     if slot.borrow().is_some() {
                         M9_RUNTIME_SERIAL.with(|serial| {
-                            *serial.borrow_mut() = output.clone();
+                            append_new_output(&mut serial.borrow_mut(), &output);
                         });
                         if let Some(wall) = slot.borrow_mut().as_mut() {
                             wall.observe(&output, chunk.received_at);
@@ -5884,14 +5901,19 @@ fn join_output_reader(handle: thread::JoinHandle<()>) {
 fn drain_output_events(receiver: &mpsc::Receiver<OutputEvent>, output: &mut String) {
     while let Ok(event) = receiver.try_recv() {
         if let OutputEvent::Chunk(chunk) = event {
-            if chunk.is_stderr {
-                eprint!("{}", chunk.text);
-            } else {
-                print!("{}", chunk.text);
-            }
-            output.push_str(&chunk.text);
+            push_echoed(&chunk, output);
         }
     }
+}
+
+/// Echoes `chunk` and adds it to `output`.
+fn push_echoed(chunk: &OutputChunk, output: &mut String) {
+    if chunk.is_stderr {
+        eprint!("{}", chunk.text);
+    } else {
+        print!("{}", chunk.text);
+    }
+    output.push_str(&chunk.text);
 }
 
 fn print_help() {
@@ -7068,6 +7090,31 @@ mod tests {
         assert_eq!(seen, 1);
     }
 
+    /// #733: what `test-m9-linux-runtime` keeps of the transcript, and the host arrival of its
+    /// `wall start` markers, are the same after every read as when each read copied and
+    /// searched the whole transcript.
+    #[test]
+    fn the_m9_runtime_copy_and_wall_clock_match_whole_transcript_ones() {
+        let transcript = format!(
+            "[BOOT] é\r\n{M9_RUNTIME_WALL_START}\r\n[M9.J] nanosleep wall sta\n\
+             {M9_RUNTIME_WALL_START}{M9_RUNTIME_WALL_START}\n\u{2014}[M9.J] nanosleep wall star"
+        );
+        let start = Instant::now();
+        let mut copy = String::new();
+        let mut wall = NanosleepWallClock::default();
+        let mut whole = Vec::new();
+        for (at, ch) in transcript.char_indices() {
+            let read = &transcript[..at + ch.len_utf8()];
+            let received_at = start + Duration::from_millis(at as u64);
+            append_new_output(&mut copy, read);
+            assert_eq!(copy, read);
+            wall.observe(read, received_at);
+            whole.resize(read.matches(M9_RUNTIME_WALL_START).count(), received_at);
+            assert_eq!(wall.starts, whole, "after {read:?}");
+        }
+        assert_eq!(whole.len(), 3);
+    }
+
     /// The extra test-name filter [`run_fake_guest`] passes (it matches no test under
     /// `--exact`), ending in the nonce it also puts in `XTASK_FAKE_GUEST_NONCE`.
     const FAKE_GUEST_NONCE_ARG: &str = "fake-guest-nonce-";
@@ -7162,6 +7209,15 @@ mod tests {
         stay: bool,
         markers: &'static [&'static str],
     ) -> Result<(), XtaskError> {
+        run_acceptance_command(
+            &mut fake_guest_command(text, pause, stay),
+            MarkerSet::Ordered(markers),
+            Duration::from_secs(60),
+        )
+    }
+
+    /// The command that starts [`fake_guest`] as a stand-in guest.
+    pub(crate) fn fake_guest_command(text: &str, pause: Duration, stay: bool) -> Command {
         let nonce = format!(
             "{}-{}",
             std::process::id(),
@@ -7185,11 +7241,7 @@ mod tests {
         if stay {
             command.env("XTASK_FAKE_GUEST_STAY", "1");
         }
-        run_acceptance_command(
-            &mut command,
-            MarkerSet::Ordered(markers),
-            Duration::from_secs(60),
-        )
+        command
     }
 
     const FAKE_BANNER: &str = "\n[BOOT] UEFI memory map acquired\n";

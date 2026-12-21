@@ -1099,11 +1099,33 @@ Representative tests:
 
 The VM should shut down automatically with a machine-readable pass/fail result.
 
-In the shared acceptance loop (`run_driven_acceptance_command`), a lane's deadline bounds QEMU,
-not the loop (#720). One rule applies before and after the deadline: serial output read before
+In every loop that waits for a guest, a lane's deadline bounds QEMU, not the loop (#720, #733).
+One rule applies before and after the deadline: serial output read before
 it is matched, even when the loop gets to it later, and output read at or after it is not. So
 an awaited marker that arrived in time is never reported as a timeout, and a guest that keeps
-printing still times out. Past the deadline the loop only drains what is already queued:
+printing still times out. The reader thread stamps each read, so the loop compares that and not
+its own clock. The loops, and what each does past the deadline besides draining what is already
+queued:
+
+| Loop | Lanes | Past the deadline |
+|---|---|---|
+| `run_driven_acceptance_command` (`main.rs`) | every lane that waits for a marker set | see the list below |
+| `Session` (`system_desktop_faults.rs`) | `test-system-desktop` and the other `test-system-*` desktop lanes, `test-m10-desktop`, the driven desktop boot of `test-system` | nothing more is typed or sent over QMP; QEMU's exit (after a power-off) no longer counts |
+| `converse` (`system_lane.rs`) | the two shell boots of `test-system` | nothing more is typed |
+| `converse` (`system_shell.rs`) | `test-system-shell` | nothing more is typed |
+| `exchange` (`serial_input_lane.rs`) | `test-serial-input` | no step is sent; a `done` record read in time is still acknowledged, because the guest needs that to exit |
+| `run_session` (`m10_power.rs`) | `test-m10-power` | QEMU's exit no longer counts |
+
+The first and the last take their events from `next_acceptance_event`, the others from
+`receive_until` (`serial_input_lane.rs`). In the loops that type steps, a step's own timeout
+(60 s in most) is a deadline of the same kind: output read before it completes the step however
+late the loop gets to it, and output read after it does not, though it stays in the transcript
+for the waits that follow. A `test-system` step that must stay complete for a while (1 s or 3 s),
+and became so in time, may finish that while past its timeout; what the guest prints then can
+only fail it. A guest failure, a reboot, a forbidden line or a closed serial port fails the lane
+whenever it is read.
+
+Past the deadline the shared loop only drains what is already queued:
 
 - a driver wake queued there is dropped and the driver is not run;
 - a driver hook that output from that backlog triggers (a QMP script step on a line it awaited,
@@ -1114,7 +1136,8 @@ printing still times out. Past the deadline the loop only drains what is already
   before anything else.
 
 Each serial read is checked only where it adds to the transcript, so the loop keeps up with QEMU
-however long the transcript grows. That applies to the ordered-marker search, the
+however long the transcript grows. That applies to the search for every kind of marker step
+(ordered, line, and unordered group, anywhere in the transcript or not), the
 unexpected-failure scan (complete lines only; the final checks, at the pass and on QEMU's exit,
 also see an unterminated last line. A pass is decided on the read that completes the markers,
 and QEMU is stopped at once: a failure in that read fails the lane, as does one already in the
@@ -1126,7 +1149,8 @@ the deadline (read before it but queued after it, or read after it), whether QEM
 or times out prints one `[XTASK] marker N/M read at Xs, matched at Ys: marker="…"` line per
 matched step, from QEMU's start: `read` is when the serial read holding the marker arrived,
 `matched` when the loop matched it. The marker is quoted so its tag is never a bare `PASS` or
-`[FAIL]` token in the log.
+`[FAIL]` token in the log. The loops that type steps have no marker steps and print no such
+lines; their timeout error names the step and why it is not complete.
 
 ### QMP harness (#197)
 

@@ -273,18 +273,27 @@ const FRAMEBUFFER_TIER_MARKERS: [MarkerStep<'static>; 6] = [
 #[derive(Default)]
 struct DesktopWatch {
     serial: String,
+    /// Where the first line not yet known to be complete starts.
+    line_start: usize,
 }
 
 impl AcceptanceDriver for DesktopWatch {
     fn on_serial(&mut self, text: &str, _deadline: Instant) -> Result<(), XtaskError> {
         self.serial.push_str(text);
-        match lines(&self.serial).find(|line| GIVE_UP_LINES.iter().any(|gave| line.contains(gave)))
+        // The complete lines before `line_start` held no give-up text and cannot change, so the
+        // first line with one is where a scan of every line would find it.
+        let fresh = &self.serial[self.line_start..];
+        if let Some(line) =
+            lines(fresh).find(|line| GIVE_UP_LINES.iter().any(|gave| line.contains(gave)))
         {
-            Some(line) => Err(XtaskError::Validation(format!(
+            return Err(XtaskError::Validation(format!(
                 "desktop boot: a row never became ready: {line:?}"
-            ))),
-            None => Ok(()),
+            )));
         }
+        if let Some(end) = fresh.rfind('\n') {
+            self.line_start += end + 1;
+        }
+        Ok(())
     }
 }
 
@@ -1742,5 +1751,40 @@ mod tests {
         assert!(check_no_display_boot(&declared)
             .unwrap_err()
             .contains("declared desktop rows"));
+    }
+
+    /// #733: read a char at a time, the watch fails on the same read, with the same line, as a
+    /// scan of everything read so far.
+    #[test]
+    fn the_give_up_watch_matches_a_scan_of_the_whole_transcript() {
+        for transcript in [
+            "[BOOT] é \u{2014}\r\n[INIT] gave\nup\n[INIT] g\n[INIT] not startin\r\n",
+            "[BOOT] ok\r\nx é [INIT] gave up service=1\r\n[INIT] not starting 2\n",
+            "\n\n[INIT] gav\n[INIT] not starting service=2",
+            "[INIT] gave up",
+        ] {
+            let mut watch = DesktopWatch::default();
+            let mut failed = false;
+            for (at, ch) in transcript.char_indices() {
+                let read = &transcript[..at + ch.len_utf8()];
+                let whole = lines(read)
+                    .find(|line| GIVE_UP_LINES.iter().any(|gave| line.contains(gave)))
+                    .map(|line| format!("desktop boot: a row never became ready: {line:?}"));
+                let got = watch
+                    .on_serial(&read[at..], Instant::now())
+                    .err()
+                    .map(|error| error.to_string());
+                assert_eq!(got.is_some(), whole.is_some(), "after {read:?}");
+                if let (Some(got), Some(whole)) = (got, whole) {
+                    assert!(got.contains(&whole), "{got} is not {whole}");
+                    failed = true;
+                }
+            }
+            assert_eq!(
+                failed,
+                GIVE_UP_LINES.iter().any(|gave| transcript.contains(gave)),
+                "{transcript:?}"
+            );
+        }
     }
 }
