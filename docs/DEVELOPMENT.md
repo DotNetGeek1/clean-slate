@@ -1099,11 +1099,72 @@ Representative tests:
 
 The VM should shut down automatically with a machine-readable pass/fail result.
 
-In the shared acceptance loop (`run_driven_acceptance_command`), a lane's deadline bounds QEMU,
-not the loop (#720). One rule applies before and after the deadline: serial output read before
-it is matched, even when the loop gets to it later, and output read at or after it is not. So
+In every loop that waits for a guest, a lane's deadline bounds QEMU, not the loop (#720, #733).
+One rule applies before and after the deadline: only serial output read before it can complete what
+is awaited, even when the loop gets to it later. Output read at or after it never does. So
 an awaited marker that arrived in time is never reported as a timeout, and a guest that keeps
-printing still times out. Past the deadline the loop only drains what is already queued:
+printing still times out. The reader thread stamps each read, so the loop compares that and not
+its own clock. The loops, and what each does past the deadline besides draining what is already
+queued:
+
+| Loop | Lanes | Past the deadline |
+|---|---|---|
+| `run_driven_acceptance_command` (`main.rs`) | every lane that waits for a marker set | see the list below |
+| `Session` (`system_desktop_faults.rs`) | `test-system-desktop` and the other `test-system-*` desktop lanes, `test-m10-desktop`, the driven desktop boot of `test-system` | nothing more is typed or sent over QMP; QEMU's exit (after a power-off) no longer counts |
+| `converse` (`system_lane.rs`) | the two shell boots of `test-system` | nothing more is typed |
+| `converse` (`system_shell.rs`) | `test-system-shell` | nothing more is typed |
+| `exchange` (`serial_input_lane.rs`) | `test-serial-input` | no step is sent; a `done` record read in time is still acknowledged, because the guest needs that to exit |
+| `run_session` (`m10_power.rs`) | `test-m10-power` | QEMU's exit no longer counts |
+
+The first and the last take their events from `next_acceptance_event`, the others from
+`receive_until` (`serial_input_lane.rs`). In the loops that type steps, a step's own timeout
+(60 s in most) is a deadline of the same kind: output read before it completes the step however
+late the loop gets to it, and output read after it does not. A `test-system` step that must stay
+complete for a while (1 s or 3 s), and became so in time, may finish that while past its timeout;
+what the guest prints then can only fail it, and is looked at before the step counts even when the
+host stalled until that while was over.
+
+The rule is not symmetric: output that came too late to complete a step can still break it. When a
+step or a wait is complete and its time is up, what the two `converse` loops and `Session` then take
+in behind it counts against it: the lane fails if the check does not hold with that output too, in
+`test-system` and `Session` as a timeout of that step.
+
+In those loops a complete guest failure line, a reboot the lane did not ask for, a line the lane
+forbids or a closed serial port fails the lane whenever the loop takes it in, on time or not. The
+port may close where QEMU's exit is what is awaited: in `Session::wait_for_exit`, and in
+`test-serial-input` once the `done` record has arrived. (`run_session` checks its output once QEMU
+has ended, and expects both readers to end with it.)
+
+When the pass that decides a step or a wait finds its time up and nothing read in time left, the
+loop also takes what is queued behind that point before it types the next step or passes. None of
+it completes what was waited for. It is saved, checked for failure lines, reboots and forbidden
+text, and added to what the step or wait is judged on:
+
+- The two `converse` loops take up to 64 KiB more, and put it before the next step, which never
+  sees it. `test-system` judges the step again at once, `test-system-shell` when it checks every
+  step's whole output at the end of the run.
+- `Session` takes up to 64 KiB read before the lane deadline, then up to 64 KiB read at or after it,
+  and judges the wait again at once. Later waits see both unless the lane has marked a new start
+  (typing does), but what was read at or after the lane deadline can only break them. The lane's own
+  checks of the transcript, outside a wait, see all of it.
+
+Each limit is checked after a read is added, and the first read past the time is added before the
+count starts, so the first and the last read (at most 4 KiB each) can come on top of it. A pass
+that stopped at its own 64 KiB limit takes nothing behind it, even if the time is up: when it
+completes the step or the wait, the rest is left for the next one, as output of that one, and after
+the last one it is never read. The loops had this limit before #733 too.
+
+Once QEMU's exit has been seen in time, `Session::wait_for_exit` takes all QEMU printed until the
+port closes, whenever it was read, and it is all in the transcript a lane checks, past the lane
+deadline too. If the port does not close, the wait ends at its timeout or 10 s after the exit was
+seen, whichever is later, with what had been read by then. `Session::finish` also fails the lane on
+a failure line that never ended, if it is the last thing taken in.
+
+The scans on each read, also in `test-serial-input` and `test-m10-power`, cover only what is new, so
+a loop catches up with a guest that printed until the deadline in a time that grows with the
+backlog.
+
+Past the deadline the shared loop only drains what is already queued:
 
 - a driver wake queued there is dropped and the driver is not run;
 - a driver hook that output from that backlog triggers (a QMP script step on a line it awaited,
@@ -1114,7 +1175,8 @@ printing still times out. Past the deadline the loop only drains what is already
   before anything else.
 
 Each serial read is checked only where it adds to the transcript, so the loop keeps up with QEMU
-however long the transcript grows. That applies to the ordered-marker search, the
+however long the transcript grows. That applies to the search for every kind of marker step
+(ordered, line, and unordered group, anywhere in the transcript or not), the
 unexpected-failure scan (complete lines only; the final checks, at the pass and on QEMU's exit,
 also see an unterminated last line. A pass is decided on the read that completes the markers,
 and QEMU is stopped at once: a failure in that read fails the lane, as does one already in the
@@ -1126,7 +1188,8 @@ the deadline (read before it but queued after it, or read after it), whether QEM
 or times out prints one `[XTASK] marker N/M read at Xs, matched at Ys: marker="…"` line per
 matched step, from QEMU's start: `read` is when the serial read holding the marker arrived,
 `matched` when the loop matched it. The marker is quoted so its tag is never a bare `PASS` or
-`[FAIL]` token in the log.
+`[FAIL]` token in the log. The loops that type steps have no marker steps and print no such
+lines; their timeout error names the step and why it is not complete.
 
 ### QMP harness (#197)
 

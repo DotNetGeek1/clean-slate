@@ -17,19 +17,29 @@ pub use clean_slate_native_abi::console::IPC_CONSOLE_LINE_PREFIX;
 /// The first `marker` in `output` at or after `from` that is not inside a client's line it
 /// cannot come from (see the module docs), as an offset into `output`.
 pub fn find_marker(output: &str, from: usize, marker: &str) -> Option<usize> {
-    if marker.starts_with(CONSOLE_LINE_TAG) || marker.starts_with(IPC_CONSOLE_LINE_PREFIX) {
-        return output[from..].find(marker).map(|at| from + at);
-    }
+    search_marker(output, from, marker).ok()
+}
+
+/// [`find_marker`], or where the same search resumes once `output` has grown: past the last
+/// match it rejected and past everything that cannot start a match split across reads.
+fn search_marker(output: &str, from: usize, marker: &str) -> Result<usize, usize> {
+    let names_its_line =
+        marker.starts_with(CONSOLE_LINE_TAG) || marker.starts_with(IPC_CONSOLE_LINE_PREFIX);
     let verdict = is_milestone_marker(marker);
-    output[from..]
-        .match_indices(marker)
-        .map(|(at, _)| from + at)
-        .find(|&at| {
-            let line_start = output[..at].rfind('\n').map_or(0, |newline| newline + 1);
-            let line = &output[line_start..];
-            !(line.starts_with(CONSOLE_LINE_TAG)
-                || verdict && line.starts_with(IPC_CONSOLE_LINE_PREFIX))
-        })
+    let mut resume = from;
+    for (at, _) in output[from..].match_indices(marker) {
+        let at = from + at;
+        let line_start = output[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let line = &output[line_start..];
+        let rejected = !names_its_line
+            && (line.starts_with(CONSOLE_LINE_TAG)
+                || verdict && line.starts_with(IPC_CONSOLE_LINE_PREFIX));
+        if !rejected {
+            return Ok(at);
+        }
+        resume = at + marker.len();
+    }
+    Err(resume.max(rescan_from(output, output.len(), marker.len())))
 }
 
 /// A marker whose tag is a milestone's, `[M` and a digit: `[M4  ] PASS`, `[M4.3] kernel
@@ -69,9 +79,10 @@ pub struct MarkerTracker<'a> {
     mismatch: Option<String>,
     /// Byte offset in the serial stream after the last matched marker (for split validation).
     pub search_start: usize,
-    /// How much of the transcript the pending ordered marker was already searched in, so the
-    /// next [`consume`](Self::consume) searches only what arrived since (#720).
-    scanned: usize,
+    /// Where the search for each text of the pending step resumes, so the next
+    /// [`consume`](Self::consume) searches only what arrived since (#720, #733). Emptied when
+    /// the step is matched; see [`next_match`](Self::next_match).
+    resume: Vec<usize>,
 }
 
 /// Where to resume searching a transcript that only grows for a `needle_len`-byte text, having
@@ -106,7 +117,7 @@ impl<'a> MarkerTracker<'a> {
             next_step: 0,
             mismatch: None,
             search_start: 0,
-            scanned: 0,
+            resume: Vec::new(),
         }
     }
 
@@ -117,7 +128,7 @@ impl<'a> MarkerTracker<'a> {
             next_step: 0,
             mismatch: None,
             search_start: 0,
-            scanned: 0,
+            resume: Vec::new(),
         }
     }
 
@@ -166,97 +177,85 @@ impl<'a> MarkerTracker<'a> {
         }
     }
 
+    /// Matches as many steps as `output` allows; true once every step is matched. `output` must
+    /// be the same transcript, only grown, on every call.
     pub fn consume(&mut self, output: &str) -> bool {
         let total = self.step_count();
         while self.next_step < total && self.mismatch.is_none() {
-            if let Some(markers) = self.ordered {
-                let Some(marker) = markers.get(self.next_step) else {
-                    break;
-                };
-                if !self.consume_ordered(output, marker) {
-                    break;
-                }
-                continue;
-            }
-
-            let Some(steps) = self.steps else {
+            let step = match (self.ordered, self.steps) {
+                (Some(markers), _) => MarkerStep::Ordered(markers[self.next_step]),
+                (None, Some(steps)) => steps[self.next_step],
+                (None, None) => break,
+            };
+            let start = self.search_start;
+            let matched_to = match step {
+                MarkerStep::Ordered(marker) => self
+                    .next_match(output, start, 0, marker)
+                    .map(|at| at + marker.len()),
+                MarkerStep::UnorderedGroup(texts) => self.match_group(output, start, texts),
+                MarkerStep::UnorderedGroupAnywhere(texts) => self.match_group(output, 0, texts),
+                MarkerStep::Line { prefix, fields } => self.match_line(output, prefix, fields),
+            };
+            let Some(end) = matched_to else {
                 break;
             };
-            match steps[self.next_step] {
-                MarkerStep::Ordered(marker) => {
-                    if !self.consume_ordered(output, marker) {
-                        break;
-                    }
-                }
-                MarkerStep::UnorderedGroup(texts) => {
-                    if !Self::consume_group(texts, false, output, &mut self.search_start) {
-                        break;
-                    }
-                    self.next_step += 1;
-                }
-                MarkerStep::UnorderedGroupAnywhere(texts) => {
-                    if !Self::consume_group(texts, true, output, &mut self.search_start) {
-                        break;
-                    }
-                    self.next_step += 1;
-                }
-                MarkerStep::Line { prefix, fields } => {
-                    let Some(line_start) = find_marker(output, self.search_start, prefix) else {
-                        break;
-                    };
-                    let Some(line_len) = output[line_start..].find('\n') else {
-                        break;
-                    };
-                    let line = output[line_start..line_start + line_len].trim_end();
-                    if let Err(reason) = check_line_fields(line, fields) {
-                        self.mismatch = Some(format!(
-                            "{}: {reason} in `{line}`",
-                            line_label(prefix, fields)
-                        ));
-                        break;
-                    }
-                    self.search_start = line_start + line_len + 1;
-                    self.next_step += 1;
-                }
-            }
+            self.search_start = end;
+            self.resume.clear();
+            self.next_step += 1;
         }
         self.next_step == total
     }
 
-    /// Matches the pending ordered `marker`, searching only text it was not searched in before.
-    /// A match that [`find_marker`] rejected stays rejected as the transcript grows (its line
-    /// start is already there), so skipping searched text finds the same match as searching
-    /// from `search_start` would.
-    fn consume_ordered(&mut self, output: &str, marker: &str) -> bool {
-        let from = self
-            .search_start
-            .max(rescan_from(output, self.scanned, marker.len()));
-        let Some(at) = find_marker(output, from, marker) else {
-            self.scanned = output.len();
-            return false;
-        };
-        self.search_start = at + marker.len();
-        self.scanned = self.search_start;
-        self.next_step += 1;
-        true
+    /// The first match at or after `start` of text `member` of the pending step, searching only
+    /// text it was not searched in before.
+    ///
+    /// Invariant: no match that starts between `start` and `resume[member]` can be accepted,
+    /// now or once the transcript has grown, so searching from there finds what searching from
+    /// `start` would. It holds because a match [`find_marker`] rejected stays rejected (its
+    /// line's tag is already there), and text with no match can only start one in its last
+    /// `marker.len() - 1` bytes. After a match the search resumes at the match itself, so while
+    /// another text of the step is missing it is judged again on every read, as a search from
+    /// `start` would judge it.
+    fn next_match(
+        &mut self,
+        output: &str,
+        start: usize,
+        member: usize,
+        marker: &str,
+    ) -> Option<usize> {
+        if self.resume.len() <= member {
+            self.resume.resize(member + 1, start);
+        }
+        let found = search_marker(output, self.resume[member], marker);
+        self.resume[member] = found.unwrap_or_else(|resume| resume);
+        found.ok()
     }
 
-    fn consume_group(
-        texts: &[&str],
-        anywhere: bool,
-        output: &str,
-        search_start: &mut usize,
-    ) -> bool {
-        let mut max_end = *search_start;
-        for text in texts {
-            let from = if anywhere { 0 } else { *search_start };
-            let Some(at) = find_marker(output, from, text) else {
-                return false;
-            };
+    /// Where the last of `texts` ends (at least `search_start`), once each has a match at or
+    /// after `start`.
+    fn match_group(&mut self, output: &str, start: usize, texts: &[&str]) -> Option<usize> {
+        let mut max_end = self.search_start;
+        for (member, text) in texts.iter().enumerate() {
+            let at = self.next_match(output, start, member, text)?;
             max_end = max_end.max(at + text.len());
         }
-        *search_start = max_end;
-        true
+        Some(max_end)
+    }
+
+    /// Where the next complete line with `prefix` ends, or `None`, with
+    /// [`mismatch`](Self::mismatch) set if the line is there with a wrong field.
+    fn match_line(&mut self, output: &str, prefix: &str, fields: &[(&str, &str)]) -> Option<usize> {
+        let line_start = self.next_match(output, self.search_start, 0, prefix)?;
+        let line_len = output[line_start..].find('\n')?;
+        let line = output[line_start..line_start + line_len].trim_end();
+        if let Err(reason) = check_line_fields(line, fields) {
+            self.mismatch = Some(format!(
+                "{}: {reason} in `{line}`",
+                line_label(prefix, fields)
+            ));
+            return None;
+        }
+        Some(line_start + line_len + 1)
     }
 }
 
@@ -317,6 +316,7 @@ pub fn first_guest_failure(output: &str, include_tail: bool) -> Option<&str> {
 
 /// [`first_guest_failure`] over a raw serial transcript.
 pub fn first_guest_failure_in_bytes(transcript: &[u8], include_tail: bool) -> Option<String> {
+    note_searched(transcript.len());
     let text = String::from_utf8_lossy(transcript);
     first_guest_failure(&text, include_tail).map(str::to_owned)
 }
@@ -328,37 +328,68 @@ pub fn first_guest_failure_in_bytes(transcript: &[u8], include_tail: bool) -> Op
 /// lane that rescanned the whole transcript per read did quadratic work: by the later steps of
 /// `test-m10-desktop` under host load it spent most of its time rescanning and read the guest's
 /// lines seconds after they were printed (#349).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GuestFailureScan {
     /// Where the first line not yet known to be complete starts.
     line_start: usize,
+    /// How much was searched for line ends.
+    scanned: usize,
 }
 
 impl GuestFailureScan {
     /// The first complete failure line in `transcript[..]` not reported before. `transcript`
     /// must be the same buffer, only grown, on every call.
     pub fn next_in(&mut self, transcript: &[u8]) -> Option<String> {
-        let from = self.line_start.min(transcript.len());
-        let fresh = &transcript[from..];
-        if let Some(end) = fresh.iter().rposition(|&byte| byte == b'\n') {
-            self.line_start = from + end + 1;
-        }
-        first_guest_failure_in_bytes(fresh, false)
+        first_guest_failure_in_bytes(&transcript[self.next_lines(transcript)], false)
     }
 
     /// [`unexpected_guest_failure`] without the tail, over the complete lines of `output` not
     /// scanned before. `output` must be the same buffer, only grown, on every call.
     pub fn next_unexpected_in(&mut self, output: &str, set: MarkerSet<'_>) -> Option<String> {
-        let from = self.line_start.min(output.len());
-        let fresh = &output[from..];
-        if let Some(end) = fresh.rfind('\n') {
-            self.line_start = from + end + 1;
+        unexpected_guest_failure(&output[self.next_lines(output.as_bytes())], set, false)
+    }
+
+    /// How much of the transcript the calls so far covered.
+    pub fn scanned(&self) -> usize {
+        self.scanned
+    }
+
+    /// Where the lines completed since the last call are. An unterminated line is not read again
+    /// until it ends, so one that never does costs no more than its length.
+    fn next_lines(&mut self, transcript: &[u8]) -> core::ops::Range<usize> {
+        let start = self.line_start.min(transcript.len());
+        let scanned = self.scanned.min(transcript.len());
+        self.scanned = transcript.len();
+        note_searched(transcript.len() - scanned);
+        if let Some(end) = transcript[scanned..]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+        {
+            self.line_start = scanned + end + 1;
         }
-        unexpected_guest_failure(fresh, set, false)
+        // Both within the transcript, though it broke the contract and shrank.
+        start..self.line_start.clamp(start, transcript.len())
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`note_searched`] counted on this thread.
+    pub(crate) static SEARCHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts, for the tests that bound it, how much text a loop's per-read scans go through: a loop
+/// that searches the whole transcript on every read falls behind a guest that keeps printing,
+/// and past its deadline it still has to catch up (#733).
+pub(crate) fn note_searched(bytes: usize) {
+    #[cfg(test)]
+    SEARCHED.with(|searched| searched.set(searched.get() + bytes));
+    #[cfg(not(test))]
+    let _ = bytes;
+}
+
 fn complete_lines(output: &str, include_tail: bool) -> &str {
+    note_searched(output.len());
     match output.rfind('\n') {
         _ if include_tail => output,
         Some(end) => &output[..=end],
@@ -647,6 +678,27 @@ mod tests {
         assert!(tracker.consume("alpha\nbeta\ngamma\n"));
     }
 
+    /// #733: a lane that stops at the first failure stops on the same read, for the same line,
+    /// with the incremental scan as with one of the whole transcript.
+    #[test]
+    fn the_failure_scan_reports_on_the_same_read_as_a_whole_transcript_scan() {
+        for transcript in [
+            &b"[A] ok\r\n[B] FAIL-CLOSED x\r\n\n[C] \xc3\xa9 [D] FAIL now \xff\r\n[E] FAIL y\n"[..],
+            b"[TTY ] read \xe2\x80\n[FAIL] boom\n",
+            b"\n[X] FAIL",
+            b"[X] FA\nIL\n[X] FAIL\n",
+        ] {
+            let mut scan = GuestFailureScan::default();
+            for end in 0..=transcript.len() {
+                let whole = first_guest_failure_in_bytes(&transcript[..end], false);
+                assert_eq!(scan.next_in(&transcript[..end]), whole, "after {end} bytes");
+                if whole.is_some() {
+                    break;
+                }
+            }
+        }
+    }
+
     /// Feeds `transcript` one char per read, as the serial readers often do, and returns the
     /// step reached after each read alongside what a fresh tracker reaches on that prefix.
     fn steps_per_read(set: MarkerSet<'_>, transcript: &str) -> Vec<(usize, usize)> {
@@ -718,6 +770,362 @@ mod tests {
             }
             assert_eq!(reached.last(), Some(&(5, 5)), "{set:?}");
         }
+    }
+
+    /// The tracker as it was before #733 made every step's search incremental: each pending step
+    /// searched from its start on every read. The reference the incremental one must equal.
+    struct WholeTranscriptTracker<'a> {
+        steps: &'a [MarkerStep<'a>],
+        next_step: usize,
+        search_start: usize,
+        mismatch: Option<String>,
+    }
+
+    impl WholeTranscriptTracker<'_> {
+        fn find(output: &str, from: usize, marker: &str) -> Option<usize> {
+            if marker.starts_with(CONSOLE_LINE_TAG) || marker.starts_with(IPC_CONSOLE_LINE_PREFIX) {
+                return output[from..].find(marker).map(|at| from + at);
+            }
+            let verdict = is_milestone_marker(marker);
+            output[from..]
+                .match_indices(marker)
+                .map(|(at, _)| from + at)
+                .find(|&at| {
+                    let line_start = output[..at].rfind('\n').map_or(0, |newline| newline + 1);
+                    let line = &output[line_start..];
+                    !(line.starts_with(CONSOLE_LINE_TAG)
+                        || verdict && line.starts_with(IPC_CONSOLE_LINE_PREFIX))
+                })
+        }
+
+        fn consume(&mut self, output: &str) {
+            while self.next_step < self.steps.len() && self.mismatch.is_none() {
+                let group = |from: usize, texts: &[&str]| {
+                    texts.iter().try_fold(self.search_start, |end, text| {
+                        Self::find(output, from, text).map(|at| end.max(at + text.len()))
+                    })
+                };
+                let end = match self.steps[self.next_step] {
+                    MarkerStep::Ordered(marker) => {
+                        Self::find(output, self.search_start, marker).map(|at| at + marker.len())
+                    }
+                    MarkerStep::UnorderedGroup(texts) => group(self.search_start, texts),
+                    MarkerStep::UnorderedGroupAnywhere(texts) => group(0, texts),
+                    MarkerStep::Line { prefix, fields } => {
+                        Self::find(output, self.search_start, prefix).and_then(|start| {
+                            let len = output[start..].find('\n')?;
+                            let line = output[start..start + len].trim_end();
+                            match check_line_fields(line, fields) {
+                                Ok(()) => Some(start + len + 1),
+                                Err(reason) => {
+                                    self.mismatch = Some(format!(
+                                        "{}: {reason} in `{line}`",
+                                        line_label(prefix, fields)
+                                    ));
+                                    None
+                                }
+                            }
+                        })
+                    }
+                };
+                let Some(end) = end else { return };
+                self.search_start = end;
+                self.next_step += 1;
+            }
+        }
+    }
+
+    /// Reads `transcript` one char at a time and requires, after every read, the same step,
+    /// cursor and mismatch as [`WholeTranscriptTracker`] and, unless `fresh_differs`, as a
+    /// tracker first shown the transcript then. Returns the step reached.
+    fn assert_same_as_whole_searches(
+        steps: &[MarkerStep<'_>],
+        transcript: &str,
+        fresh_differs: bool,
+    ) -> usize {
+        let mut tracker = MarkerTracker::from_steps(steps);
+        let mut whole = WholeTranscriptTracker {
+            steps,
+            next_step: 0,
+            search_start: 0,
+            mismatch: None,
+        };
+        for (at, ch) in transcript.char_indices() {
+            let read = &transcript[..at + ch.len_utf8()];
+            tracker.consume(read);
+            whole.consume(read);
+            let got = (tracker.next_step, tracker.search_start, tracker.mismatch());
+            assert_eq!(
+                got,
+                (
+                    whole.next_step,
+                    whole.search_start,
+                    whole.mismatch.as_deref()
+                ),
+                "{steps:?} after {read:?}"
+            );
+            if !fresh_differs {
+                let mut fresh = MarkerTracker::from_steps(steps);
+                fresh.consume(read);
+                assert_eq!(
+                    got,
+                    (fresh.next_step, fresh.search_start, fresh.mismatch()),
+                    "{steps:?} first shown {read:?}"
+                );
+            }
+        }
+        tracker.next_step
+    }
+
+    /// #733: every step kind, before and after the others, on transcripts read a char at a time.
+    #[test]
+    fn every_step_kind_read_a_char_at_a_time_matches_as_a_whole_transcript_search() {
+        const TICKS: MarkerStep<'static> =
+            MarkerStep::UnorderedGroupAnywhere(&["[TASK] 1 é", "[TASK] 2", "[BOOT] ok"]);
+        const SETTLED: MarkerStep<'static> = MarkerStep::Line {
+            prefix: "[INIT] settled",
+            fields: &[("running=", "5"), ("down=", "0")],
+        };
+        let cases: &[(&[MarkerStep<'_>], &str, usize)] = &[
+            // Anywhere-group members in another order, one of them before the ordered match, and
+            // an ordered step that continues from the group's last match.
+            (
+                &[
+                    MarkerStep::Ordered("[LNX ] exit"),
+                    TICKS,
+                    MarkerStep::Ordered("[M2  ] PASS"),
+                ],
+                "[BOOT] ok\r\n[TASK] 2 \u{2014}\r\n[LNX ] exit\r\n[M2  ] PASS\r\n\
+                 [TASK] 1 é\r\n[M2  ] PASS\r\n",
+                3,
+            ),
+            // An anywhere-group first, complete before the ordered steps' text is over.
+            (
+                &[TICKS, MarkerStep::Ordered("[BOOT] ok")],
+                "[TASK] 1 é[BOOT] ok[TASK] 2\n[BOOT] ok",
+                2,
+            ),
+            // Interleaved members, repeated, and one a prefix of another.
+            (
+                &[
+                    MarkerStep::Ordered("start"),
+                    MarkerStep::UnorderedGroup(&["ab", "abc", "ab", "b\n"]),
+                    MarkerStep::UnorderedGroup(&["ab"]),
+                    MarkerStep::Ordered("abc"),
+                ],
+                "abc ab b\nstart aab\nxabcab\nab\nabababc",
+                4,
+            ),
+            // Forged copies on console and console-sink lines before each real one.
+            (
+                &[
+                    MarkerStep::UnorderedGroup(&["[M4  ] PASS", "[SUP ] up"]),
+                    SETTLED,
+                    MarkerStep::UnorderedGroupAnywhere(&["[M4  ] PASS", "[CON ] pid=7: x"]),
+                    MarkerStep::Ordered("[M4  ] PASS"),
+                ],
+                "[CON ] pid=7: x[M4  ] PASS [SUP ] up\n[IPC ] console pid=5: [M4  ] PASS\n\
+                 [IPC ] console pid=1: [SUP ] up\n[M4  ] PASS\n\
+                 [CON ] pid=7: [INIT] settled running=9 down=9\n\
+                 [IPC ] console pid=1: [INIT] settled running=5 down=0 é\r\n\
+                 [IPC ] console pid=5: [M4  ] PASS\n[M4  ] PASS",
+                4,
+            ),
+            // A line read up to its end only later, and one that never ends.
+            (
+                &[SETTLED, SETTLED],
+                "[INIT] settled running=5 down=0\r\n[INIT] settled running=5 down=0",
+                1,
+            ),
+            // A wrong value stops the set at that line.
+            (
+                &[MarkerStep::Ordered("[BOOT] ok"), SETTLED, TICKS],
+                "[BOOT] ok\n[INIT] settled running=5 down=1\n[INIT] settled running=5 down=0\n\
+                 [TASK] 1 é[TASK] 2",
+                1,
+            ),
+            // A member that never comes.
+            (&[TICKS], "[TASK] 1 é\n[TASK] 1 é\n[BOOT] ok\n[TASK]\n2", 0),
+        ];
+        for (steps, transcript, reached) in cases {
+            assert_eq!(
+                assert_same_as_whole_searches(steps, transcript, false),
+                *reached,
+                "{steps:?}"
+            );
+        }
+        // A marker inside a line tag matches until the tag is whole, so a group that is still
+        // waiting for another member must judge it again. (A tracker shown only the whole tag
+        // never matched it, hence no comparison with one.)
+        let inside_a_tag = [
+            MarkerStep::Ordered("s"),
+            MarkerStep::UnorderedGroup(&["CON", "end"]),
+            MarkerStep::UnorderedGroupAnywhere(&["[CO", "tail"]),
+        ];
+        assert_same_as_whole_searches(&inside_a_tag, "s\n[CON ] a\nxCONend\n[COtail", true);
+    }
+
+    /// #733: the same over generated step sets and transcripts, whose texts overlap themselves,
+    /// each other, the line tags and the line ends.
+    #[test]
+    fn generated_step_sets_match_as_whole_transcript_searches() {
+        const TEXTS: [&str; 12] = [
+            "a",
+            "ab",
+            "aba",
+            "é",
+            "bé",
+            "[M1] a",
+            "[M1] ab",
+            "k=1",
+            "a\nb",
+            "\n[M1] a",
+            "[CON ] a",
+            "[IPC ] console pid=1: a",
+        ];
+        const PIECES: [&str; 14] = [
+            "a",
+            "b",
+            "ab",
+            "é",
+            "\n",
+            "\r\n",
+            "\n[CON ] ",
+            "\n[IPC ] console pid=1: ",
+            "[M1] a",
+            "[M1] ab",
+            " k=1 ",
+            " k=12",
+            "[CON",
+            "\n[M1]",
+        ];
+        // A linear congruential generator: the same cases on every run and platform.
+        let mut state = 733u64;
+        let mut pick = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % bound
+        };
+        let mut completed = 0;
+        for _ in 0..3_000 {
+            let texts: Vec<&str> = (0..6).map(|_| TEXTS[pick(TEXTS.len())]).collect();
+            let steps: Vec<MarkerStep<'_>> = texts
+                .chunks(2)
+                .map(|texts| match pick(4) {
+                    0 => MarkerStep::Ordered(texts[0]),
+                    1 => MarkerStep::UnorderedGroup(texts),
+                    2 => MarkerStep::UnorderedGroupAnywhere(texts),
+                    _ => MarkerStep::Line {
+                        prefix: texts[0],
+                        fields: &[("k=", "1")],
+                    },
+                })
+                .collect();
+            let transcript: String = (0..40).map(|_| PIECES[pick(PIECES.len())]).collect();
+            let reached = assert_same_as_whole_searches(&steps, &transcript, false);
+            completed += usize::from(reached == steps.len());
+        }
+        assert!(completed > 100, "only {completed} sets completed");
+    }
+
+    /// Shows `steps` the transcript in reads of `size` chars, the first of `first`, and requires
+    /// what a tracker that is shown it whole each time finds.
+    fn assert_same_in_reads_of(
+        steps: &[MarkerStep<'_>],
+        transcript: &str,
+        first: usize,
+        size: usize,
+    ) {
+        let ends: Vec<usize> = transcript
+            .char_indices()
+            .map(|(at, ch)| at + ch.len_utf8())
+            .collect();
+        let mut tracker = MarkerTracker::from_steps(steps);
+        let mut read = first;
+        while read < ends.len() + size {
+            let shown = &transcript[..ends[read.min(ends.len()) - 1]];
+            tracker.consume(shown);
+            let mut fresh = MarkerTracker::from_steps(steps);
+            fresh.consume(shown);
+            assert_eq!(
+                (tracker.next_step, tracker.search_start, tracker.mismatch()),
+                (fresh.next_step, fresh.search_start, fresh.mismatch()),
+                "{steps:?} in reads of {size} after {shown:?}"
+            );
+            read += size;
+        }
+    }
+
+    /// #733: a read can hold a rejected match and what follows it, so where the search resumes
+    /// after one shows only in reads longer than a char, and only for a marker that can start in
+    /// the last bytes of the one before (`\n[M1] a\n`) or that ends its line.
+    #[test]
+    fn step_sets_match_as_whole_transcript_searches_in_reads_of_any_size() {
+        const MARKERS: [&str; 6] = [
+            "\n[M1] a\n",
+            "[M1] a\n",
+            "[M1] a",
+            "a\n",
+            "\n",
+            "[SUP ] up\r\n",
+        ];
+        const TRANSCRIPT: &str = "[CON ] pid=7: x[M1] a\n[M1] a\n\
+             [IPC ] console pid=1: [M1] a\n[M1] a\n[M1] a\né[SUP ] up\r\n\
+             [CON ] [SUP ] up\r\n[SUP ] up\r\n[CON ] \n[M1] a\n[M1] a";
+        let chars = TRANSCRIPT.chars().count();
+        for marker in MARKERS {
+            let pair = [marker, "[SUP ] up"];
+            for steps in [
+                [MarkerStep::Ordered(marker), MarkerStep::Ordered(marker)],
+                [
+                    MarkerStep::UnorderedGroup(&pair),
+                    MarkerStep::UnorderedGroupAnywhere(&pair),
+                ],
+                [
+                    MarkerStep::Line {
+                        prefix: marker,
+                        fields: &[],
+                    },
+                    MarkerStep::Ordered(marker),
+                ],
+            ] {
+                for size in 1..=chars {
+                    for first in 1..=size.min(8) {
+                        assert_same_in_reads_of(&steps, TRANSCRIPT, first, size);
+                    }
+                }
+            }
+        }
+    }
+
+    /// #733: the scan looks for the line ends in each byte once, and reads (decodes, then
+    /// searches) each line once, when it ends, however it is read. It reports a failure on the
+    /// read that ends its line.
+    #[test]
+    fn the_failure_scan_reads_each_byte_once_even_without_line_ends() {
+        let transcript = format!("ok\n{}[X] FAIL boom\nafter", "x".repeat(20_000)).into_bytes();
+        let line_end = transcript.len() - "after".len();
+        let mut scan = GuestFailureScan::default();
+        let searched = SEARCHED.get();
+        let mut found = Vec::new();
+        for end in 1..=transcript.len() {
+            if let Some(failure) = scan.next_in(&transcript[..end]) {
+                found.push((end, failure));
+            }
+        }
+        assert_eq!(found, [(line_end, "[X] FAIL boom".to_owned())]);
+        assert_eq!(SEARCHED.get() - searched, transcript.len() + 2 * line_end);
+    }
+
+    /// A buffer that shrank breaks the contract, but is read as far as it goes.
+    #[test]
+    fn a_failure_scan_of_a_shrunk_transcript_does_not_panic() {
+        let mut scan = GuestFailureScan::default();
+        assert_eq!(scan.next_in(b"[BOOT] ok\n[KERN] ok\n"), None);
+        assert_eq!(scan.next_in(b"[BOOT]"), None);
+        assert_eq!(scan.next_unexpected_in("", MarkerSet::Ordered(&[])), None);
+        assert_eq!(scan.scanned(), 0);
     }
 
     #[test]

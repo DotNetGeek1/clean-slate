@@ -12,16 +12,19 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
-use crate::marker_spec::GuestFailureScan;
+use crate::marker_spec::{first_guest_failure_in_bytes, GuestFailureScan};
 use crate::qmp::image::Screenshot;
 use crate::qmp::json::JsonValue;
 use crate::qmp::{InputAction, QmpClient, QmpEndpoint, QmpError, QmpTimeouts};
-use crate::serial_input_lane::{accept_serial, find, spawn_serial_reader, tail, SerialEvent};
+use crate::serial_input_lane::{
+    accept_serial, receive_any, receive_until, spawn_serial_reader, tail, Received, SerialRead,
+    MAX_RECEIVE_BYTES,
+};
 use crate::system_boot::{
     desktop_qemu_args, desktop_qemu_args_with, start_shell_fixture_peer, system_vm_config,
 };
 use crate::system_desktop::{DesktopMachine, VIRTIO_GPU_Q1};
-use crate::system_shell::qemu_state;
+use crate::system_shell::{first_bad, port_gone};
 use crate::{
     announce_qemu_version, prepare_vm, xtask_artifact_root, PreparedVm, ReapOnDrop, VmLaunchConfig,
     XtaskError,
@@ -39,15 +42,13 @@ pub(crate) struct Step {
 /// once the step is complete.
 pub(crate) type Check<'a, S> = dyn FnMut(usize, &str, Option<&S>) -> Result<S, String> + 'a;
 
-/// One boot of the hooks build with the desktop entry on a modern-only VirtIO-GPU.
-/// Output one [`Session::receive`] takes in before it checks it, so a guest that prints
-/// without pause still gets its failure lines checked.
-const MAX_RECEIVE_BYTES: usize = 64 * 1024;
-
 /// #421: how many pages below and above RSP's page a hung guest's `cpu-state.txt` holds: the
 /// double-fault stack is 16 KiB, so a handler anywhere on it has all of it.
 const CPU_STATE_STACK_PAGES: u64 = 4;
 const CPU_STATE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long after QEMU's exit was seen its serial port may take to close, past the wait's timeout
+/// too.
+const PORT_CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// The `info registers` lines worth printing in the lane's own output: where the CPU is
 /// (`RIP=`), its stack pointer (`RSI=… RSP=`) and the last fault address (`CR0=… CR2=`).
@@ -67,6 +68,7 @@ fn register_value(registers: &str, name: &str) -> Option<u64> {
         .and_then(|hex| u64::from_str_radix(hex, 16).ok())
 }
 
+/// One boot of the hooks build with the desktop entry on a modern-only VirtIO-GPU.
 pub(crate) struct Session {
     child: ReapOnDrop,
     /// OVMF vars copy [`prepare_vm`] built for this boot. Declared after
@@ -75,13 +77,15 @@ pub(crate) struct Session {
     /// deleted the `.fd` while QEMU was still opening it.
     _prepared: PreparedVm,
     writer: TcpStream,
-    rx: mpsc::Receiver<SerialEvent>,
+    rx: mpsc::Receiver<SerialRead>,
     _reader: JoinHandle<()>,
     qmp: Option<QmpClient>,
     transcript: Vec<u8>,
     /// Where the output the current wait checks begins.
     mark: usize,
     reboot: GuestRebootDetector,
+    /// What it has covered is the output a wait may use: past that is only output read at or
+    /// after the lane deadline (see [`Session::usable`]).
     failures: GuestFailureScan,
     forbidden: &'static [&'static str],
     deadline: Instant,
@@ -176,6 +180,12 @@ impl Session {
         String::from_utf8_lossy(&self.transcript).into_owned()
     }
 
+    /// The transcript without the output read at or after the lane deadline, which no wait may
+    /// end on.
+    fn usable(&self) -> &[u8] {
+        &self.transcript[..self.failures.scanned()]
+    }
+
     /// Later waits see only output from here on.
     pub(crate) fn mark(&mut self) {
         self.mark = self.transcript.len();
@@ -190,7 +200,17 @@ impl Session {
         self.mark = offset.min(self.transcript.len());
     }
 
+    /// Fails once the lane deadline has passed. A wait may still end on output read before it,
+    /// but nothing more is typed or sent.
+    fn before_deadline(&mut self, what: &str) -> Result<(), XtaskError> {
+        if Instant::now() >= self.deadline {
+            return self.fail(format!("lane deadline passed before {what}"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn type_serial(&mut self, bytes: &[u8]) -> Result<(), XtaskError> {
+        self.before_deadline("typing on COM1")?;
         self.mark();
         self.writer.write_all(bytes)?;
         self.writer.flush()?;
@@ -198,6 +218,7 @@ impl Session {
     }
 
     fn qmp(&mut self, what: &str) -> Result<&mut QmpClient, XtaskError> {
+        self.before_deadline(&format!("the QMP command of {what:?}"))?;
         self.qmp.as_mut().ok_or_else(|| {
             XtaskError::Validation(format!("{what}: this session has no QMP connection"))
         })
@@ -228,7 +249,12 @@ impl Session {
 
     /// The output since the mark.
     pub(crate) fn segment(&self) -> String {
-        String::from_utf8_lossy(&self.transcript[self.mark..]).into_owned()
+        self.segment_to(self.transcript.len())
+    }
+
+    /// The output from the mark to `end`.
+    fn segment_to(&self, end: usize) -> String {
+        String::from_utf8_lossy(&self.transcript[self.mark.min(end)..end]).into_owned()
     }
 
     /// Saves the transcript and fails with `message`.
@@ -311,70 +337,94 @@ impl Session {
         Ok(())
     }
 
-    /// Takes in serial output for at most `wait`; fails on a reboot, a guest failure line, a
-    /// forbidden line, or QEMU closing the port.
+    /// Takes in serial output read before `until` ([`receive_until`]); fails on a reboot, a guest
+    /// failure line, a forbidden line, or QEMU closing the port.
+    ///
+    /// Returns `None` while there may be more of it, and once there is not, where in the
+    /// transcript it ends. What is queued behind it follows it there: output read before the lane
+    /// deadline for the waits to come, and output read at or after it, which no wait may end on
+    /// but which can still fail the session.
     ///
     /// Everything the reader has queued is taken in one go, and the checks scan only what is
     /// new. The reader forwards each socket read, often a byte or two, and a check of the whole
     /// transcript per read made the lane fall seconds behind the guest under host load (#349).
-    fn receive(&mut self, wait: Duration, waiting: &str) -> Result<(), XtaskError> {
-        let scanned = self.transcript.len();
-        let mut event = self.rx.recv_timeout(wait);
-        loop {
-            match event {
-                Ok(SerialEvent::Bytes(bytes)) => self.transcript.extend_from_slice(&bytes),
-                Ok(SerialEvent::Closed) => {
-                    self.flush_output(scanned);
-                    let qemu = qemu_state(&mut self.child)?;
-                    return self.fail(format!("QEMU closed the serial port; QEMU {qemu}"));
-                }
-                Ok(SerialEvent::Failed(error)) => {
-                    self.flush_output(scanned);
-                    let qemu = qemu_state(&mut self.child)?;
-                    return self.fail(format!(
-                        "reading the serial port failed ({error}); QEMU {qemu}"
-                    ));
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => break,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    self.flush_output(scanned);
-                    return self.fail("serial reader stopped".to_owned());
+    fn receive(&mut self, until: Instant, waiting: &str) -> Result<Option<usize>, XtaskError> {
+        let from = self.transcript.len();
+        let mut received = receive_until(
+            &self.rx,
+            until,
+            Duration::from_millis(50),
+            MAX_RECEIVE_BYTES,
+            &mut self.transcript,
+        );
+        // Once output read at or after the lane deadline was taken, no more is usable.
+        let checked = self.failures.scanned();
+        let mut usable = if checked < from {
+            checked
+        } else {
+            self.transcript.len()
+        };
+        let mut in_time = None;
+        if let Received::Deadline(late) = &mut received {
+            in_time = Some(usable);
+            let mut late = late.take();
+            if let Some(next) = late.take_if(|late| late.received_at < self.deadline) {
+                self.transcript.extend_from_slice(&next.bytes);
+                received = receive_until(
+                    &self.rx,
+                    self.deadline,
+                    Duration::ZERO,
+                    MAX_RECEIVE_BYTES,
+                    &mut self.transcript,
+                );
+                usable = self.transcript.len();
+                if let Received::Deadline(later) = &mut received {
+                    late = later.take();
                 }
             }
-            if self.transcript.len() - scanned >= MAX_RECEIVE_BYTES {
-                break;
+            if let Some(late) = late {
+                self.transcript.extend_from_slice(&late.bytes);
+                received = receive_any(&self.rx, Duration::ZERO, &mut self.transcript);
             }
-            event = match self.rx.try_recv() {
-                Ok(next) => Ok(next),
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
-            };
         }
-        if self.transcript.len() == scanned {
-            return Ok(());
+        if self.transcript.len() > from {
+            self.flush_output(from);
         }
-        self.flush_output(scanned);
-        self.check_new(scanned, waiting)
+        if let Some(gone) = port_gone(received, &mut self.child)? {
+            return self.fail(gone);
+        }
+        if usable > checked {
+            self.check_new(usable, waiting)?;
+        }
+        if self.transcript.len() > from.max(usable) {
+            // Checked from where the usable output ends each time, on copies, so that
+            // [`Self::usable`] stays there.
+            let bad = first_bad(
+                &self.transcript,
+                &mut self.reboot.clone(),
+                &mut self.failures.clone(),
+                self.forbidden,
+            );
+            if let Some(bad) = bad {
+                return self.fail(format!("{bad} after the lane deadline, in {waiting:?}"));
+            }
+        }
+        Ok(in_time)
     }
 
-    /// Checks the output from `scanned` on for a reboot, a guest failure line or a forbidden
-    /// line.
-    fn check_new(&mut self, scanned: usize, waiting: &str) -> Result<(), XtaskError> {
-        if let Some(reboot) = self.reboot.observe(&self.transcript) {
-            return self.fail(reboot);
+    /// Checks the output up to `end` that was not checked yet for a reboot, a guest failure line
+    /// or a forbidden line, and makes it usable.
+    fn check_new(&mut self, end: usize, waiting: &str) -> Result<(), XtaskError> {
+        let bad = first_bad(
+            &self.transcript[..end],
+            &mut self.reboot,
+            &mut self.failures,
+            self.forbidden,
+        );
+        match bad {
+            Some(bad) => self.fail(format!("{bad} in {waiting:?}")),
+            None => Ok(()),
         }
-        if let Some(failure) = self.failures.next_in(&self.transcript) {
-            return self.fail(format!("{failure:?} printed in {waiting:?}"));
-        }
-        for forbidden in self.forbidden {
-            let from = scanned.saturating_sub(forbidden.len().saturating_sub(1));
-            if let Some(at) = find(&self.transcript[from..], forbidden.as_bytes()) {
-                let line = String::from_utf8_lossy(&self.transcript[from + at..]);
-                let line = line.lines().next().unwrap_or_default().to_owned();
-                return self.fail(format!("{line:?} printed in {waiting:?}"));
-            }
-        }
-        Ok(())
     }
 
     /// Echoes the output from `from` on.
@@ -385,6 +435,9 @@ impl Session {
 
     /// Waits until `check` accepts the output since the mark, for at most `timeout`. On a
     /// timeout the error names `waiting` and the check's last reason.
+    ///
+    /// Only output read in time can end the wait. `check` must also accept what is taken in
+    /// behind it by then: output read later can still break what was complete.
     pub(crate) fn wait<T>(
         &mut self,
         waiting: &str,
@@ -404,37 +457,47 @@ impl Session {
         timeout: Duration,
         check: &mut dyn FnMut(&str) -> Result<T, String>,
     ) -> Result<Result<T, String>, XtaskError> {
-        let started = Instant::now();
+        // Output read before the step's timeout decides the step, however late this loop gets
+        // to it: a line printed just before the timeout passes it, one read after does not.
+        let until = (Instant::now() + timeout).min(self.deadline);
+        // Where the output read before `until` ends, once all of it is in the transcript.
+        let mut in_time = None;
         loop {
-            let segment = self.segment();
-            let reason = match check(&segment) {
+            let end = in_time.unwrap_or(self.usable().len());
+            let mut last = in_time.is_some();
+            let mut judged = check(&self.segment_to(end));
+            if judged.is_ok() && self.transcript.len() > end {
+                // Complete in time. What was read later and is here can only break it.
+                judged = check(&self.segment());
+                last = true;
+            }
+            let reason = match judged {
                 Ok(done) => return Ok(Ok(done)),
                 Err(reason) => reason,
             };
             let now = Instant::now();
-            if now >= self.deadline {
-                return self.fail(format!("lane deadline passed in {waiting:?}: {reason}"));
+            if last {
+                if now >= self.deadline {
+                    return self.fail(format!("lane deadline passed in {waiting:?}: {reason}"));
+                }
+                return Ok(Err(reason));
             }
-            if now.duration_since(started) >= timeout {
-                // What the reader already queued decides the step, not the moment it was
-                // read: a line printed just before the timeout passes it.
-                self.receive(Duration::ZERO, waiting)?;
-                return Ok(check(&self.segment()));
+            if now < until {
+                if let Some(status) = self.child.try_wait()? {
+                    return self.fail(format!(
+                        "QEMU exited with {status} in {waiting:?}: {reason}"
+                    ));
+                }
             }
-            if let Some(status) = self.child.try_wait()? {
-                return self.fail(format!(
-                    "QEMU exited with {status} in {waiting:?}: {reason}"
-                ));
-            }
-            let wait = Duration::from_millis(50).min(timeout - now.duration_since(started));
-            if let Err(error) = self.receive(wait, waiting) {
-                return Err(match error {
-                    XtaskError::Validation(message) => {
-                        XtaskError::Validation(format!("{message}; the step's check: {reason}"))
-                    }
-                    other => other,
-                });
-            }
+            in_time = match self.receive(until, waiting) {
+                Ok(in_time) => in_time,
+                Err(XtaskError::Validation(message)) => {
+                    return Err(XtaskError::Validation(format!(
+                        "{message}; the step's check: {reason}"
+                    )))
+                }
+                Err(other) => return Err(other),
+            };
         }
     }
 
@@ -445,57 +508,96 @@ impl Session {
 
     /// Waits for QEMU to exit on its own (#375: the guest powered off) and returns its status,
     /// taking in the serial output until then and checking it as [`Self::wait`] does. QEMU
-    /// closing the serial port is expected here.
+    /// closing the serial port is expected here. As in the shared acceptance loop, the exit
+    /// counts only if it is seen before the timeout.
+    ///
+    /// QEMU's last output can still be on its way through the reader when its exit is seen, so
+    /// the output is then taken until the reader reports the port closed, whenever it was read.
+    /// If that never comes, the wait ends at its timeout or [`PORT_CLOSE_WAIT`] after the exit was
+    /// seen, whichever is later, even if output still arrives: what the reader has read by then is
+    /// taken and checked, and no more. As the exit is seen before the timeout, that is at most
+    /// [`PORT_CLOSE_WAIT`] past the timeout, and the time to take that output.
     pub(crate) fn wait_for_exit(
         &mut self,
         waiting: &str,
         timeout: Duration,
     ) -> Result<ExitStatus, XtaskError> {
-        let started = Instant::now();
+        self.wait_for_exit_and_close(waiting, timeout, PORT_CLOSE_WAIT)
+    }
+
+    /// [`Self::wait_for_exit`], with the time the port may take to close.
+    fn wait_for_exit_and_close(
+        &mut self,
+        waiting: &str,
+        timeout: Duration,
+        port_close_wait: Duration,
+    ) -> Result<ExitStatus, XtaskError> {
+        const POLL: Duration = Duration::from_millis(50);
+        let until = (Instant::now() + timeout).min(self.deadline);
         let mut serial_open = true;
+        // QEMU's status, and when it was seen.
+        let mut exited: Option<(ExitStatus, Instant)> = None;
         loop {
-            let scanned = self.transcript.len();
-            if serial_open {
-                loop {
-                    match self.rx.recv_timeout(Duration::from_millis(50)) {
-                        Ok(SerialEvent::Bytes(bytes)) => {
-                            self.transcript.extend_from_slice(&bytes);
-                            if self.transcript.len() - scanned >= MAX_RECEIVE_BYTES {
-                                break;
-                            }
-                        }
-                        Ok(SerialEvent::Closed | SerialEvent::Failed(_))
-                        | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            serial_open = false;
-                            break;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                    }
+            let from = self.transcript.len();
+            let now = Instant::now();
+            // The port should close with QEMU; do not wait for it forever.
+            let last = exited.is_some_and(|(_, seen)| now >= until.max(seen + port_close_wait));
+            if last {
+                // All the reader had read by now, however much: it ends at the first read after.
+                let received = receive_until(
+                    &self.rx,
+                    now,
+                    Duration::ZERO,
+                    usize::MAX,
+                    &mut self.transcript,
+                );
+                if let Received::Deadline(Some(late)) = received {
+                    self.transcript.extend_from_slice(&late.bytes);
                 }
+            } else if serial_open {
+                let mut received = receive_until(
+                    &self.rx,
+                    until,
+                    POLL,
+                    MAX_RECEIVE_BYTES,
+                    &mut self.transcript,
+                );
+                if let Received::Deadline(late) = &mut received {
+                    // Kept for the failure checks and the saved transcript, and needed if QEMU's
+                    // exit was seen in time.
+                    self.transcript
+                        .extend(late.take().into_iter().flat_map(|late| late.bytes));
+                    received = receive_any(&self.rx, POLL, &mut self.transcript);
+                }
+                serial_open = matches!(received, Received::Open);
             } else {
-                std::thread::sleep(Duration::from_millis(50));
+                std::thread::sleep(POLL);
             }
-            if self.transcript.len() > scanned {
-                self.flush_output(scanned);
-                self.check_new(scanned, waiting)?;
+            if self.transcript.len() > from {
+                self.flush_output(from);
+                self.check_new(self.transcript.len(), waiting)?;
             }
-            if let Some(status) = self.child.try_wait()? {
-                // What the reader still holds was written before QEMU went.
-                let scanned = self.transcript.len();
-                while let Ok(SerialEvent::Bytes(bytes)) = self.rx.try_recv() {
-                    self.transcript.extend_from_slice(&bytes);
+            if exited.is_none() && Instant::now() < until {
+                exited = self
+                    .child
+                    .try_wait()?
+                    .map(|status| (status, Instant::now()));
+            }
+            match exited {
+                Some((status, _)) if !serial_open || last => return Ok(status),
+                Some(_) => {}
+                None if Instant::now() >= until => {
+                    let qemu = match self.child.try_wait()? {
+                        Some(status) => format!("seen to have exited ({status}) only after it"),
+                        None => "still running".to_owned(),
+                    };
+                    return self.fail(if Instant::now() >= self.deadline {
+                        format!("lane deadline passed in {waiting:?}: QEMU is {qemu}")
+                    } else {
+                        format!("timed out in {waiting:?}: QEMU is {qemu}")
+                    });
                 }
-                if self.transcript.len() > scanned {
-                    self.flush_output(scanned);
-                    self.check_new(scanned, waiting)?;
-                }
-                return Ok(status);
-            }
-            if Instant::now() >= self.deadline {
-                return self.fail(format!("lane deadline passed in {waiting:?}"));
-            }
-            if started.elapsed() >= timeout {
-                return self.fail(format!("timed out in {waiting:?}: QEMU is still running"));
+                None => {}
             }
         }
     }
@@ -504,6 +606,12 @@ impl Session {
     pub(crate) fn finish(mut self) -> Result<Vec<u8>, XtaskError> {
         if let Err(missing) = self.reboot.require_kernel_banner() {
             return self.fail(missing);
+        }
+        // The waits leave an unterminated line alone, as it may still turn out harmless. At the
+        // end it is taken as it is. Only the `m7-tls` self-test prints a harmless line that is a
+        // failure when cut short (`FAIL-CLOSED`), and no session boots that.
+        if let Some(failure) = first_guest_failure_in_bytes(&self.transcript, true) {
+            return self.fail(format!("{failure:?} printed last"));
         }
         self.save()?;
         Ok(self.transcript)
@@ -583,6 +691,7 @@ pub(crate) fn drive<S: Clone>(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::Read;
     use std::net::{Ipv4Addr, TcpListener, TcpStream};
     use std::process::Command;
     use std::sync::mpsc;
@@ -593,6 +702,10 @@ mod tests {
     use crate::guest_reboot::GuestRebootDetector;
     use crate::marker_spec::GuestFailureScan;
     use crate::ovmf_vars::RuntimeVarsCopy;
+    use crate::serial_input_lane::test_support::{
+        keep_printing, read_at, running_child, LATE_FAILURES,
+    };
+    use crate::serial_input_lane::{SerialRead, MAX_RECEIVE_BYTES};
     use crate::{PreparedVm, ReapOnDrop};
 
     /// A process that exits at once. [`ReapOnDrop`] still owns it, and it does not
@@ -664,6 +777,430 @@ mod tests {
             "the vars copy is deleted only when the session drops"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A session on `child` whose reader is the returned sender, and the host's end of COM1.
+    fn session(
+        child: ReapOnDrop,
+        deadline: Instant,
+    ) -> (mpsc::Sender<SerialRead>, Session, TcpStream) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+        let writer = TcpStream::connect(listener.local_addr().expect("addr")).expect("connect");
+        let (guest, _) = listener.accept().expect("accept");
+        guest.set_nonblocking(true).expect("nonblocking");
+        let (tx, rx) = mpsc::channel();
+        let session = Session {
+            child,
+            _prepared: PreparedVm {
+                qemu: Command::new("qemu-system-x86_64"),
+                _runtime_vars: None,
+            },
+            writer,
+            rx,
+            _reader: thread::spawn(|| {}),
+            qmp: None,
+            transcript: Vec::new(),
+            mark: 0,
+            reboot: GuestRebootDetector::default(),
+            failures: GuestFailureScan::default(),
+            forbidden: &["[INIT] gave up"],
+            deadline,
+            transcript_path: "system/session-deadline-test.log",
+        };
+        (tx, session, guest)
+    }
+
+    fn wants(text: &'static str) -> impl FnMut(&str) -> Result<(), String> {
+        move |segment| {
+            segment
+                .contains(text)
+                .then_some(())
+                .ok_or_else(|| format!("no {text:?}"))
+        }
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    /// #733: a step's timeout is a deadline on when its output was read, not on when the loop
+    /// gets to it. What was read later is left for the next wait.
+    #[test]
+    fn output_read_before_a_steps_timeout_decides_it_and_later_output_does_not() {
+        let now = Instant::now();
+        let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+        for text in ["o", "ne\n"] {
+            tx.send(read_at(text, now)).unwrap();
+        }
+        tx.send(read_at("two\n", now + HOUR / 2)).unwrap();
+        let mut poll = |waiting: &str, text: &'static str| {
+            session
+                .poll(waiting, Duration::ZERO, &mut wants(text))
+                .unwrap()
+        };
+        assert_eq!(poll("two", "two"), Err("no \"two\"".to_owned()));
+        assert_eq!(poll("one", "one\n"), Ok(()));
+        assert_eq!(poll("two again", "one\ntwo\n"), Ok(()));
+        // A failure in output read after the timeout still fails the session.
+        tx.send(read_at("[X] FAIL boom\n", now + HOUR / 2)).unwrap();
+        let error = session
+            .poll("three", Duration::ZERO, &mut wants("three"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// Past the lane deadline a wait still ends on output read before it, on nothing read after
+    /// it, and the session types and sends nothing.
+    #[test]
+    fn past_the_lane_deadline_only_waits_on_output_read_before_it_succeed() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        let (tx, mut session, mut guest) = session(running_child(), deadline);
+        tx.send(read_at("one\ntw", early)).unwrap();
+        tx.send(read_at("o\n", early)).unwrap();
+        tx.send(read_at("three\n", deadline)).unwrap();
+        session
+            .wait("two", Duration::from_secs(60), &mut wants("two\n"))
+            .expect("read in time");
+        let error = session.type_serial(b"next\r").unwrap_err().to_string();
+        assert!(error.contains("lane deadline passed before"), "{error}");
+        let error = session.input("a key", &[]).unwrap_err().to_string();
+        assert!(error.contains("lane deadline passed before"), "{error}");
+        for _ in 0..2 {
+            let error = session
+                .wait("three", Duration::from_secs(60), &mut wants("three"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("lane deadline passed in"), "{error}");
+        }
+        let nothing_sent = guest.read(&mut [0u8; 8]).unwrap_err();
+        assert_eq!(nothing_sent.kind(), std::io::ErrorKind::WouldBlock);
+    }
+
+    /// #733: a wait ends on output read in time, and what was read after its timeout or after the
+    /// lane deadline and is already queued still fails the lane.
+    #[test]
+    fn output_read_after_a_waits_timeout_still_fails_the_session_it_completes() {
+        let now = Instant::now();
+        for late in [now + HOUR / 2, now + HOUR] {
+            for (texts, reason) in LATE_FAILURES {
+                let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+                let boot = "[BOOT] UEFI memory map acquired\none\n";
+                tx.send(read_at(boot, now)).unwrap();
+                for text in texts {
+                    tx.send(read_at(text, late)).unwrap();
+                }
+                let error = session
+                    .wait("one", Duration::from_secs(60), &mut wants("one"))
+                    .expect_err(reason)
+                    .to_string();
+                assert!(error.contains(reason), "{error}");
+            }
+        }
+        // Part of it read before the lane deadline and the rest after it.
+        let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+        tx.send(read_at("one\n[X] FA", now)).unwrap();
+        tx.send(read_at("IL bo", now + HOUR / 2)).unwrap();
+        tx.send(read_at("om\n", now + HOUR)).unwrap();
+        let error = session
+            .wait("one", Duration::from_secs(60), &mut wants("one"))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// Harmless output read after the lane deadline is kept, and a lane that looks at the
+    /// transcript sees it, but no wait may end on it. An unterminated failure in it still fails.
+    #[test]
+    fn output_read_after_the_lane_deadline_is_kept_but_ends_no_wait() {
+        for (last, fails) in [("[X] FAIL-CLOSED ok", false), ("[X] FAIL boom", true)] {
+            let deadline = Instant::now() + HOUR;
+            let (tx, mut session, _guest) = session(running_child(), deadline);
+            let usable = "[BOOT] UEFI memory map acquired\none\ntwo\n";
+            let taken = format!("{usable}three\n{last}");
+            let (first, second) = usable.split_at(usable.len() - 4);
+            tx.send(read_at(first, deadline - HOUR)).unwrap();
+            tx.send(read_at(second, deadline - HOUR / 2)).unwrap();
+            for text in ["three\n", last] {
+                tx.send(read_at(text, deadline)).unwrap();
+            }
+            let soon = Duration::from_secs(60);
+            session.wait("one", soon, &mut wants("one")).expect("one");
+            for _ in 0..2 {
+                let polled = session.poll("two", Duration::ZERO, &mut wants("two"));
+                assert_eq!(polled.unwrap(), Ok(()));
+                let polled = session.poll("three", Duration::ZERO, &mut wants("three"));
+                assert!(polled.unwrap().is_err());
+                assert_eq!(session.usable(), usable.as_bytes());
+                assert_eq!(session.transcript(), taken);
+                assert_eq!(session.segment(), taken);
+            }
+            // More of it, taken by a later wait, stays unusable.
+            tx.send(read_at("\n", deadline)).unwrap();
+            let polled = session.poll("three", Duration::ZERO, &mut wants("three"));
+            assert_eq!(polled.is_err(), fails);
+            if fails {
+                continue;
+            }
+            assert_eq!(session.usable(), usable.as_bytes());
+            assert_eq!(session.transcript(), format!("{taken}\n"));
+            session.mark();
+            assert_eq!(session.segment(), "");
+            let whole = session.finish().expect("no failure");
+            assert_eq!(whole, format!("{usable}three\n{last}\n").into_bytes());
+        }
+        let deadline = Instant::now() + HOUR;
+        let (tx, mut session, _guest) = session(running_child(), deadline);
+        let boot = "[BOOT] UEFI memory map acquired\n[X] FA";
+        tx.send(read_at(boot, deadline - HOUR)).unwrap();
+        tx.send(read_at("IL boom", deadline)).unwrap();
+        session
+            .wait("boot", HOUR, &mut wants("[BOOT]"))
+            .expect("the boot was read in time");
+        let error = session.finish().unwrap_err().to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// #733: what is queued when a wait ends past its timeout belongs before the next step typed,
+    /// all of it.
+    #[test]
+    fn output_read_after_a_waits_timeout_comes_before_the_next_step() {
+        let now = Instant::now();
+        let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+        tx.send(read_at("one\n", now)).unwrap();
+        for text in ["a\n", "b\n", "c\n"] {
+            tx.send(read_at(text, now + HOUR / 2)).unwrap();
+        }
+        session
+            .wait("one", Duration::from_secs(60), &mut wants("one"))
+            .expect("read in time");
+        session.type_serial(b"next\r").expect("type");
+        assert_eq!(session.transcript(), "one\na\nb\nc\n");
+        let polled = session.poll("quiet", Duration::ZERO, &mut wants("c"));
+        assert!(polled.unwrap().is_err());
+    }
+
+    /// The last line, once it is a number greater than 0.
+    fn last_number(segment: &str) -> Result<u32, String> {
+        let last = segment.lines().last().unwrap_or_default();
+        match last.parse() {
+            Ok(number) if number > 0 => Ok(number),
+            _ => Err(format!("the last line is {last:?}")),
+        }
+    }
+
+    /// #733: a wait is complete on output read in time. What was read after its timeout or after
+    /// the lane deadline, and is already queued, breaks it if its check no longer holds with it,
+    /// and never completes it. The check's value is the one with that output.
+    #[test]
+    fn output_read_after_a_waits_timeout_can_break_that_wait_only() {
+        let now = Instant::now();
+        let soon = Duration::from_secs(60);
+        for read_late in [now + HOUR / 2, now + HOUR] {
+            for (in_time, late, value) in [
+                ("1\n", &["2\n"][..], Some(2)),
+                ("1\n", &["0\n"], None),
+                ("1\n", &["2\n", "0\n"], None),
+                ("0\n", &["1\n"], None),
+            ] {
+                let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+                tx.send(read_at(in_time, now)).unwrap();
+                for text in late {
+                    tx.send(read_at(text, read_late)).unwrap();
+                }
+                let waited = session.wait("number", soon, &mut last_number);
+                match (waited, value) {
+                    (Ok(got), want) => assert_eq!(Some(got), want, "{in_time:?} {late:?}"),
+                    (Err(error), want) => {
+                        assert_eq!(want, None, "{error}");
+                        let error = error.to_string();
+                        assert!(error.contains("timed out in \"number\""), "{error}");
+                    }
+                }
+            }
+        }
+        // Taken behind an earlier wait past the lane deadline, and then broken for good: what is
+        // still queued cannot repair the wait.
+        let (tx, mut session, _guest) = session(running_child(), now);
+        tx.send(read_at("1\n", now - HOUR)).unwrap();
+        tx.send(read_at("0\n", now)).unwrap();
+        session.wait("one", soon, &mut wants("1")).expect("in time");
+        tx.send(read_at("2\n", now)).unwrap();
+        let error = session.poll("number", soon, &mut last_number).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("lane deadline passed in \"number\""),
+            "{error}"
+        );
+    }
+
+    /// QEMU's exit was seen in time: all it printed is taken and checked, though the reader read
+    /// it after the wait's timeout.
+    #[test]
+    fn everything_printed_before_an_exit_seen_in_time_is_taken() {
+        for (last, fails) in [("[X] FAIL-CLOSED ok\n", false), ("[X] FAIL boom\n", true)] {
+            let mut child = ReapOnDrop(helper_child());
+            child.0.wait().expect("helper exit");
+            let deadline = Instant::now() + HOUR;
+            let (tx, mut session, _guest) = session(child, deadline);
+            let reader = thread::spawn(move || {
+                for text in ["a\n", "b\n", "[PWR ] off", " slp_typ=0/0\n", last] {
+                    tx.send(read_at(text, deadline)).unwrap();
+                    // Longer than one pass waits.
+                    thread::sleep(Duration::from_millis(100));
+                }
+            });
+            let exit = session.wait_for_exit("power-off", HOUR);
+            reader.join().expect("reader");
+            if fails {
+                let error = exit.unwrap_err().to_string();
+                assert!(error.contains("[X] FAIL boom"), "{error}");
+            } else {
+                assert!(exit.expect("QEMU exited in time").success());
+                assert!(session.transcript().contains("b\n[PWR ] off slp_typ=0/0\n"));
+                assert!(session.transcript().ends_with(last));
+            }
+        }
+    }
+
+    /// A failure whose line never ends, read before the lane deadline, fails the session at its
+    /// end, whether it came in time for the last wait or was queued behind it.
+    #[test]
+    fn an_unterminated_failure_at_the_end_fails_the_session() {
+        let now = Instant::now();
+        for (last, fails) in [("[X] FAIL-CLOSED ok", false), ("[X] FAIL boom", true)] {
+            for read in [now, now + HOUR / 2] {
+                let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+                let boot = "[BOOT] UEFI memory map acquired\none\n";
+                tx.send(read_at(boot, now)).unwrap();
+                tx.send(read_at(last, read)).unwrap();
+                session
+                    .wait("one", Duration::from_secs(60), &mut wants("one"))
+                    .expect("the wait's line was read in time");
+                match session.finish() {
+                    Ok(whole) => {
+                        assert!(!fails);
+                        assert!(whole.ends_with(last.as_bytes()));
+                    }
+                    Err(error) => {
+                        assert!(fails, "{error}");
+                        assert!(error.to_string().contains("[X] FAIL boom"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// QEMU has exited but its port never closes, silent or not: the wait ends at its timeout or
+    /// once the port has had its time to close, whichever is later.
+    #[test]
+    fn a_port_that_stays_open_after_the_exit_ends_the_wait_at_its_limit() {
+        const LONG: Duration = Duration::from_secs(2);
+        for prints in [false, true] {
+            for (timeout, port_close_wait) in [(LONG / 2, LONG), (LONG, Duration::ZERO)] {
+                let mut child = ReapOnDrop(helper_child());
+                child.0.wait().expect("helper exit");
+                let (tx, mut session, _guest) = session(child, Instant::now() + HOUR);
+                // Keeps the port open far longer than the limit, not forever: a wait with no
+                // limit fails the test and does not hang it.
+                let port = thread::spawn(move || {
+                    let opened = Instant::now();
+                    while opened.elapsed() < Duration::from_secs(30) {
+                        if prints && tx.send(read_at("tick\n", Instant::now())).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    drop(tx);
+                });
+                let started = Instant::now();
+                let exit = session.wait_for_exit_and_close("power-off", timeout, port_close_wait);
+                assert!(started.elapsed() >= LONG);
+                assert!(!port.is_finished(), "ended only when the port closed");
+                assert!(exit.expect("QEMU exited in time").success());
+            }
+        }
+    }
+
+    /// The time for the port to close is over while output the reader had read by then is still
+    /// queued: all of it is taken and checked, however much.
+    #[test]
+    fn everything_read_before_the_port_wait_ends_is_checked() {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+        let mut child = ReapOnDrop(helper_child());
+        child.0.wait().expect("helper exit");
+        let (tx, mut session, _guest) = session(child, Instant::now() + HOUR);
+        let now = Instant::now();
+        // The exit is seen after the first pass, which these two reads fill. Checking the next one
+        // takes far longer than the timeout, so what follows is left for the end of the wait.
+        let long = "x\n".repeat(6 * 1024 * 1024);
+        for text in ["[PWR ] off\n", &"x".repeat(MAX_RECEIVE_BYTES), &long] {
+            tx.send(read_at(text, now)).unwrap();
+        }
+        for _ in 0..3 {
+            tx.send(read_at(&"x".repeat(MAX_RECEIVE_BYTES), now))
+                .unwrap();
+        }
+        tx.send(read_at("\n[X] FAIL boom\n", now)).unwrap();
+        let exit = session.wait_for_exit_and_close("power-off", TIMEOUT, Duration::ZERO);
+        let error = exit.unwrap_err().to_string();
+        assert!(error.contains("[X] FAIL boom"), "{error}");
+        drop(tx);
+    }
+
+    #[test]
+    fn a_guest_that_keeps_printing_still_times_out() {
+        let (tx, mut session, _guest) = session(running_child(), Instant::now() + HOUR);
+        keep_printing(tx);
+        let timeout = Duration::from_millis(200);
+        let polled = session.poll("never", timeout, &mut wants("never")).unwrap();
+        assert!(polled.is_err());
+        let error = session.wait_for_exit("power-off", timeout).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("timed out in \"power-off\""), "{error}");
+        assert!(error.contains("still running"), "{error}");
+    }
+
+    /// QEMU's exit counts only if it is seen before the timeout, and a failure in what it
+    /// printed last fails the lane.
+    #[test]
+    fn an_exit_counts_only_when_seen_in_time_and_with_no_failure_printed() {
+        let exited = || {
+            let mut child = ReapOnDrop(helper_child());
+            child.0.wait().expect("helper exit");
+            child
+        };
+        let (tx, mut in_time, _guest) = session(exited(), Instant::now() + HOUR);
+        drop(tx);
+        assert!(in_time.wait_for_exit("power-off", HOUR).unwrap().success());
+        let (_tx, mut late, _guest) = session(exited(), Instant::now() + HOUR);
+        let error = late.wait_for_exit("power-off", Duration::ZERO).unwrap_err();
+        assert!(error.to_string().contains("only after it"), "{error}");
+        let (tx, mut failed, _guest) = session(exited(), Instant::now() + HOUR);
+        tx.send(read_at("[X] FAIL boom\n", Instant::now())).unwrap();
+        drop(tx);
+        let error = failed.wait_for_exit("power-off", HOUR).unwrap_err();
+        assert!(error.to_string().contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// QEMU's exit can be seen before the reader has handed over what it printed last: that
+    /// output is still taken, up to the port closing.
+    #[test]
+    fn output_the_reader_hands_over_after_the_exit_is_still_taken() {
+        let mut child = ReapOnDrop(helper_child());
+        child.0.wait().expect("helper exit");
+        let (tx, mut session, _guest) = session(child, Instant::now() + HOUR);
+        let reader = thread::spawn(move || {
+            for text in ["[PWR ] off", " slp_typ=0/0\n"] {
+                // Longer than one pass waits, so the exit is seen first.
+                thread::sleep(Duration::from_millis(200));
+                tx.send(read_at(text, Instant::now())).unwrap();
+            }
+        });
+        session
+            .wait_for_exit("power-off", HOUR)
+            .expect("QEMU exited in time");
+        reader.join().expect("reader");
+        assert_eq!(session.transcript(), "[PWR ] off slp_typ=0/0\n");
     }
 
     /// #421: the lane prints where a hung guest's CPU is, its stack pointer and CR2.
