@@ -1,19 +1,19 @@
-//! A pre-existing scheduling case found during #718 (not fixed here; to be filed): under a
-//! steady stream of client requests (no idle step), `after_completion` gives every
-//! `HOUSEKEEPING_EVERY`-th step to queued session ends before housekeeping. Ends that keep
-//! failing stay queued, and each new end the kernel delivers is queued behind them. When at
-//! least `ENDS_PER_STEP` (4) ends keep failing and one new end arrives per
-//! `HOUSEKEEPING_EVERY` requests, the new end makes the step "progress" and housekeeping never
-//! runs, so retirement is starved for as long as the stream lasts.
+//! A scheduling case found during #718 and fixed by #729: under a steady stream of client
+//! requests (no idle step), `after_completion` gave every `HOUSEKEEPING_EVERY`-th step to queued
+//! session ends before housekeeping. Ends that keep failing stay queued, and each new end the
+//! kernel delivers is queued behind them. When at least `ENDS_PER_STEP` (4) ends kept failing and
+//! one new end arrived per `HOUSEKEEPING_EVERY` requests, the new end made the step "progress"
+//! and housekeeping never ran, so retirement was starved for as long as the stream lasted.
 //!
 //! The failing ends are made with the coordinator's test fault
 //! `abandonment_always_refused_for_space` (every abandonment commit refused for space, as on a
 //! volume below twice the commit floor, #717): four sessions hold a temporary each and end.
 //! Retirement batches are not affected by that fault, so housekeeping could run.
 //!
-//! This test pins today's behaviour so a fix has to change it: with the stream of new ends,
-//! nothing is retired; without it (the control), the same requests retire the backlog. It uses
-//! only API that existed before #718, so it runs unchanged on `origin/main`.
+//! Since #729 the two sides take the steps in turn: with the stream of new ends the same
+//! requests retire the whole backlog, as they do without it (the control), and the stuck ends
+//! complete once the fault is lifted. The scheduling itself is tested in
+//! `slatefs_service_fair_maintenance.rs`.
 
 mod outcome_backlog;
 
@@ -140,16 +140,33 @@ fn stream(requests: u64, new_ends: bool) -> (usize, Service) {
 const REQUESTS: u64 = 2 * 32 * HOUSEKEEPING_EVERY;
 
 #[test]
-fn failing_ends_and_a_stream_of_new_ends_starve_retirement_under_requests() {
-    let (left, service) = stream(REQUESTS, true);
+fn failing_ends_and_a_stream_of_new_ends_do_not_starve_retirement_under_requests() {
+    let (left, mut service) = stream(REQUESTS, true);
     eprintln!(
         "with new ends: {left} records still to retire after {REQUESTS} requests; housekeeping \
          runs {}; ends queued {}",
         service.stats().housekeeping_runs,
         service.ended_sessions().1
     );
-    assert_eq!(left, 2 * MAX_SESSIONS, "retirement is starved today");
-    assert_eq!(service.stats().housekeeping_runs, 0);
+    assert_eq!(left, 0, "retirement is starved");
+    assert_eq!(service.ended_sessions(), (0, ENDS_PER_STEP));
+    // The fault lifted, the next tick lets the stuck ends complete.
+    service.take_acknowledgeable();
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults::default());
+    service.timer_tick();
+    while service.idle() {}
+    let mut done: Vec<u64> = service
+        .take_acknowledgeable()
+        .iter()
+        .map(|end| end.session)
+        .collect();
+    done.sort_unstable();
+    let stuck: Vec<u64> = (101..101 + ENDS_PER_STEP as u64).collect();
+    assert_eq!(done, stuck);
+    assert_eq!(service.ended_sessions(), (0, 0));
 }
 
 #[test]

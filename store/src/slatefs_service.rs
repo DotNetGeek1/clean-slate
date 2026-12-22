@@ -72,17 +72,50 @@
 //! on its own; only the client's identical re-send can, and only if it was not recorded.
 //!
 //! **Sessions end** ([`SlateService::session_ended`]) when the kernel says so (#710): the end
-//! is queued and presented a few per step; the coordinator abandons the session's temporaries
-//! and retires its record, and the session is refused meanwhile. The end is offered for
-//! acknowledgement to the kernel ([`SlateService::take_acknowledgeable`]) only once both are
+//! is queued and presented at once, by itself; if it cannot complete then, it stays queued and
+//! the scheduled steps below present it, a few per step. The coordinator abandons the session's
+//! temporaries and retires its record, and the session is refused meanwhile. The end is offered
+//! for acknowledgement to the kernel ([`SlateService::take_acknowledgeable`]) only once both are
 //! durable; then the service forgets the session. After a reopen, every end still waiting for
 //! retirement is presented again.
 //!
-//! **Housekeeping** ([`SlateService::idle`], [`SlateService::after_completion`]): one
-//! `run_once` per idle call while `housekeeping_pending()` and neither `housekeeping_blocked()`
-//! nor `housekeeping_failed()`; while either is set, only after a client commit or a timer
-//! tick, once; and under sustained requests one step every [`HOUSEKEEPING_EVERY`] completions.
-//! It never loops on its own.
+//! **Scheduled maintenance** ([`SlateService::idle`], [`SlateService::after_completion`]; owner
+//! decision 2026-12-22, #729): one step per idle call, and under sustained requests one step
+//! every [`HOUSEKEEPING_EVERY`] completions. A step is either up to [`ENDS_PER_STEP`] queued
+//! session ends or one housekeeping `run_once`. It never loops on its own.
+//!
+//! - *Runnable.* Housekeeping is runnable when [`housekeeping_may_run`] says so: while
+//!   `housekeeping_pending()` and neither `housekeeping_blocked()` nor `housekeeping_failed()`;
+//!   while either is set, once after a client commit or a timer tick, which arm one try (in an
+//!   idle step or under requests alike). Only a housekeeping step uses an armed try up: an ends
+//!   step taken first leaves it armed, and any number of commits and ticks arm one. That step is
+//!   a real try even while housekeeping is suspended
+//!   ([`Coordinator::retry_suspended_housekeeping`]); a try that fails leaves housekeeping
+//!   waiting for the next commit or tick. Armed or not, housekeeping keeps to its turn, so tries
+//!   that keep failing cost the ends every other step at most.
+//!   Session ends are runnable when at least one queued end is eligible: not presented yet,
+//!   refused for something other than space, refused for space with more room now than then
+//!   (next item), or re-armed by a timer tick.
+//! - *Turns.* `idle` and `after_completion` share one turn. When both sides are runnable the
+//!   side that did not take the last scheduled step takes this one, so neither takes two in a
+//!   row; when one is runnable it takes every step, and the other is owed one step, not
+//!   more, once it becomes runnable. The presentation of an end on delivery is not a
+//!   scheduled step and leaves the turn alone.
+//! - *Ends refused for space.* Such an end waits, remembering the room it was refused in:
+//!   F (the free pages), S = F + R (R the retired pages) and the commit floor, the values the
+//!   planner's space rules compare. It is eligible again when F, S or S - 2 x floor is
+//!   higher than remembered. The generation alone does not count, nor does R alone: a
+//!   reclaim can bring F no higher than S, and `end_session` publishes one itself when it can
+//!   help. Two things those values do not show can also let an end pass (the shape of the trees
+//!   its commit rewrites, and a reclaim the coordinator suppressed at that generation), so
+//!   each timer tick makes every waiting end eligible once: one round of them a tick. A
+//!   waiting end is passed over, so it never hides an eligible one behind it.
+//! - *Ends refused for anything else* (the transaction budget, a device error before
+//!   writing) go to the back of the queue and stay eligible, but do not by themselves keep
+//!   `idle` asking for another step. An unknown outcome reopens the volume, after which every
+//!   queued end is eligible; an idle step that reopened it asks for no further step, so a device
+//!   that keeps failing costs one reopened step per wake-up. A session with a request
+//!   outstanding cannot be met here: the service answers each request in one step.
 //!
 //! **Encrypted volumes** (#713): a volume with encrypted extents (incompatible bit 0) is
 //! refused on the read-only probe mount with [`Notice::UnservableFeatures`]: not served, nothing
@@ -154,7 +187,8 @@ pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
 /// The bound on what one session costs in the session tables: the coordinator's admitted
 /// sessions (16-byte ID, 24-byte state), its durable set (16) and its set of ended sessions
 /// awaiting retirement (16), sorted vectors; this module's holder binding (16), ended map
-/// (16), queued end (16) and acknowledgeable end (16), with ordered-map node overhead. Each
+/// (16), queued end (16), why that end was refused (40, only while it is, #729) and
+/// acknowledgeable end (16), with ordered-map node overhead. Each
 /// holds at most `MAX_SESSIONS` entries through this module, whose sessions are all of the
 /// current boot. It does not cover the reader table (#725, [`MAX_READER_SESSIONS`] entries of
 /// 16 bytes, measured at about 35 bytes each with node overhead): that table is covered by
@@ -165,7 +199,7 @@ pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
 /// earlier boots' sessions, which this module never makes, have their own `MAX_SESSIONS`.)
 /// The host measurement checks the per-session figure.
 pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
-/// Served requests between two housekeeping steps under sustained load
+/// Served requests between two scheduled maintenance steps under sustained load
 /// ([`SlateService::after_completion`]).
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
@@ -516,8 +550,8 @@ pub const fn boot_plan(handed_over: Option<u64>, volume_epoch: u64) -> BootPlan 
 
 // --- Housekeeping -------------------------------------------------------------------------
 
-/// Whether an idle call may run one housekeeping commit: work is pending, and housekeeping is
-/// neither blocked nor failed, or a client commit or a timer tick armed one more try.
+/// Whether a scheduled step may run one housekeeping commit: work is pending, and housekeeping
+/// is neither blocked nor failed, or a client commit or a timer tick armed one more try.
 pub const fn housekeeping_may_run(pending: bool, blocked: bool, failed: bool, armed: bool) -> bool {
     pending && (!(blocked || failed) || armed)
 }
@@ -785,12 +819,61 @@ pub struct ServiceStats {
     pub requests: u64,
     pub reads: u64,
     pub mutations: u64,
-    /// Idle housekeeping `run_once` calls.
+    /// Housekeeping `run_once` calls: the scheduled steps housekeeping took.
     pub housekeeping_runs: u64,
+    /// The scheduled steps queued session ends took (#729); an end presented on delivery is
+    /// not one.
+    pub end_steps: u64,
+    /// Session ends presented to the coordinator, on delivery and in scheduled steps (#729).
+    pub end_attempts: u64,
     pub sessions_ended: u64,
     /// Session ends dropped unacknowledged: the queue was full, or the volume was not serving
     /// or failed closed (the kernel redelivers them to the next instance, #710).
     pub ends_dropped: u64,
+}
+
+/// The two kinds of scheduled maintenance step (#729).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Ends,
+    Housekeeping,
+}
+
+/// What decides whether an abandonment refused for space can pass now (#729), read from the
+/// volume's allocator: the planner's space rules compare F and S with the commit floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Room {
+    /// F: the pages a commit can take.
+    free: u64,
+    /// S: F and the retired pages, which the next commit moves into F.
+    reclaimable: u64,
+    /// What the smallest next commit consumes.
+    floor: u64,
+}
+
+impl Room {
+    /// Whether this room is better than `refused` in any of the terms the planner's rules
+    /// compare: F (what a commit takes its pages from), S (rules 1 and 2), or S less twice the
+    /// floor (rule 3). S less one floor (rule 1) cannot rise unless one of the last two does.
+    fn improves_on(&self, refused: &Self) -> bool {
+        self.free > refused.free
+            || self.reclaimable > refused.reclaimable
+            || self
+                .reclaimable
+                .saturating_add(refused.floor.saturating_mul(2))
+                > refused
+                    .reclaimable
+                    .saturating_add(self.floor.saturating_mul(2))
+    }
+}
+
+/// Why a queued end that was presented is still queued (#729).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// Refused for space in this room: it waits for a better one or a timer tick.
+    NoRoom(Room),
+    /// Refused for something else: every ends step may present it again.
+    Other,
 }
 
 enum State<D> {
@@ -816,6 +899,10 @@ pub struct SlateService<D, R> {
     ended: BTreeMap<u64, u64>,
     /// Ends still to present, `(holder, session)`, at most `MAX_SESSIONS`.
     pending_ends: VecDeque<(u64, u64)>,
+    /// Why the queued ends that were presented are still queued, by session number (#729); one
+    /// not here is to be presented as soon as a step can: it is new, or a timer tick or a
+    /// reopen made it eligible again. Empty, and nothing allocated, while no end is refused.
+    refusals: BTreeMap<u64, Refusal>,
     /// Ends complete and not yet taken for acknowledgement.
     acknowledgeable: Vec<SessionEnd>,
     /// The writer table: the holder of each session number's first authorised request (a
@@ -828,9 +915,15 @@ pub struct SlateService<D, R> {
     /// mutation; at most [`MAX_READER_SESSIONS`]. Invariants: a session number is in at most
     /// one of `readers` and `holders`; no number here is admitted by the coordinator.
     readers: BTreeMap<u64, u64>,
-    /// One housekeeping try armed by a client commit or a timer tick.
+    /// One housekeeping try armed by a client commit or a timer tick; only a housekeeping step
+    /// clears it.
     armed: bool,
-    /// Requests served since the last housekeeping step.
+    /// The side that takes the next scheduled step if both are runnable: the one that did not
+    /// take the last (#729).
+    turn: Side,
+    /// Whether the volume was reopened since the current idle step began.
+    reopened: bool,
+    /// Requests served since the last step of `after_completion` or housekeeping.
     served_since_housekeeping: u64,
     /// At most one notice of each kind waits; repeats are counted per kind.
     notices: Vec<Notice>,
@@ -850,10 +943,13 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             boot_epoch: 0,
             ended: BTreeMap::new(),
             pending_ends: VecDeque::new(),
+            refusals: BTreeMap::new(),
             acknowledgeable: Vec::new(),
             holders: BTreeMap::new(),
             readers: BTreeMap::new(),
             armed: false,
+            turn: Side::Ends,
+            reopened: false,
             served_since_housekeeping: 0,
             notices: Vec::new(),
             dropped_notices: Vec::new(),
@@ -1136,14 +1232,19 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         V2_COMPLETION_BYTES + returned
     }
 
-    /// The kernel says session `session` of `holder` ended (#710): its end is queued and the
-    /// next step presents it ([`ENDS_PER_STEP`] at most per step). The coordinator abandons its
+    /// The kernel says session `session` of `holder` ended (#710): its end is queued and
+    /// presented at once, by itself; if it cannot complete now it stays queued for the
+    /// scheduled steps ([`ENDS_PER_STEP`] at most per step). The coordinator abandons its
     /// temporaries and later retires its record; the session is refused meanwhile, and once
     /// the record is retired the end is acknowledgeable ([`SlateService::take_acknowledgeable`])
     /// and the service forgets the session (the kernel's contract keeps it out from then on).
     /// A number the coordinator never admitted and holds no record for is acknowledgeable at
     /// once. Not serving, or failed closed, nothing can run: the end is dropped
     /// unacknowledged, for the kernel to redeliver to the next instance.
+    ///
+    /// This is not a scheduled maintenance step (#729): it presents no other end, spends no try
+    /// on one waiting for space (this one included, if it is delivered again), and leaves the
+    /// turn as it was.
     pub fn session_ended(&mut self, holder: u64, session: u64) {
         let failed_closed = match &self.state {
             State::Serving(coordinator) => coordinator.cleanup_error().is_some(),
@@ -1156,131 +1257,237 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(1);
             return;
         }
-        if !self
+        let at = match self
             .pending_ends
             .iter()
-            .any(|(_, queued)| *queued == session)
+            .position(|(_, queued)| *queued == session)
         {
-            self.pending_ends.push_back((holder, session));
+            Some(at) => at,
+            None => {
+                self.pending_ends.push_back((holder, session));
+                self.pending_ends.len() - 1
+            }
+        };
+        if self
+            .room()
+            .is_some_and(|room| self.is_eligible(session, &room))
+        {
+            self.present_end(at);
+            self.check_health();
         }
-        self.step_ends();
     }
 
-    /// A timer tick: arms one more housekeeping try while housekeeping is blocked or failed.
+    /// A timer tick: arms one more housekeeping try while housekeeping is blocked or failed,
+    /// and makes every end waiting for space eligible once (#729).
     pub fn timer_tick(&mut self) {
         self.armed = true;
+        self.refusals
+            .retain(|_, refusal| *refusal == Refusal::Other);
     }
 
-    /// One idle step, when no request waits: queued session ends, else at most one
-    /// housekeeping commit (see [`housekeeping_may_run`]). Returns whether another idle step
-    /// may do more now; the caller calls again only while it does, and otherwise waits for a
-    /// request, a session end or a timer tick. It never loops on its own.
+    /// One idle step, when no request waits: queued session ends or at most one housekeeping
+    /// commit, whichever is runnable, in turn when both are (#729, the module notes). Returns
+    /// whether another idle step may do more now; the caller calls again only while it does,
+    /// and otherwise waits for a request, a session end or a timer tick. It never loops on its
+    /// own.
     pub fn idle(&mut self) -> bool {
-        if !self.pending_ends.is_empty() && self.step_ends() {
-            return true;
-        }
-        let armed = core::mem::take(&mut self.armed);
-        self.housekeeping_step(armed)
+        self.reopened = false;
+        let more = match self.next_side() {
+            Some(Side::Ends) => {
+                let progressed = self.ends_step();
+                (progressed && self.ends_runnable()) || self.housekeeping_runnable()
+            }
+            // The step used the armed try up, so one that failed is not asked for again.
+            Some(Side::Housekeeping) => self.housekeeping_step() && self.housekeeping_runnable(),
+            None => false,
+        };
+        // Ends not tried since they became eligible: each try leaves one fewer. A step that
+        // reopened the volume asks for no other, whatever is left: were the device to fail
+        // every commit, the caller would otherwise never sleep.
+        (more || self.untried_ends()) && !self.reopened
     }
 
     /// Called after each completion has been handed back (slice 4: after
     /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
-    /// [`HOUSEKEEPING_EVERY`] served requests, one step of queued ends or one housekeeping
-    /// commit while housekeeping may run unarmed (not blocked, not failed). Under requests
-    /// that never let the queue empty, `idle` never runs; this keeps retirement and cleanup
-    /// moving. Returns whether it did a step.
+    /// [`HOUSEKEEPING_EVERY`] served requests, one scheduled step, chosen as in
+    /// [`SlateService::idle`] and on the same turn, housekeeping's armed try included. Under
+    /// requests that never let the queue empty, `idle` never runs; this keeps session ends,
+    /// retirement and cleanup moving, and lets housekeeping that was blocked or suspended go on
+    /// once it can. Returns whether a step was due (with nothing runnable it does nothing).
     pub fn after_completion(&mut self) -> bool {
         if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
             return false;
         }
         self.served_since_housekeeping = 0;
-        if !self.pending_ends.is_empty() && self.step_ends() {
-            return true;
+        match self.next_side() {
+            Some(Side::Ends) => {
+                self.ends_step();
+            }
+            Some(Side::Housekeeping) => {
+                self.housekeeping_step();
+            }
+            None => {}
         }
-        self.housekeeping_step(false);
         true
     }
 
-    /// At most one housekeeping `run_once`, if [`housekeeping_may_run`].
-    fn housekeeping_step(&mut self, armed: bool) -> bool {
+    /// Which side takes this scheduled step (#729): the runnable one, or with both runnable the
+    /// one whose turn it is. The turn passes to the other side as the step begins.
+    fn next_side(&self) -> Option<Side> {
+        match (self.ends_runnable(), self.housekeeping_runnable()) {
+            (true, true) => Some(self.turn),
+            (true, false) => Some(Side::Ends),
+            (false, true) => Some(Side::Housekeeping),
+            (false, false) => None,
+        }
+    }
+
+    /// The volume's room for an abandonment; `None` when no end can be presented (not serving,
+    /// or failed closed).
+    fn room(&self) -> Option<Room> {
+        match &self.state {
+            State::Serving(coordinator) if coordinator.cleanup_error().is_none() => {
+                Some(room_of(coordinator))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether an ends step may present the queued end of `session` with the volume in `room`.
+    fn is_eligible(&self, session: u64, room: &Room) -> bool {
+        match self.refusals.get(&session) {
+            None | Some(Refusal::Other) => true,
+            Some(Refusal::NoRoom(refused)) => room.improves_on(refused),
+        }
+    }
+
+    /// Whether an ends step has an end to present.
+    fn ends_runnable(&self) -> bool {
+        self.room().is_some_and(|room| {
+            self.pending_ends
+                .iter()
+                .any(|(_, session)| self.is_eligible(*session, &room))
+        })
+    }
+
+    /// Whether an eligible end has not been tried since it became so: any but those refused for
+    /// something other than space, which are always eligible.
+    fn untried_ends(&self) -> bool {
+        self.room().is_some_and(|room| {
+            self.pending_ends.iter().any(|(_, session)| {
+                self.refusals.get(session) != Some(&Refusal::Other)
+                    && self.is_eligible(*session, &room)
+            })
+        })
+    }
+
+    /// Whether [`housekeeping_may_run`] now.
+    fn housekeeping_runnable(&self) -> bool {
+        match &self.state {
+            State::Serving(coordinator) => housekeeping_may_run(
+                coordinator.housekeeping_pending(),
+                coordinator.housekeeping_blocked().is_some(),
+                coordinator.housekeeping_failed().is_some(),
+                self.armed,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Housekeeping's scheduled step: one `run_once`, which uses the armed try up. Returns
+    /// whether it ran.
+    fn housekeeping_step(&mut self) -> bool {
+        self.turn = Side::Ends;
+        let armed = core::mem::take(&mut self.armed);
         let State::Serving(coordinator) = &mut self.state else {
             return false;
         };
-        let may = housekeeping_may_run(
-            coordinator.housekeeping_pending(),
-            coordinator.housekeeping_blocked().is_some(),
-            coordinator.housekeeping_failed().is_some(),
-            armed,
-        );
-        if !may {
-            return false;
+        if armed {
+            coordinator.retry_suspended_housekeeping();
         }
         self.served_since_housekeeping = 0;
         self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
         let ran = coordinator.run_once().is_ok();
-        let more = ran
-            && housekeeping_may_run(
-                coordinator.housekeeping_pending(),
-                coordinator.housekeeping_blocked().is_some(),
-                coordinator.housekeeping_failed().is_some(),
-                false,
-            );
         self.check_health();
-        more && self.is_serving()
+        ran
     }
 
-    /// Presents at most [`ENDS_PER_STEP`] queued ends. An end that cannot run now goes to the
-    /// back of the queue and the step goes on with the next. Returns whether any end was
-    /// taken or dropped.
-    fn step_ends(&mut self) -> bool {
+    /// The ends' scheduled step: presents at most [`ENDS_PER_STEP`] eligible ends, the queue's
+    /// first ones, passing over those that wait for space. Returns whether any completed or was
+    /// taken.
+    fn ends_step(&mut self) -> bool {
+        self.turn = Side::Housekeeping;
+        self.stats.end_steps = self.stats.end_steps.saturating_add(1);
         let mut progressed = false;
         for _ in 0..ENDS_PER_STEP {
-            let State::Serving(coordinator) = &mut self.state else {
-                self.drop_pending_ends();
-                return progressed;
-            };
-            if coordinator.cleanup_error().is_some() {
-                self.drop_pending_ends();
-                return true;
-            }
-            let Some((holder, session)) = self.pending_ends.pop_front() else {
+            // Read again for each: every end taken, and every reclaim, moves it.
+            let Some(room) = self.room() else {
                 break;
             };
-            let id = SessionId::new(coordinator.boot_epoch(), session);
-            match coordinator.end_session(id) {
-                Ok(()) => {
-                    // Complete once the coordinator releases it (`release_ended`).
-                    self.ended.insert(session, holder);
-                    self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
-                    progressed = true;
-                }
-                // Never admitted here and holding no record (or, re-presented after a reopen,
-                // its record already removed): nothing to end. A reader's end lands here and
-                // frees its reader slot; the binding goes from whichever table holds it.
-                Err(ObjectError::InvalidName) => {
-                    self.ended.remove(&session);
-                    self.holders.remove(&session);
-                    self.readers.remove(&session);
-                    self.acknowledgeable.push(SessionEnd { holder, session });
-                    progressed = true;
-                }
-                Err(_) => {
-                    self.pending_ends.push_back((holder, session));
-                    let poisoned = coordinator.is_poisoned();
-                    if poisoned {
-                        self.check_health();
-                    }
-                }
-            }
+            let Some(at) = self
+                .pending_ends
+                .iter()
+                .position(|(_, session)| self.is_eligible(*session, &room))
+            else {
+                break;
+            };
+            progressed |= self.present_end(at);
         }
         self.check_health();
         progressed
+    }
+
+    /// Presents the queued end at `at` to the coordinator. One that cannot run now goes to the
+    /// back of the queue. Returns whether it was taken.
+    fn present_end(&mut self, at: usize) -> bool {
+        let State::Serving(coordinator) = &mut self.state else {
+            return false;
+        };
+        let Some((holder, session)) = self.pending_ends.remove(at) else {
+            return false;
+        };
+        self.refusals.remove(&session);
+        self.stats.end_attempts = self.stats.end_attempts.saturating_add(1);
+        let id = SessionId::new(coordinator.boot_epoch(), session);
+        match coordinator.end_session(id) {
+            Ok(()) => {
+                // Complete once the coordinator releases it (`release_ended`).
+                self.ended.insert(session, holder);
+                self.stats.sessions_ended = self.stats.sessions_ended.saturating_add(1);
+                true
+            }
+            // Never admitted here and holding no record (or, re-presented after a reopen,
+            // its record already removed): nothing to end. A reader's end lands here and
+            // frees its reader slot; the binding goes from whichever table holds it.
+            Err(ObjectError::InvalidName) => {
+                self.ended.remove(&session);
+                self.holders.remove(&session);
+                self.readers.remove(&session);
+                self.acknowledgeable.push(SessionEnd { holder, session });
+                true
+            }
+            Err(error) => {
+                let refusal = match error {
+                    // The room as the refusal left it: `end_session` may have published a
+                    // reclaim first.
+                    ObjectError::NoSpace => Refusal::NoRoom(room_of(coordinator)),
+                    _ => Refusal::Other,
+                };
+                self.pending_ends.push_back((holder, session));
+                self.refusals.insert(session, refusal);
+                if coordinator.is_poisoned() {
+                    self.check_health();
+                }
+                false
+            }
+        }
     }
 
     fn drop_pending_ends(&mut self) {
         let dropped = self.pending_ends.len() as u64;
         self.stats.ends_dropped = self.stats.ends_dropped.saturating_add(dropped);
         self.pending_ends.clear();
+        self.refusals.clear();
     }
 
     /// Reports a fail-closed cleanup or suspended housekeeping once, and reopens after a
@@ -1298,6 +1505,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 self.cleanup_reported = true;
                 self.notice(Notice::CleanupFailedClosed(error));
             }
+            // Nothing can be ended any more.
+            self.drop_pending_ends();
         }
         match failed {
             Some(error) if !self.suspension_reported => {
@@ -1326,13 +1535,16 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// coordinator's operations are gone and the service runs none of them again; a client's
     /// identical re-send is what finds out (its recorded outcome, or one run if it was not
     /// durable). The resumed coordinator has forgotten which sessions ended, so every ended
-    /// session still waiting for retirement is presented again; holder bindings stay, in both
+    /// session still waiting for retirement is presented again, and every end still queued is
+    /// eligible at once (#729: what it was refused for was the old coordinator's state); the
+    /// turn stays as it was. Holder bindings stay, in both
     /// the writer and the reader table (kernel session numbers do not change when the
     /// coordinator reopens).
     fn reopen(&mut self) {
         let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
             return;
         };
+        self.reopened = true;
         let (volume, names) = coordinator.into_parts();
         let volume = match volume.reopen() {
             Ok(volume) => volume,
@@ -1347,6 +1559,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             Ok(coordinator) => {
                 self.notice(Notice::Reopened);
                 // Copied, not taken: the sessions stay refused until their ends complete again.
+                self.refusals.clear();
                 for (session, holder) in self.ended.clone() {
                     if !self
                         .pending_ends
@@ -1503,6 +1716,17 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         };
         self.check_health();
         result
+    }
+}
+
+/// The volume's room now (#729).
+fn room_of<D: BlockDevice>(coordinator: &Coordinator<D, ServiceNames>) -> Room {
+    let allocator = coordinator.volume().allocator();
+    let counters = allocator.counters();
+    Room {
+        free: counters.free,
+        reclaimable: counters.free.saturating_add(counters.retired),
+        floor: allocator.commit_floor(),
     }
 }
 
@@ -1917,5 +2141,65 @@ mod tests {
         assert_eq!(budget.remainder + budget.transaction_working, 2_194_840);
         // The headroom floor fits in what no named line claims.
         assert!(HEADROOM_FLOOR_BYTES <= budget.remainder);
+    }
+
+    /// Each of the three terms makes a room better on its own (#729): F, S, and S less twice
+    /// the floor; and nothing else does.
+    #[test]
+    fn a_room_improves_by_any_one_term_and_by_nothing_else() {
+        const REFUSED: Room = Room {
+            free: 100,
+            reclaimable: 200,
+            floor: 30,
+        };
+        let spare = |room: &Room| room.reclaimable as i64 - 2 * room.floor as i64;
+        for (label, free, reclaimable, floor, terms) in [
+            (
+                "F alone: retired pages became free",
+                101,
+                200,
+                30,
+                [true, false, false],
+            ),
+            (
+                "S alone: the floor rose with it",
+                100,
+                202,
+                31,
+                [false, true, false],
+            ),
+            (
+                "S less two floors alone: the floor fell",
+                100,
+                200,
+                29,
+                [false, false, true],
+            ),
+            ("the same with S lower", 100, 199, 29, [false, false, true]),
+            ("unchanged", 100, 200, 30, [false, false, false]),
+            ("the floor rose", 100, 200, 31, [false, false, false]),
+            ("F fell", 99, 200, 30, [false, false, false]),
+            (
+                "S fell with twice the floor",
+                100,
+                198,
+                29,
+                [false, false, false],
+            ),
+            ("all worse", 99, 199, 31, [false, false, false]),
+        ] {
+            let now = Room {
+                free,
+                reclaimable,
+                floor,
+            };
+            let better = [
+                now.free > REFUSED.free,
+                now.reclaimable > REFUSED.reclaimable,
+                spare(&now) > spare(&REFUSED),
+            ];
+            assert_eq!(better, terms, "{label}: the row itself");
+            assert_eq!(now.improves_on(&REFUSED), terms.contains(&true), "{label}");
+        }
     }
 }
