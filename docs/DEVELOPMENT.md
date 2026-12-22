@@ -1100,8 +1100,8 @@ Representative tests:
 The VM should shut down automatically with a machine-readable pass/fail result.
 
 In every loop that waits for a guest, a lane's deadline bounds QEMU, not the loop (#720, #733).
-One rule applies before and after the deadline: serial output read before
-it is matched, even when the loop gets to it later, and output read at or after it is not. So
+One rule applies before and after the deadline: only serial output read before it can complete what
+is awaited, even when the loop gets to it later. Output read at or after it never does. So
 an awaited marker that arrived in time is never reported as a timeout, and a guest that keeps
 printing still times out. The reader thread stamps each read, so the loop compares that and not
 its own clock. The loops, and what each does past the deadline besides draining what is already
@@ -1124,6 +1124,11 @@ complete for a while (1 s or 3 s), and became so in time, may finish that while 
 what the guest prints then can only fail it, and is looked at before the step counts even when the
 host stalled until that while was over.
 
+The rule is not symmetric: output that came too late to complete a step can still break it. When a
+step or a wait is complete and its time is up, what the two `converse` loops and `Session` then take
+in behind it counts against it: the lane fails if the check does not hold with that output too, in
+`test-system` and `Session` as a timeout of that step.
+
 In those loops a complete guest failure line, a reboot the lane did not ask for, a line the lane
 forbids or a closed serial port fails the lane whenever the loop takes it in, on time or not. The
 port may close where QEMU's exit is what is awaited: in `Session::wait_for_exit`, and in
@@ -1132,15 +1137,19 @@ has ended, and expects both readers to end with it.)
 
 When the pass that decides a step or a wait finds its time up and nothing read in time left, the
 loop also takes what is queued behind that point before it types the next step or passes. None of
-it completes what was waited for, but it is checked and saved like the rest:
+it completes what was waited for. It is saved, checked for failure lines, reboots and forbidden
+text, and added to what the step or wait is judged on:
 
 - The two `converse` loops take up to 64 KiB more, and put it before the next step, which never
-  sees it.
-- `Session` takes up to 64 KiB read before the lane deadline, which later waits see unless the lane
-  has marked a new start (typing does), then up to 64 KiB read at or after it, which no later wait
-  sees and which is not in the transcript a lane checks as a whole.
+  sees it. `test-system` judges the step again at once, `test-system-shell` when it checks every
+  step's whole output at the end of the run.
+- `Session` takes up to 64 KiB read before the lane deadline, then up to 64 KiB read at or after it,
+  and judges the wait again at once. Later waits see both unless the lane has marked a new start
+  (typing does), but what was read at or after the lane deadline can only break them. The lane's own
+  checks of the transcript, outside a wait, see all of it.
 
-Each limit is checked after a read is added, so the last read (at most 4 KiB) can pass it. A pass
+Each limit is checked after a read is added, and the first read past the time is added before the
+count starts, so the first and the last read (at most 4 KiB each) can come on top of it. A pass
 that stopped at its own 64 KiB limit takes nothing behind it, even if the time is up: when it
 completes the step or the wait, the rest is left for the next one, as output of that one, and after
 the last one it is never read. The loops had this limit before #733 too.

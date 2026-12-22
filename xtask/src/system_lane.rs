@@ -1314,7 +1314,9 @@ fn drive(
 /// step ([`receive_until`]), however late the loop gets to it. A step that must stay complete for
 /// a while, and became so in time, may finish that while past its timeout; output it prints then
 /// can only fail it, and is always looked at before the step counts, even when the loop gets to
-/// it only after that while. Nothing is typed after `deadline`.
+/// it only after that while. Whatever is taken in behind a step that is complete once its time
+/// is up can still fail it too: the step is judged once more with it. Nothing is typed after
+/// `deadline`.
 fn converse(
     rx: &mpsc::Receiver<SerialRead>,
     writer: &mut impl Write,
@@ -1347,6 +1349,20 @@ fn converse(
             tail(transcript)
         )))
     };
+    // The check of the current step, or of the boot, on its output so far.
+    let judge = |segment: &[u8], states: &[State], counts_then: FixtureCounts| {
+        let segment = String::from_utf8_lossy(segment);
+        match states.last() {
+            None => check_boot_segment(&segment, boot.kind),
+            Some(state) => check_step(
+                &steps[states.len() - 1],
+                &segment,
+                counts_then,
+                counts(),
+                *state,
+            ),
+        }
+    };
     loop {
         let received = receive_until(
             rx,
@@ -1369,21 +1385,11 @@ fn converse(
                 (settle_until.is_some(), None)
             }
         };
-        let segment = String::from_utf8_lossy(&transcript[typed_at..]);
         let waiting = match states.len() {
             0 => "boot",
             done => steps[done - 1].name,
         };
-        let progress = match states.last() {
-            None => check_boot_segment(&segment, boot.kind),
-            Some(state) => check_step(
-                &steps[states.len() - 1],
-                &segment,
-                counts_then,
-                counts(),
-                *state,
-            ),
-        };
+        let progress = judge(&transcript[typed_at..], &states, counts_then);
         let refused = counts().http_refused;
         if refused != 0 {
             return fail(
@@ -1399,7 +1405,7 @@ fn converse(
         }
         let now = Instant::now();
         match progress {
-            Ok(next) => {
+            Ok(mut next) => {
                 let settle = match states.len().checked_sub(1) {
                     None => READER_POLLS_SETTLE,
                     Some(index) if steps[index].expect == Expect::Held => HOLD_SETTLE,
@@ -1421,8 +1427,9 @@ fn converse(
                 settle_until = None;
                 let mut note = "the lane deadline has passed";
                 if expired {
-                    // The step was decided without it, but it can still fail the lane. It is read
-                    // before the next step is typed, so it belongs before that one's output.
+                    // The step was complete without it, but it can still break the step or fail
+                    // the lane. It is read before the next step is typed, so it belongs before
+                    // that one's output.
                     let (received, printed) = after_deadline(rx, late, &mut transcript);
                     if let Some(gone) = port_gone(received, child)? {
                         return fail(&transcript, gone);
@@ -1430,6 +1437,15 @@ fn converse(
                     if let Some(bad) = checks.next_in(&transcript) {
                         return fail(&transcript, format!("{bad} after {waiting:?}"));
                     }
+                    next = match judge(&transcript[typed_at..], &states, counts_then) {
+                        Ok(next) => next,
+                        Err(reason) => {
+                            return fail(
+                                &transcript,
+                                format!("timed out in {waiting:?}: {reason}; {printed}"),
+                            )
+                        }
+                    };
                     echoed = transcript.len();
                     note = printed;
                 }
@@ -1727,6 +1743,62 @@ mod tests {
         });
     }
 
+    /// #733: output read after the timeout of a step that needs no settling, and already queued
+    /// when the loop gets to it, breaks the step if its check no longer holds with it. It does
+    /// not if it is harmless, and it never completes the step.
+    #[test]
+    fn output_read_after_a_completed_steps_timeout_can_break_that_step_only() {
+        const FAULT: [Step; 1] = [NATIVE_STEPS[8]];
+        assert_eq!(FAULT[0].expect, Expect::ConsoleFault);
+        let fault = console_fault();
+        let (most, last) = fault.split_at(fault.len() - 10);
+        let relaunched = "[SVC ] launch service=22016 pid=12 gen=3\n";
+        std::thread::scope(|scope| {
+            for (in_time, late, fails) in [
+                (&*fault, vec!["[KERN] quiet\n"], false),
+                (&fault, vec![relaunched], true),
+                (&fault, vec!["[KERN] quiet\n", relaunched], true),
+                (most, vec![last], true),
+            ] {
+                scope.spawn(move || {
+                    let boot_only = Boot {
+                        steps: &FAULT,
+                        transcript: "serial-broken-test.log",
+                        ..NATIVE_BOOT
+                    };
+                    let (tx, rx) = mpsc::channel();
+                    let now = Instant::now();
+                    let kernel_boot = format!("[BOOT] UEFI memory map acquired\n{}", boot());
+                    tx.send(read_at(&kernel_boot, now)).unwrap();
+                    let after_any_timeout = now + Duration::from_secs(3600);
+                    let reads = late.iter().map(|text| read_at(text, after_any_timeout));
+                    let answer = std::iter::once(read_at(in_time, now)).chain(reads);
+                    let result = converse(
+                        &rx,
+                        &mut Guest(tx, [answer.collect()].into()),
+                        &mut running_child(),
+                        &FixtureCounts::default,
+                        &boot_only,
+                        STEP_TIMEOUT,
+                        now + Duration::from_secs(600),
+                    );
+                    match result {
+                        Ok((transcript, states)) => {
+                            assert!(!fails, "{late:?}");
+                            assert_eq!(states.len(), 2);
+                            assert!(transcript.ends_with(late.concat().as_bytes()));
+                        }
+                        Err(error) => {
+                            assert!(fails, "{late:?}: {error}");
+                            let error = error.to_string();
+                            assert!(error.contains("timed out in \"console fault\""), "{error}");
+                        }
+                    }
+                });
+            }
+        });
+    }
+
     /// Init's give-up line split across two passes of the loop. A read as long as a pass may
     /// take ends the first.
     #[test]
@@ -1825,23 +1897,56 @@ mod tests {
     #[test]
     fn a_boot_broken_while_it_settles_during_a_host_stall_fails() {
         let launch = "[KERN] init launched pid=9 slot=0 declared-services=5\n";
-        for (late, fails) in [("[KERN] quiet\n", false), (launch, true)] {
+        let quiet = "[KERN] quiet\n";
+        // What is read at the deadline, and what is read once the while is over too.
+        for (late, last, fails) in [
+            (quiet, None, false),
+            (launch, None, true),
+            (quiet, Some(quiet), false),
+            (quiet, Some(launch), true),
+        ] {
             let now = Instant::now();
             let deadline = now + SHORT_TIMEOUT;
             // Fills the first pass.
             let filler = "x".repeat(MAX_RECEIVE_BYTES);
             let first = format!("[BOOT] UEFI memory map acquired\n{filler}\n{}", boot());
-            let reads = vec![read_at(&first, now), read_at(late, deadline)];
+            let mut reads = vec![read_at(&first, now), read_at(late, deadline)];
+            let after_settling = deadline + READER_POLLS_SETTLE * 2;
+            reads.extend(last.map(|last| read_at(last, after_settling)));
             let fixture = StallingCounts::default();
             // One call a pass, so this is in the second.
             fixture.stall_in.set(2);
             let result = converse_stalled(&[], reads, "", &fixture, deadline);
-            assert_eq!(result.is_err(), fails, "{late:?}");
+            assert_eq!(result.is_err(), fails, "{late:?} {last:?}");
             if let Err(error) = result {
                 let error = error.to_string();
                 assert!(error.contains("timed out in \"boot\""), "{error}");
             }
         }
+    }
+
+    /// A pass that ends at its byte limit reads nothing behind it. Past the deadline the error
+    /// still says why the next step was not typed.
+    #[test]
+    fn a_boot_that_fills_a_pass_past_the_deadline_is_reported_with_a_reason() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        let filler = "x".repeat(MAX_RECEIVE_BYTES);
+        let reads = vec![
+            read_at(&format!("{}\n{filler}\n", boot()), early),
+            read_at(&filler, early),
+        ];
+        let fixture = StallingCounts::default();
+        // One call a pass, so the boot has settled by the end of the second, which its read
+        // fills.
+        fixture.stall_in.set(2);
+        let error = converse_stalled(NATIVE_BOOT.steps, reads, "", &fixture, deadline)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("not typed yet; the lane deadline has passed; tail"),
+            "{error}"
+        );
     }
 
     /// The same for the reader that must stay held.

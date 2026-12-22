@@ -672,8 +672,9 @@ fn drive(
 
 /// [`drive`]'s loop, on the booted QEMU `child`: types each of [`STEPS`] to `writer` once the
 /// one before it is complete. Output read before the step's timeout or `deadline`, whichever is
-/// first, decides the step ([`receive_until`]), however late the loop gets to it. Nothing is
-/// typed after `deadline`.
+/// first, decides the step ([`receive_until`]), however late the loop gets to it. What is taken
+/// in behind a step completed so belongs to that step's segment, so [`validate`] judges the step
+/// again with it: it can still break the step. Nothing is typed after `deadline`.
 fn converse(
     rx: &mpsc::Receiver<SerialRead>,
     writer: &mut impl Write,
@@ -744,8 +745,9 @@ fn converse(
                 state = Some(next);
                 let mut note = "the lane deadline has passed";
                 if expired {
-                    // The step was decided without it, but it can still fail the lane. It is read
-                    // before the next step is typed, so it belongs before that one's output.
+                    // The step was complete without it, but it can still break the step
+                    // ([`validate`]) or fail the lane. It is read before the next step is typed,
+                    // so it belongs before that one's output.
                     let (received, printed) = after_deadline(rx, late, &mut transcript);
                     if let Some(gone) = port_gone(received, child)? {
                         return fail(&transcript, gone);
@@ -1233,6 +1235,52 @@ mod tests {
         let (result, _) = converse_late(STEPS.len() - 1, late_reads(&late));
         let (transcript, _) = result.expect("a correct guest");
         assert!(transcript.ends_with(late.concat().as_bytes()));
+    }
+
+    /// #733: output read after a completed step's timeout breaks the step if its check no longer
+    /// holds with it. The loop goes on, but the whole-run check judges each step on all that came
+    /// before the next was typed, the last step too. Output that came late cannot complete one.
+    #[test]
+    fn output_read_after_a_completed_steps_timeout_can_break_that_step() {
+        let validated = |after: usize, late: &[&str]| {
+            let (result, _) = converse_late(after, late_reads(late));
+            let (transcript, boundaries) = result.expect("every step completed");
+            let typed_at: Vec<usize> = boundaries[..STEPS.len()]
+                .iter()
+                .map(|(at, _)| *at)
+                .collect();
+            run(&split_at(&transcript, &typed_at))
+        };
+        let step = |name| STEPS.iter().position(|step| step.name == name).expect(name);
+        let typo = format!("\n{}{}", con(6, &["typofixed"]), prompt(6));
+        let relaunched = "\n[SVC ] launch service=21504 pid=9 gen=3\n";
+        let forged = format!("\n{FORGED_MARKER}\n");
+        for (name, late) in [
+            ("backspace", &*typo),
+            ("exit", relaunched),
+            ("forged marker", &forged),
+        ] {
+            let after = step(name);
+            for quiet in [&[][..], &["\n[KERN] quiet\n"]] {
+                validated(after, &[quiet, &["\n"]].concat()).expect("harmless output");
+                let reason = validated(after, &[quiet, &[late]].concat()).unwrap_err();
+                assert!(reason.contains(&format!("step {name:?}")), "{reason}");
+            }
+        }
+
+        // The boot, and nothing but late output to complete it with.
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let reads = vec![
+            (
+                "[BOOT] UEFI memory map acquired\n".to_owned(),
+                Instant::now(),
+            ),
+            (boot(), deadline),
+        ];
+        let (result, typed) = converse_with(reads, good_segments(), deadline);
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("timed out in \"boot\""), "{error}");
+        assert_eq!(typed, 0);
     }
 
     /// A forbidden text split across two passes of the loop. A read as long as a pass may take
