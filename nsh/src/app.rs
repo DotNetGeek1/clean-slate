@@ -53,7 +53,7 @@ use clean_slate_package::{GrantId, Package};
 use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::{Error, Syscalls};
 
-use crate::files::{describe, find, resolve};
+use crate::files::{describe, describe_remove, find, resolve};
 use crate::shell::{Command, Context, Status, STATUS_USAGE};
 
 pub static APP: &[Command] = &[Command {
@@ -882,13 +882,14 @@ fn remove<S: Syscalls>(
     }
     // The record first: once it is gone the app is not installed.
     if record.is_some() {
-        apps.remove(sys, record_name.as_bytes()).map_err(describe)?;
+        apps.remove(sys, record_name.as_bytes())
+            .map_err(describe_remove)?;
     }
     if package.is_some() {
         apps.remove(sys, package_name.as_bytes()).map_err(|error| {
             format!(
                 "{name} is no longer installed, but its package is left: {}",
-                describe(error)
+                describe_remove(error)
             )
         })?;
     }

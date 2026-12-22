@@ -118,6 +118,19 @@ pub fn describe(error: Error) -> String {
     }
 }
 
+/// What a failed remove of a file means. `ENOSPC` is always definite here (#723): a remove is
+/// one storage request, and the store answers "no space" only for a request it refused whole.
+/// A busy queue is `WouldBlock`, and a commit that failed after the remove was staged is `EIO`,
+/// so neither says that the file was kept.
+pub(crate) fn describe_remove(error: Error) -> String {
+    match error {
+        Error::Failed(STATUS_ENOSPC) => {
+            "Not enough free space to complete deletion. The file has been kept.".to_string()
+        }
+        other => describe(other),
+    }
+}
+
 /// `name` as a file name, or why it is not one.
 fn check_name(name: &str) -> Result<(), String> {
     match validate_folder_name(name.as_bytes()) {
@@ -400,7 +413,7 @@ fn rm(cx: &mut Context<'_>, args: &[String]) -> Status {
         open(cx, folder, name)?;
         folder
             .remove(&mut cx.sys(), name.as_bytes())
-            .map_err(describe)
+            .map_err(describe_remove)
     })
 }
 

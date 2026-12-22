@@ -389,6 +389,98 @@ fn deleting_the_open_file_asks_first() {
     assert!(app.prompt().is_none());
 }
 
+/// #723: a delete the store refused for space says so and that the file was kept: it stays
+/// listed and open with its text, and deleting it later works. Any other failure keeps its own
+/// words and claims nothing about the file.
+#[test]
+fn a_delete_refused_for_space_says_the_file_has_been_kept_and_keeps_it_listed() {
+    let mut store = MemStore::with(&[("notes", b"n"), ("todo", b"t")]);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    type_into(&mut app, "+");
+    for (error, status, notice) in [
+        (
+            Error::Failed(STATUS_ENOSPC),
+            "out-of-space",
+            "Not enough free space to complete deletion. The file has been kept.",
+        ),
+        (
+            Error::Failed(STATUS_EIO),
+            "io-failed",
+            "Not deleted: storage could not read or write",
+        ),
+        (
+            Error::WouldBlock,
+            "would-block",
+            "Not deleted: storage is busy; try again",
+        ),
+    ] {
+        lines(&mut app);
+        store.fail_next(Op::Delete, error);
+        app.click(Button::Delete, &mut store);
+        app.answer(0, &mut store);
+        let shown = app.notice().expect("notice");
+        assert_eq!((shown.tone, shown.text.as_str()), (Tone::Error, notice));
+        let out = lines(&mut app);
+        let line = format!("[DOC ] error op=delete status={status}\n");
+        assert!(has_line(&out, &line), "{out:?}");
+        assert_eq!(names(&app), ["notes", "todo"]);
+        assert_eq!(open_name(&app).as_deref(), Some("notes"));
+        assert_eq!(app.editor().text(), "n+");
+        assert_eq!(store.get("notes"), Some(&b"n"[..]));
+    }
+    app.click(Button::Delete, &mut store);
+    app.answer(0, &mut store);
+    assert_eq!(names(&app), ["todo"]);
+}
+
+/// #723: the whole sentence is painted: its last glyph is on the status line, which shows it in
+/// place of the cursor's position. A short notice leaves the position where it is.
+#[test]
+fn the_kept_file_notice_is_not_cut() {
+    let mut store = MemStore::with(&[("notes", b"n")]);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    store.fail_next(Op::Delete, Error::Failed(STATUS_ENOSPC));
+    app.ask_delete();
+    app.answer(0, &mut store);
+    let theme = crate::app::THEME;
+    let style = theme.type_scale.caption;
+    let width = clean_slate_ui::text::measure(theme, style, crate::store::DELETE_NO_SPACE).width;
+    let bar = render::status_rect();
+    // Two pads of 8 on each side.
+    assert!(width <= bar.width - 4 * 8, "{width} px in {}", bar.width);
+    // The columns of the status line that hold anything but its background, from `from` on.
+    let inked = |app: &App, from: i32| {
+        let mut frame = Frame::new();
+        let layout = frame.layout;
+        render::paint(&mut Canvas::new(&mut frame.bytes, layout).unwrap(), app);
+        let ground = frame.rgb(Point {
+            x: bar.x + 2,
+            y: bar.y + 12,
+        });
+        (from..bar.right())
+            .filter(|&x| {
+                (bar.y + 1..bar.y + bar.height as i32).any(|y| frame.rgb(Point { x, y }) != ground)
+            })
+            .collect::<Vec<_>>()
+    };
+    let end = bar.x + 16 + width as i32;
+    let columns = inked(&app, end - 8);
+    assert!(!columns.is_empty(), "the sentence is cut");
+    assert!(
+        columns.iter().all(|&x| x < end),
+        "the position is painted too"
+    );
+    store.fail_next(Op::Delete, Error::WouldBlock);
+    app.ask_delete();
+    app.answer(0, &mut store);
+    assert!(
+        inked(&app, end).len() > 1,
+        "no position beside a short notice"
+    );
+}
+
 #[test]
 fn closing_a_dirty_window_asks_and_a_clean_one_closes() {
     let mut store = MemStore::with(&[("notes", b"n")]);

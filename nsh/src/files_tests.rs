@@ -4,10 +4,13 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
-use clean_slate_native_abi::status::STATUS_ENOSPC;
+use clean_slate_native_abi::object::{
+    OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+};
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EIO, STATUS_ENOSPC};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Folder;
-use clean_slate_runtime::Error;
+use clean_slate_runtime::{Error, Syscalls};
 
 use crate::files::describe;
 use crate::parse::{parse, ErrorKind, SyntaxError};
@@ -414,4 +417,81 @@ fn folder_paths_that_name_no_file_are_refused() {
         ("nsh: mv: Documents: Documents is a folder\n".to_string(), 1)
     );
     assert_eq!(home.run("ls"), ok(DOCS));
+}
+
+/// The fake kernel, with the poll of the `nth` object request submitted (from 1) failing with
+/// `status`. The store refuses that request whole, or (`staged`) carries it out first, as when
+/// only its commit's outcome is not known.
+pub(crate) struct FailedRequest<'a> {
+    pub sys: &'a mut FakeKernel,
+    pub nth: usize,
+    pub status: u64,
+    pub staged: bool,
+}
+
+impl Syscalls for FailedRequest<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        /// The id of a request the fake kernel never saw.
+        const FAILED: u64 = 0x7230_0000;
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+            self.nth = self.nth.wrapping_sub(1);
+            if self.nth == 0 {
+                if self.staged {
+                    let request = self.sys.syscall(nr, args);
+                    let poll = [OBJECT_SUBOP_POLL, request, 0, 0, u64::MAX, 0];
+                    assert_eq!(self.sys.syscall(nr, poll), 0);
+                }
+                return FAILED;
+            }
+        }
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_POLL && args[1] == FAILED {
+            return self.status;
+        }
+        self.sys.syscall(nr, args)
+    }
+}
+
+/// #723: `rm` refused for space says so and that the file was kept, which it was; the names
+/// after it are still removed. A failure whose outcome is not known, and a busy queue, keep
+/// their own words and claim nothing about the file.
+#[test]
+fn rm_refused_for_space_says_the_file_has_been_kept() {
+    let run = |home: &mut Home, line: &str, status: u64, staged: bool| {
+        let mut out = Vec::new();
+        let mut failing = FailedRequest {
+            sys: &mut home.sys,
+            // The path and the file are looked up, then the file is removed.
+            nth: 3,
+            status,
+            staged,
+        };
+        let code = home.shell.run_line(line, &mut failing, &mut out);
+        (String::from_utf8(out).unwrap(), code)
+    };
+    let mut home = Home::new();
+    home.out("echo keep > a");
+    assert_eq!(
+        run(&mut home, "rm a", STATUS_ENOSPC, false),
+        (
+            "nsh: rm: a: Not enough free space to complete deletion. The file has been kept.\n"
+                .to_string(),
+            1
+        )
+    );
+    home.reboot();
+    assert_eq!(home.run("cat a"), ok("keep\n"));
+    assert_eq!(home.run("rm a"), ok(""));
+
+    home.out("echo gone > a");
+    assert_eq!(
+        run(&mut home, "rm a", STATUS_EIO, true),
+        ("nsh: rm: a: storage I/O error\n".to_string(), 1)
+    );
+    assert_eq!(home.run("ls"), ok(DOCS));
+
+    home.out("echo keep > a");
+    assert_eq!(
+        run(&mut home, "rm a", STATUS_EAGAIN, false),
+        ("nsh: rm: a: storage is busy\n".to_string(), 1)
+    );
 }

@@ -1052,3 +1052,41 @@ fn install_records_the_memory_it_showed_and_refuses_more_than_the_caps() {
         "{out}"
     );
 }
+
+/// #723: `app remove` refused for space says what was kept: at the install record, the app is
+/// still installed; at the package, only the package is left, and removing again clears it.
+#[test]
+fn app_remove_refused_for_space_says_the_file_has_been_kept() {
+    let kept = "Not enough free space to complete deletion. The file has been kept.\n";
+    let mut machine = Machine::new();
+    machine.install("greeter");
+    let refused = |machine: &mut Machine, nth: usize| {
+        let mut out = Vec::new();
+        let mut failing = crate::files_tests::FailedRequest {
+            sys: &mut machine.sys,
+            nth,
+            status: clean_slate_native_abi::status::STATUS_ENOSPC,
+            staged: false,
+        };
+        let status = machine
+            .shell
+            .run_line("app remove greeter", &mut failing, &mut out);
+        (String::from_utf8(out).unwrap(), status)
+    };
+    // Requests: 1 and 2 look up the record and the package, 3 and 4 remove them.
+    let (out, status) = refused(&mut machine, 3);
+    assert_eq!((out, status), (format!("nsh: app: {kept}"), 1));
+    machine.record("greeter");
+    let (out, status) = refused(&mut machine, 4);
+    assert_eq!(
+        (out, status),
+        (
+            format!("nsh: app: greeter is no longer installed, but its package is left: {kept}"),
+            1
+        )
+    );
+    assert_eq!(
+        machine.run("app remove greeter"),
+        ("removed greeter\n".to_string(), 0)
+    );
+}

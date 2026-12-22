@@ -44,7 +44,8 @@ use clean_slate_ui::CLEAN_SLATE_DARK;
 use crate::document::{self, Loaded, ReadOnly};
 use crate::render;
 use crate::store::{
-    describe, describe_picked, list, status_name, FileInfo, Name, Store, SAVE_UNCONFIRMED,
+    describe, describe_picked, list, status_name, FileInfo, Name, Store, DELETE_NO_SPACE,
+    SAVE_UNCONFIRMED,
 };
 
 /// What Save says for a file opened from elsewhere (#460).
@@ -616,6 +617,13 @@ impl App {
                 self.close_file();
                 self.set_notice(Tone::Info, format!("Deleted {}", name.display()));
                 self.refresh(store);
+            }
+            // #723: refused for space, and the store kept the file: say both.
+            Err(error @ Error::Failed(STATUS_ENOSPC))
+                if store.delete_refused_for_space_keeps_the_file() =>
+            {
+                self.fail("delete", "Not deleted", error);
+                self.set_notice(Tone::Error, DELETE_NO_SPACE.to_string());
             }
             Err(error) => self.fail("delete", "Not deleted", error),
         }

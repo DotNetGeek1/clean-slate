@@ -250,6 +250,10 @@ impl Store for MemStore {
         Ok(())
     }
 
+    fn delete_refused_for_space_keeps_the_file(&self) -> bool {
+        true
+    }
+
     fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {
         let bytes = &self.verified(file)?.bytes;
         let n = bytes.len().min(out.len());
