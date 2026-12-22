@@ -742,7 +742,8 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 /// Pages kept for session abandonment (#717) per abandonment commit, on volumes of 64 MiB
 /// and up (smaller ones keep less, below): a client group commit
 /// that lowers S = free + retired may not leave S below twice the live commit floor plus
-/// [`abandonment_reserve`] of the coordinator's temporary limit. Abandonment, retirement,
+/// [`abandonment_reserve`] of the coordinator's temporary limit, and on those volumes only a
+/// group of one delete may go that low (#723, [`DELETE_ONLY_PAGES`]). Abandonment, retirement,
 /// orphan cleanup and `start_boot` keep the planner's rules unchanged and may spend it.
 ///
 /// Derivation. One abandonment commit handles at most [`ORPHAN_BATCH`] temporaries and,
@@ -772,7 +773,8 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 ///    of [`ORPHAN_BATCH`] before it frees anything (up to every session's limit of them);
 ///    retirement of outcome records; `start_boot`'s commit. A volume filled by an engine
 ///    before #717 can arrive below the reserve already; the storage service says so when it
-///    starts, and the offline migration refuses such a target (#722, [`session_end_space`]).
+///    starts ([`session_end_space`]), and the offline migration refuses such a target
+///    ([`client_commit_space`]) (#722).
 /// 2. F(N) can supply the abandonment's pages. A commit takes new pages from F(N) only, and
 ///    the reserve is counted in S; when F(N) is short, [`Coordinator::end_session`] publishes
 ///    one reclaim (R(N) into F) and retries once, when R(N) is not empty and no reclaim
@@ -800,11 +802,24 @@ const _: () = assert!(2 * MIN_NEXT_COMMIT_PAGES >= EMERGENCY_HEADROOM_PAGES);
 const _: () =
     assert!(RESERVE_FULL_VOLUME_PAGES / RESERVE_VOLUME_DIVISOR == ABANDONMENT_RESERVE_PAGES);
 
-/// The reserve a coordinator on a volume of `page_count` pages, with temporary limit
-/// `max_temporaries`, keeps from its client commits: min([`ABANDONMENT_RESERVE_PAGES`],
-/// `page_count` / [`RESERVE_VOLUME_DIVISOR`]) for each abandonment commit a session at that
-/// limit needs (on 64 MiB and up: 256 pages at the default 16, 1,024 at
-/// [`MAX_TEMPORARIES_LIMIT`]).
+/// Pages only deletes may use (#723, owner decision of 2026-12-22), on volumes of
+/// [`RESERVE_FULL_VOLUME_PAGES`] and up; smaller ones keep none. A client group commit that
+/// lowers S must leave them above [`abandonment_reserve`], unless the group is exactly one
+/// request and that request is exactly one [`Mutation::Remove`]: that one stops at the
+/// reserve itself, as before #723. So on a volume that writes have filled, a large file, whose
+/// delete frees nothing in its own commit, can still be deleted. Session ends and
+/// housekeeping may spend them, as they may spend the reserve.
+///
+/// Derivation (argued, not proved). One unlink needs at most 20 pages, and a commit floor
+/// that steps from 32 to 40 raises the bound by 16: 36 for one worst case. 64 covers three
+/// without a floor step. They can run out (`docs/SLATEFS-CORE.md`, the #723 entry).
+pub const DELETE_ONLY_PAGES: u64 = 64;
+
+/// The reserve for session ends (#717) of a coordinator on a volume of `page_count` pages,
+/// with temporary limit `max_temporaries`, which no client commit may spend:
+/// min([`ABANDONMENT_RESERVE_PAGES`], `page_count` / [`RESERVE_VOLUME_DIVISOR`]) for each
+/// abandonment commit a session at that limit needs (on 64 MiB and up: 256 pages at the
+/// default 16, 1,024 at [`MAX_TEMPORARIES_LIMIT`]).
 pub const fn abandonment_reserve(page_count: u64, max_temporaries: usize) -> u64 {
     let base = page_count / RESERVE_VOLUME_DIVISOR;
     let base = if base < ABANDONMENT_RESERVE_PAGES {
@@ -816,13 +831,27 @@ pub const fn abandonment_reserve(page_count: u64, max_temporaries: usize) -> u64
     commits.saturating_mul(base)
 }
 
-/// A volume's space against what session ends need (#722), in pages: condition 1 of
-/// [`ABANDONMENT_RESERVE_PAGES`]. Made by [`session_end_space`].
+/// What a client commit that lowers S keeps above twice the floor, unless it is a single
+/// delete: [`abandonment_reserve`], and [`DELETE_ONLY_PAGES`] on volumes of
+/// [`RESERVE_FULL_VOLUME_PAGES`] and up.
+pub const fn client_reserve(page_count: u64, max_temporaries: usize) -> u64 {
+    let deletes = if page_count >= RESERVE_FULL_VOLUME_PAGES {
+        DELETE_ONLY_PAGES
+    } else {
+        0
+    };
+    abandonment_reserve(page_count, max_temporaries).saturating_add(deletes)
+}
+
+/// A volume's space against a requirement that keeps session ends possible (#722), in pages.
+/// Which requirement depends on who made it: [`session_end_space`] (condition 1 of
+/// [`ABANDONMENT_RESERVE_PAGES`]; the service's start notice) or [`client_commit_space`] (that
+/// and the pages for deletes; the offline migration). They differ from 64 MiB up only.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SessionEndSpace {
     /// S: free pages plus retired ones.
     pub available: u64,
-    /// Twice the live commit floor plus [`abandonment_reserve`].
+    /// Twice the live commit floor plus [`abandonment_reserve`] or [`client_reserve`].
     pub required: u64,
 }
 
@@ -839,16 +868,29 @@ impl SessionEndSpace {
 
 /// Whether `state` has the space a coordinator with temporary limit `max_temporaries` keeps
 /// for session ends. Reads only what the state holds. The bound is the one the planner holds
-/// that coordinator's client commits to (`least_reclaimable`), so no client commit that
-/// lowers S leaves a state for which this is not met.
+/// that coordinator's single deletes to (`least_reclaimable`), and other client commits stop
+/// no lower, so no client commit that lowers S leaves a state for which this is not met.
 pub const fn session_end_space(state: &AllocatorState, max_temporaries: usize) -> SessionEndSpace {
+    space_against(
+        state,
+        abandonment_reserve(state.page_count(), max_temporaries),
+    )
+}
+
+/// Whether `state` has the space for session ends and for deletes (#723): the bound the
+/// planner holds that coordinator's client commits to, single deletes excepted.
+pub const fn client_commit_space(
+    state: &AllocatorState,
+    max_temporaries: usize,
+) -> SessionEndSpace {
+    space_against(state, client_reserve(state.page_count(), max_temporaries))
+}
+
+const fn space_against(state: &AllocatorState, reserve: u64) -> SessionEndSpace {
     let counters = state.counters();
     SessionEndSpace {
         available: counters.free.saturating_add(counters.retired),
-        required: least_reclaimable(
-            state.commit_floor(),
-            abandonment_reserve(state.page_count(), max_temporaries),
-        ),
+        required: least_reclaimable(state.commit_floor(), reserve),
     }
 }
 
@@ -888,6 +930,8 @@ pub struct CoordinatorFaults {
     pub cleanup_refused_for_space: bool,
     /// Negative control (#717): client commits keep no abandonment reserve.
     pub no_abandonment_reserve: bool,
+    /// Negative control (#723): client commits keep no pages for deletes, the rule before it.
+    pub no_delete_only_pages: bool,
     /// The first abandonment commit of every `end_session` call is refused for space before
     /// writing, as the planner refuses one whose pages F(N) cannot supply (#717), so the
     /// reclaim-and-retry path runs.
@@ -933,6 +977,9 @@ impl CoordinatorFaults {
     const fn drops_abandonment_reserve(self) -> bool {
         self.no_abandonment_reserve
     }
+    const fn drops_delete_only_pages(self) -> bool {
+        self.no_delete_only_pages
+    }
     const fn abandonment_refused_for_space(self) -> bool {
         self.abandonment_refused_for_space
     }
@@ -971,6 +1018,9 @@ impl CoordinatorFaults {
         false
     }
     const fn drops_abandonment_reserve(self) -> bool {
+        false
+    }
+    const fn drops_delete_only_pages(self) -> bool {
         false
     }
     const fn abandonment_refused_for_space(self) -> bool {
@@ -2679,10 +2729,20 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         // answered `Refused` unrecorded (nothing written, its sequence unused, safe to re-send)
         // where a volume above the band records it, and a new session's first outcome record
         // can refuse an operation that would otherwise commit (a remove of an empty file).
+        // Above it they keep the pages only deletes may use (#723), unless this very group is
+        // one request of one remove. Decided per attempt, so a delete refused in a larger
+        // group gets the lower bound once halving has left it alone.
+        let pages = self.volume.allocator().page_count();
+        let one_remove = matches!(
+            members,
+            [member] if matches!(member.mutations[..], [Mutation::Remove { .. }])
+        );
         let reserve = if members.is_empty() || faults.drops_abandonment_reserve() {
             0
+        } else if one_remove || faults.drops_delete_only_pages() {
+            abandonment_reserve(pages, limit)
         } else {
-            abandonment_reserve(self.volume.allocator().page_count(), limit)
+            client_reserve(pages, limit)
         };
         let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
             generation = tx.generation();
