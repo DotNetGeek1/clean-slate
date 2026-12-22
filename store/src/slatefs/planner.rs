@@ -152,6 +152,13 @@ fn range_end(start: u64, pages: u64) -> Result<u64, SlateError> {
     start.checked_add(pages).ok_or_else(internal)
 }
 
+/// Rule 3's bound: the least S = free + retired a commit that lowers S may leave, for the
+/// commit floor `floor` of the state it leaves and a kept `reserve`
+/// ([`SpaceTransaction::keep_reserve`]).
+pub(super) const fn least_reclaimable(floor: u64, reserve: u64) -> u64 {
+    floor.saturating_mul(2).saturating_add(reserve)
+}
+
 /// The allocator's counters for one generation, in pages.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpaceCounters {
@@ -1309,9 +1316,7 @@ impl SpaceTransaction {
             .checked_add(next_retired.pages())
             .ok_or_else(internal)?;
         let lowers = reclaimable_after < self.reclaimable()?;
-        let kept = next_floor
-            .saturating_mul(2)
-            .saturating_add(self.kept_reserve);
+        let kept = least_reclaimable(next_floor, self.kept_reserve);
         if free_read < next_floor
             || (grows && free_read < EMERGENCY_HEADROOM_PAGES)
             || (lowers && reclaimable_after < kept)

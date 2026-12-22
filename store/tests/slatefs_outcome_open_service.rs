@@ -25,7 +25,7 @@ use clean_slate_store::slatefs_service::{
     Attested, CapabilityScopes, NoAliases, Notice, ServiceNames, SlateService, V2Request,
     HOUSEKEEPING_EVERY,
 };
-use outcome_backlog::{boot_with_records, boots, outcome, plant, plant_raw, Ram};
+use outcome_backlog::{boot_with_records, boots, outcome, plant, plant_raw, Ram, PAGES};
 
 const FULL: u64 = MAX_SESSIONS as u64;
 const CAP: u64 = 0x718_0001;
@@ -50,10 +50,13 @@ fn a_backlog_above_twice_max_sessions_is_reported_and_none_at_or_below() {
     );
     assert_eq!(
         service.take_notices(),
-        vec![Notice::Serving {
-            boot_epoch: 5,
-            resumed: false
-        }]
+        vec![
+            Notice::Serving {
+                boot_epoch: 5,
+                resumed: false
+            },
+            Notice::SmallVolume { pages: PAGES }
+        ]
     );
     let above = boots(&[FULL, FULL, 1, 0]);
     let mut service = SlateService::start(above.clone(), None, NoAliases);
@@ -67,7 +70,8 @@ fn a_backlog_above_twice_max_sessions_is_reported_and_none_at_or_below() {
             },
             Notice::OutcomeBacklog {
                 records: BACKLOG_NOTICE_RECORDS + 1
-            }
+            },
+            Notice::SmallVolume { pages: PAGES }
         ]
     );
     let text = notices[1].to_string();
@@ -79,10 +83,13 @@ fn a_backlog_above_twice_max_sessions_is_reported_and_none_at_or_below() {
     let mut service = SlateService::start(above, Some(4), NoAliases);
     assert_eq!(
         service.take_notices(),
-        vec![Notice::Serving {
-            boot_epoch: 4,
-            resumed: true
-        }]
+        vec![
+            Notice::Serving {
+                boot_epoch: 4,
+                resumed: true
+            },
+            Notice::SmallVolume { pages: PAGES }
+        ]
     );
     let later = boot_with_records(service.into_device().unwrap(), 0);
     let mut service = SlateService::start(later, Some(5), NoAliases);
@@ -95,7 +102,8 @@ fn a_backlog_above_twice_max_sessions_is_reported_and_none_at_or_below() {
             },
             Notice::OutcomeBacklog {
                 records: BACKLOG_NOTICE_RECORDS + 1
-            }
+            },
+            Notice::SmallVolume { pages: PAGES }
         ]
     );
 }
