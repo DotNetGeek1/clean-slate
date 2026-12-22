@@ -682,10 +682,7 @@ fn converse(
     deadline: Instant,
 ) -> Result<(Vec<u8>, Vec<Boundary>), XtaskError> {
     let mut transcript = Vec::new();
-    let mut reboot_detector = GuestRebootDetector::default();
-    let mut failures = GuestFailureScan::default();
-    // How much of the transcript was echoed and searched for forbidden text.
-    let mut scanned = 0usize;
+    let mut checks = OutputChecks::new(&FORBIDDEN);
     let mut boundaries: Vec<Boundary> = Vec::new();
     let mut state: Option<(u64, Shell)> = None;
     let mut step_started = Instant::now();
@@ -700,6 +697,7 @@ fn converse(
         // Everything the reader has queued is taken in one turn, and the scans below cover only
         // what is new: per-chunk rescans of the whole transcript fell behind the guest under
         // load (as in #349), and a guest whose serial output is not read stops taking input.
+        let taken = transcript.len();
         let received = receive_until(
             rx,
             deadline.min(step_started + STEP_TIMEOUT),
@@ -707,49 +705,21 @@ fn converse(
             MAX_RECEIVE_BYTES,
             &mut transcript,
         );
-        let mut late = None;
-        let mut expired = false;
-        if transcript.len() > scanned {
-            print!("{}", String::from_utf8_lossy(&transcript[scanned..]));
+        if transcript.len() > taken {
+            print!("{}", String::from_utf8_lossy(&transcript[taken..]));
             let _ = std::io::stdout().flush();
         }
-        match received {
-            Received::Open => {}
-            Received::Deadline(read_late) => {
-                expired = true;
-                late = read_late;
+        let (expired, late) = match received {
+            Received::Deadline(late) => (true, late),
+            received => {
+                if let Some(gone) = port_gone(received, child)? {
+                    return fail(&transcript, gone);
+                }
+                (false, None)
             }
-            Received::Closed => {
-                let qemu = qemu_state(child)?;
-                return fail(
-                    &transcript,
-                    format!("QEMU closed the serial port; QEMU {qemu}"),
-                );
-            }
-            Received::Failed(error) => {
-                let qemu = qemu_state(child)?;
-                return fail(
-                    &transcript,
-                    format!("reading the serial port failed ({error}); QEMU {qemu}"),
-                );
-            }
-            Received::ReaderStopped => {
-                return fail(&transcript, "serial reader stopped".to_owned())
-            }
-        }
-        if let Some(reboot) = reboot_detector.observe(&transcript) {
-            return fail(&transcript, reboot);
-        }
-        if let Some(failure) = failures.next_in(&transcript) {
-            return fail(&transcript, format!("{failure:?} printed"));
-        }
-        let longest_forbidden = FORBIDDEN.iter().map(|text| text.len()).max().unwrap_or(1);
-        let fresh = &transcript[scanned.saturating_sub(longest_forbidden - 1)..];
-        scanned = transcript.len();
-        for forbidden in FORBIDDEN {
-            if find(fresh, forbidden.as_bytes()).is_some() {
-                return fail(&transcript, format!("{forbidden:?} printed"));
-            }
+        };
+        if let Some(bad) = checks.next_in(&transcript) {
+            return fail(&transcript, bad);
         }
         let (from, counts_from) = boundaries
             .last()
@@ -772,8 +742,21 @@ fn converse(
         match progress {
             Ok(next) => {
                 state = Some(next);
+                let mut note = "";
+                if expired {
+                    // The step was decided without it, but it can still fail the lane. It is read
+                    // before the next step is typed, so it belongs before that one's output.
+                    let (received, printed) = after_deadline(rx, late, &mut transcript);
+                    if let Some(gone) = port_gone(received, child)? {
+                        return fail(&transcript, gone);
+                    }
+                    if let Some(bad) = checks.next_in(&transcript) {
+                        return fail(&transcript, bad);
+                    }
+                    note = printed;
+                }
                 if boundaries.len() == STEPS.len() {
-                    if let Err(missing) = reboot_detector.require_kernel_banner() {
+                    if let Err(missing) = checks.require_kernel_banner() {
                         return fail(&transcript, missing);
                     }
                     boundaries.push((transcript.len(), counts()));
@@ -782,7 +765,6 @@ fn converse(
                 }
                 let step = &STEPS[boundaries.len()];
                 if now >= deadline {
-                    let note = after_deadline(late, &mut transcript);
                     return fail(
                         &transcript,
                         format!(
@@ -791,8 +773,6 @@ fn converse(
                         ),
                     );
                 }
-                // Read after the last step's timeout, so before this one is typed.
-                transcript.extend(late.into_iter().flat_map(|late| late.bytes));
                 println!("\n[SHL ] step {:?}", step.name);
                 boundaries.push((transcript.len(), counts()));
                 writer.write_all(step.send)?;
@@ -801,7 +781,7 @@ fn converse(
             }
             Err(reason) => {
                 if expired {
-                    let note = after_deadline(late, &mut transcript);
+                    let (_, note) = after_deadline(rx, late, &mut transcript);
                     return fail(
                         &transcript,
                         format!("timed out in {waiting:?}: {reason}; {note}"),
@@ -816,6 +796,82 @@ fn converse(
             }
         }
     }
+}
+
+/// What fails a loop that types steps wherever the guest prints it. Each pass of the loop looks
+/// only at what is new.
+pub(crate) struct OutputChecks {
+    reboot: GuestRebootDetector,
+    failures: GuestFailureScan,
+    forbidden: &'static [&'static str],
+}
+
+impl OutputChecks {
+    pub(crate) fn new(forbidden: &'static [&'static str]) -> Self {
+        Self {
+            reboot: GuestRebootDetector::default(),
+            failures: GuestFailureScan::default(),
+            forbidden,
+        }
+    }
+
+    /// The first reboot, guest failure line or forbidden text in what `transcript` gained since
+    /// the last call. `transcript` must be the same buffer, only grown.
+    pub(crate) fn next_in(&mut self, transcript: &[u8]) -> Option<String> {
+        first_bad(
+            transcript,
+            &mut self.reboot,
+            &mut self.failures,
+            self.forbidden,
+        )
+    }
+
+    pub(crate) fn require_kernel_banner(&self) -> Result<(), String> {
+        self.reboot.require_kernel_banner()
+    }
+}
+
+/// The first reboot, guest failure line or `forbidden` text in what `transcript` gained since
+/// `failures` last read it. The scans look only at that.
+pub(crate) fn first_bad(
+    transcript: &[u8],
+    reboot: &mut GuestRebootDetector,
+    failures: &mut GuestFailureScan,
+    forbidden: &[&str],
+) -> Option<String> {
+    let scanned = failures.scanned();
+    if let Some(reboot) = reboot.observe(transcript) {
+        return Some(reboot);
+    }
+    if let Some(failure) = failures.next_in(transcript) {
+        return Some(format!("{failure:?} printed"));
+    }
+    forbidden.iter().find_map(|forbidden| {
+        // The end of the output read before can hold the beginning of a new one.
+        let from = scanned.saturating_sub(forbidden.len().saturating_sub(1));
+        let at = from + find(&transcript[from..], forbidden.as_bytes())?;
+        let line = String::from_utf8_lossy(&transcript[at..]);
+        Some(format!("{:?} printed", line.lines().next()?))
+    })
+}
+
+/// Why the serial port gives no more output, if `received` says so.
+pub(crate) fn port_gone(
+    received: Received,
+    child: &mut ReapOnDrop,
+) -> Result<Option<String>, XtaskError> {
+    Ok(match received {
+        Received::Open | Received::Deadline(_) => None,
+        Received::Closed => Some(format!(
+            "QEMU closed the serial port; QEMU {}",
+            qemu_state(child)?
+        )),
+        Received::Failed(error) => Some(format!(
+            "reading the serial port failed ({error}); QEMU {}",
+            qemu_state(child)?
+        )),
+        Received::ReaderStopped => Some("serial reader stopped".to_owned()),
+    })
 }
 
 /// QEMU's exit status once its serial port has gone, or that it was still running two seconds on.
@@ -835,7 +891,7 @@ pub(crate) fn qemu_state(child: &mut ReapOnDrop) -> Result<String, XtaskError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::serial_input_lane::test_support::{read_at, running_child};
+    use crate::serial_input_lane::test_support::{read_at, running_child, LATE_FAILURES};
     use crate::serial_input_lane::SerialEvent;
 
     /// Lines process `pid` wrote, as the console service labels them and the kernel tags them.
@@ -1061,6 +1117,141 @@ mod tests {
             "{error}"
         );
         assert_eq!(typed, 0);
+    }
+
+    /// Answers each step at once, and after its answer to step `after` prints `late`, read only
+    /// after that step's timeout.
+    struct LateGuest {
+        guest: Guest,
+        after: usize,
+        late: Vec<SerialRead>,
+    }
+
+    impl Write for LateGuest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let step = self.guest.typed.get();
+            let written = self.guest.write(bytes)?;
+            if step == self.after {
+                for read in self.late.drain(..) {
+                    self.guest.tx.send(read).expect("receiver");
+                }
+            }
+            Ok(written)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// [`converse`] with a [`LateGuest`], and how many steps were typed.
+    fn converse_late(
+        after: usize,
+        late: Vec<SerialRead>,
+    ) -> (Result<Conversation, XtaskError>, usize) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(read_at(&kernel_boot(), Instant::now())).unwrap();
+        let typed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut guest = LateGuest {
+            guest: Guest {
+                tx,
+                segments: good_segments(),
+                typed: typed.clone(),
+            },
+            after,
+            late,
+        };
+        // Every request is served by the time the step's check first runs.
+        let served = good_served();
+        let counts = || FixtureCounts {
+            fixture_a_answers: served[..typed.get()]
+                .iter()
+                .map(|step| step.fixture_a_answers)
+                .sum(),
+            http_responses: served[..typed.get()]
+                .iter()
+                .map(|step| step.http_responses)
+                .sum(),
+            ..FixtureCounts::default()
+        };
+        let deadline = Instant::now() + Duration::from_secs(600);
+        let result = converse(&rx, &mut guest, &mut running_child(), &counts, deadline);
+        (result, typed.get())
+    }
+
+    fn late_reads(texts: &[&str]) -> Vec<SerialRead> {
+        let after_any_timeout = Instant::now() + Duration::from_secs(3600);
+        texts
+            .iter()
+            .map(|text| read_at(text, after_any_timeout))
+            .collect()
+    }
+
+    /// #733: a step completes on output read in time, and what was read after its timeout and is
+    /// already queued still fails the lane, after the last step too.
+    #[test]
+    fn output_read_after_a_completed_steps_timeout_still_fails_the_lane() {
+        for after in [0, STEPS.len() - 1] {
+            for (texts, reason) in LATE_FAILURES {
+                let (result, typed) = converse_late(after, late_reads(texts));
+                let error = result.expect_err(reason).to_string();
+                assert!(error.contains(reason), "step {after}: {error}");
+                assert_eq!(typed, after + 1);
+            }
+            let mut closed = late_reads(&["quiet\n"]);
+            closed.push(SerialEvent::Closed.into());
+            let error = converse_late(after, closed).0.unwrap_err().to_string();
+            assert!(error.contains("closed the serial port"), "{error}");
+        }
+    }
+
+    /// #733: harmless output read after a completed step's timeout belongs before the next step,
+    /// all of it that is queued.
+    #[test]
+    fn output_read_after_a_completed_steps_timeout_comes_before_the_next_step() {
+        let late = ["[KERN] a\n", "[KERN] b\n", "[KERN] c\n"];
+        let (result, typed) = converse_late(1, late_reads(&late));
+        let (transcript, boundaries) = result.expect("a correct guest");
+        assert_eq!(typed, STEPS.len());
+        assert!(transcript[..boundaries[2].0].ends_with(late.concat().as_bytes()));
+        let (result, _) = converse_late(STEPS.len() - 1, late_reads(&late));
+        let (transcript, _) = result.expect("a correct guest");
+        assert!(transcript.ends_with(late.concat().as_bytes()));
+    }
+
+    /// A forbidden text split across two passes of the loop. A read as long as a pass may take
+    /// ends the first.
+    #[test]
+    fn a_forbidden_text_split_across_passes_fails_the_lane() {
+        let now = Instant::now();
+        let first = format!("{}\n[INIT] gave u", "x".repeat(MAX_RECEIVE_BYTES));
+        let (result, _) = converse_with(
+            vec![(first, now), ("p service=1\n".to_owned(), now)],
+            good_segments(),
+            now + Duration::from_secs(600),
+        );
+        let error = result.unwrap_err().to_string();
+        // Named as the reason, not only shown in the tail.
+        assert!(
+            error.contains("[INIT] gave up service=1\" printed"),
+            "{error}"
+        );
+    }
+
+    /// The checks find on each read what they would in the whole transcript, wherever it is
+    /// split.
+    #[test]
+    fn the_output_checks_find_a_text_split_anywhere() {
+        for text in FORBIDDEN.into_iter().chain(["[X] FAIL boom\n"]) {
+            let transcript = format!("[BOOT] ok\nx {text}");
+            for split in 0..transcript.len() {
+                let mut checks = OutputChecks::new(&FORBIDDEN);
+                let first = &transcript.as_bytes()[..split];
+                assert_eq!(checks.next_in(first), None, "{first:?}");
+                let found = checks.next_in(transcript.as_bytes()).expect(text);
+                assert!(found.contains(text.trim_end()), "{found}");
+            }
+        }
     }
 
     #[test]

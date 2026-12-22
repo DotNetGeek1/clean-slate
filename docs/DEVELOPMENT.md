@@ -1122,8 +1122,17 @@ The first and the last take their events from `next_acceptance_event`, the other
 late the loop gets to it, and output read after it does not, though it stays in the transcript
 for the waits that follow. A `test-system` step that must stay complete for a while (1 s or 3 s),
 and became so in time, may finish that while past its timeout; what the guest prints then can
-only fail it. A guest failure, a reboot, a forbidden line or a closed serial port fails the lane
-whenever it is read.
+only fail it.
+
+A complete guest failure line, a reboot, a forbidden line or a closed serial port fails the lane
+whenever a loop takes it in, on time or not. When a step or a wait is complete and its time is up,
+the loop also takes what is queued behind that point (up to 64 KiB more) before it types the next
+step or passes: this output cannot complete anything already waited for or be counted as the next
+step's, but it is checked and saved like the rest. `Session` keeps what was read at or after the
+lane deadline out of every later wait, and out of the transcript a lane checks as a whole. Once
+QEMU's exit has been seen in time, `Session` takes all it printed until the port closes. The scans
+on each read, also in `test-serial-input` and `test-m10-power`, cover only what is new, so a loop
+catches up with a guest that printed until the deadline in a time that grows with the backlog.
 
 Past the deadline the shared loop only drains what is already queued:
 

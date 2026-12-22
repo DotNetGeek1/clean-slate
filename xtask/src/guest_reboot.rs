@@ -30,7 +30,7 @@ pub(crate) const KERNEL_BOOT_BANNER: &[u8] = b"[BOOT] UEFI memory map acquired";
 /// bytes added since the previous call (plus enough of the old tail to catch a banner split
 /// across reads). Rescanning the whole transcript on each read is quadratic, and on a chatty lane
 /// it slowed the host reader enough to stall the guest on a full serial pipe.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GuestRebootDetector {
     scanned: usize,
     kernel_banner_end: Option<usize>,

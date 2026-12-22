@@ -327,34 +327,63 @@ pub fn first_guest_failure_in_bytes(transcript: &[u8], include_tail: bool) -> Op
 /// lane that rescanned the whole transcript per read did quadratic work: by the later steps of
 /// `test-m10-desktop` under host load it spent most of its time rescanning and read the guest's
 /// lines seconds after they were printed (#349).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct GuestFailureScan {
     /// Where the first line not yet known to be complete starts.
     line_start: usize,
+    /// How much was searched for line ends.
+    scanned: usize,
 }
 
 impl GuestFailureScan {
     /// The first complete failure line in `transcript[..]` not reported before. `transcript`
     /// must be the same buffer, only grown, on every call.
     pub fn next_in(&mut self, transcript: &[u8]) -> Option<String> {
-        let from = self.line_start.min(transcript.len());
-        let fresh = &transcript[from..];
-        if let Some(end) = fresh.iter().rposition(|&byte| byte == b'\n') {
-            self.line_start = from + end + 1;
-        }
-        first_guest_failure_in_bytes(fresh, false)
+        first_guest_failure_in_bytes(&transcript[self.next_lines(transcript)], false)
     }
 
     /// [`unexpected_guest_failure`] without the tail, over the complete lines of `output` not
     /// scanned before. `output` must be the same buffer, only grown, on every call.
     pub fn next_unexpected_in(&mut self, output: &str, set: MarkerSet<'_>) -> Option<String> {
-        let from = self.line_start.min(output.len());
-        let fresh = &output[from..];
-        if let Some(end) = fresh.rfind('\n') {
-            self.line_start = from + end + 1;
-        }
-        unexpected_guest_failure(fresh, set, false)
+        unexpected_guest_failure(&output[self.next_lines(output.as_bytes())], set, false)
     }
+
+    /// How much of the transcript the calls so far covered.
+    pub fn scanned(&self) -> usize {
+        self.scanned
+    }
+
+    /// Where the lines completed since the last call are. An unterminated line is not read again
+    /// until it ends, so one that never does costs no more than its length.
+    fn next_lines(&mut self, transcript: &[u8]) -> core::ops::Range<usize> {
+        let start = self.line_start.min(transcript.len());
+        let scanned = self.scanned.min(transcript.len());
+        self.scanned = transcript.len();
+        note_searched(transcript.len() - scanned);
+        if let Some(end) = transcript[scanned..]
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+        {
+            self.line_start = scanned + end + 1;
+        }
+        start..self.line_start.max(start)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bytes [`note_searched`] counted on this thread.
+    pub(crate) static SEARCHED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Counts, for the tests that bound it, how much text a loop's per-read scans go through: a loop
+/// that searches the whole transcript on every read falls behind a guest that keeps printing,
+/// and past its deadline it still has to catch up (#733).
+pub(crate) fn note_searched(bytes: usize) {
+    #[cfg(test)]
+    SEARCHED.with(|searched| searched.set(searched.get() + bytes));
+    #[cfg(not(test))]
+    let _ = bytes;
 }
 
 fn complete_lines(output: &str, include_tail: bool) -> &str {
@@ -995,6 +1024,94 @@ mod tests {
             completed += usize::from(reached == steps.len());
         }
         assert!(completed > 100, "only {completed} sets completed");
+    }
+
+    /// Shows `steps` the transcript in reads of `size` chars, the first of `first`, and requires
+    /// what a tracker that is shown it whole each time finds.
+    fn assert_same_in_reads_of(
+        steps: &[MarkerStep<'_>],
+        transcript: &str,
+        first: usize,
+        size: usize,
+    ) {
+        let ends: Vec<usize> = transcript
+            .char_indices()
+            .map(|(at, ch)| at + ch.len_utf8())
+            .collect();
+        let mut tracker = MarkerTracker::from_steps(steps);
+        let mut read = first;
+        while read < ends.len() + size {
+            let shown = &transcript[..ends[read.min(ends.len()) - 1]];
+            tracker.consume(shown);
+            let mut fresh = MarkerTracker::from_steps(steps);
+            fresh.consume(shown);
+            assert_eq!(
+                (tracker.next_step, tracker.search_start, tracker.mismatch()),
+                (fresh.next_step, fresh.search_start, fresh.mismatch()),
+                "{steps:?} in reads of {size} after {shown:?}"
+            );
+            read += size;
+        }
+    }
+
+    /// #733: a read can hold a rejected match and what follows it, so where the search resumes
+    /// after one shows only in reads longer than a char, and only for a marker that can start in
+    /// the last bytes of the one before (`\n[M1] a\n`) or that ends its line.
+    #[test]
+    fn step_sets_match_as_whole_transcript_searches_in_reads_of_any_size() {
+        const MARKERS: [&str; 6] = [
+            "\n[M1] a\n",
+            "[M1] a\n",
+            "[M1] a",
+            "a\n",
+            "\n",
+            "[SUP ] up\r\n",
+        ];
+        const TRANSCRIPT: &str = "[CON ] pid=7: x[M1] a\n[M1] a\n\
+             [IPC ] console pid=1: [M1] a\n[M1] a\n[M1] a\né[SUP ] up\r\n\
+             [CON ] [SUP ] up\r\n[SUP ] up\r\n[CON ] \n[M1] a\n[M1] a";
+        let chars = TRANSCRIPT.chars().count();
+        for marker in MARKERS {
+            let pair = [marker, "[SUP ] up"];
+            for steps in [
+                [MarkerStep::Ordered(marker), MarkerStep::Ordered(marker)],
+                [
+                    MarkerStep::UnorderedGroup(&pair),
+                    MarkerStep::UnorderedGroupAnywhere(&pair),
+                ],
+                [
+                    MarkerStep::Line {
+                        prefix: marker,
+                        fields: &[],
+                    },
+                    MarkerStep::Ordered(marker),
+                ],
+            ] {
+                for size in 1..=chars {
+                    for first in 1..=size.min(8) {
+                        assert_same_in_reads_of(&steps, TRANSCRIPT, first, size);
+                    }
+                }
+            }
+        }
+    }
+
+    /// #733: the scan goes through each byte once however it is read and whether or not its line
+    /// ends, and reports a failure on the read that ends its line.
+    #[test]
+    fn the_failure_scan_reads_each_byte_once_even_without_line_ends() {
+        let transcript = format!("ok\n{}[X] FAIL boom\nafter", "x".repeat(20_000)).into_bytes();
+        let line_end = transcript.len() - "after".len();
+        let mut scan = GuestFailureScan::default();
+        let searched = SEARCHED.get();
+        let mut found = Vec::new();
+        for end in 1..=transcript.len() {
+            if let Some(failure) = scan.next_in(&transcript[..end]) {
+                found.push((end, failure));
+            }
+        }
+        assert_eq!(found, [(line_end, "[X] FAIL boom".to_owned())]);
+        assert_eq!(SEARCHED.get() - searched, transcript.len());
     }
 
     #[test]

@@ -1787,4 +1787,43 @@ mod tests {
             );
         }
     }
+
+    /// #733: reads end anywhere, not only at a line's end, so the watch is shown the same
+    /// transcripts in two reads split at every point and in reads of every size.
+    #[test]
+    fn the_give_up_watch_matches_a_whole_scan_however_the_transcript_is_read() {
+        for transcript in [
+            "[BOOT] é\r\n[INIT] gave\nup\nok\n[INIT] gave up service=1\n[INIT] ok\n",
+            "ok\n\n[INIT] not starting service=2\r\n\n",
+            "[INIT] gav\n[INIT] not startin\n",
+        ] {
+            let ends: Vec<usize> = transcript
+                .char_indices()
+                .map(|(at, ch)| at + ch.len_utf8())
+                .collect();
+            let every_size = (1..=ends.len()).map(|size| (size, size));
+            let every_split = (1..=ends.len()).map(|first| (first, ends.len()));
+            for (first, size) in every_size.chain(every_split) {
+                let mut watch = DesktopWatch::default();
+                let mut from = 0;
+                let mut read = first;
+                while from < transcript.len() {
+                    let end = ends[read.min(ends.len()) - 1];
+                    let got = watch.on_serial(&transcript[from..end], Instant::now());
+                    let whole = lines(&transcript[..end])
+                        .find(|line| GIVE_UP_LINES.iter().any(|gave| line.contains(gave)));
+                    match whole {
+                        Some(line) => {
+                            let error = got.expect_err("a give-up line").to_string();
+                            assert!(error.contains(&format!("{line:?}")), "{error}");
+                            break;
+                        }
+                        None => got.expect("no give-up line"),
+                    }
+                    from = end;
+                    read += size;
+                }
+            }
+        }
+    }
 }

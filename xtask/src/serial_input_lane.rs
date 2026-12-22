@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
-use crate::marker_spec::GuestFailureScan;
+use crate::marker_spec::{note_searched, GuestFailureScan};
 use crate::{
     announce_qemu_version, prepare_vm, xtask_artifact_root, ReapOnDrop, VmLaunchConfig, XtaskError,
     QEMU_DEBUG_EXIT_SUCCESS,
@@ -241,6 +241,7 @@ fn split_records(stream: &[u8]) -> (Vec<u8>, Vec<String>) {
 }
 
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    note_searched(haystack.len());
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
@@ -289,6 +290,47 @@ fn check_record(expected: &Record, got: &str) -> Result<(), String> {
                      1 <= wakes == notified <= {wake_bound}, got {got:?}"
                 )),
             }
+        }
+    }
+}
+
+/// The records [`split_records`] finds in a stream that only grows, reading only what is new.
+#[derive(Debug, Default)]
+struct RecordScan {
+    /// Where the unfinished record starts, or where the next one can start at the earliest.
+    next: usize,
+    /// In an unfinished record, how far its end was searched for.
+    searched: Option<usize>,
+    count: usize,
+    /// Whether one of them was [`DONE`].
+    done: bool,
+}
+
+impl RecordScan {
+    fn read(&mut self, stream: &[u8]) {
+        loop {
+            let from = match self.searched {
+                Some(from) => from,
+                None => match find(&stream[self.next..], RECORD_PREFIX) {
+                    Some(at) => {
+                        self.next += at;
+                        self.next + RECORD_PREFIX.len()
+                    }
+                    None => {
+                        let split = stream.len().saturating_sub(RECORD_PREFIX.len() - 1);
+                        self.next = self.next.max(split);
+                        return;
+                    }
+                },
+            };
+            let Some(len) = find(&stream[from..], b"\n") else {
+                self.searched = Some(stream.len());
+                return;
+            };
+            self.count += 1;
+            self.done |= &stream[self.next..from + len] == DONE.as_bytes();
+            self.next = from + len + 1;
+            self.searched = None;
         }
     }
 }
@@ -407,9 +449,8 @@ pub(crate) fn receive_until<R: Into<SerialRead>>(
     limit: usize,
     transcript: &mut Vec<u8>,
 ) -> Received {
-    let start = transcript.len();
     let now = Instant::now();
-    let mut read = if now < deadline {
+    let read = if now < deadline {
         match rx.recv_timeout(wait.min(deadline - now)) {
             Ok(read) => read,
             Err(mpsc::RecvTimeoutError::Timeout) => return Received::Open,
@@ -422,10 +463,37 @@ pub(crate) fn receive_until<R: Into<SerialRead>>(
             Err(mpsc::TryRecvError::Disconnected) => return Received::ReaderStopped,
         }
     };
+    take_queued(read, rx, Some(deadline), limit, transcript)
+}
+
+/// Waits up to `wait` for serial output, then takes it and what is queued behind it, up to
+/// [`MAX_RECEIVE_BYTES`], into `transcript`, whenever it was read.
+pub(crate) fn receive_any(
+    rx: &mpsc::Receiver<SerialRead>,
+    wait: Duration,
+    transcript: &mut Vec<u8>,
+) -> Received {
+    match rx.recv_timeout(wait) {
+        Ok(read) => take_queued(read, rx, None, MAX_RECEIVE_BYTES, transcript),
+        Err(mpsc::RecvTimeoutError::Timeout) => Received::Open,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Received::ReaderStopped,
+    }
+}
+
+/// Takes `read` and the reads queued behind it, for [`receive_until`] and, without a deadline,
+/// [`receive_any`].
+fn take_queued<R: Into<SerialRead>>(
+    mut read: R,
+    rx: &mpsc::Receiver<R>,
+    deadline: Option<Instant>,
+    limit: usize,
+    transcript: &mut Vec<u8>,
+) -> Received {
+    let start = transcript.len();
     loop {
         let SerialRead { event, received_at } = read.into();
         match event {
-            SerialEvent::Bytes(bytes) if received_at >= deadline => {
+            SerialEvent::Bytes(bytes) if deadline.is_some_and(|at| received_at >= at) => {
                 return Received::Deadline(Some(Late { bytes, received_at }))
             }
             SerialEvent::Bytes(bytes) => transcript.extend_from_slice(&bytes),
@@ -444,7 +512,7 @@ pub(crate) fn receive_until<R: Into<SerialRead>>(
 }
 
 pub(crate) fn spawn_serial_reader(
-    mut stream: TcpStream,
+    mut stream: impl Read + Send + 'static,
     tx: mpsc::Sender<SerialRead>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -548,16 +616,24 @@ fn drain_queued(rx: &mpsc::Receiver<SerialRead>, transcript: &mut Vec<u8>) {
     }
 }
 
-/// For a timeout error: whether the guest printed anything after the deadline, which is added to
-/// `transcript` to be saved with it. Everything read before it had been checked.
-pub(crate) fn after_deadline(late: Option<Late>, transcript: &mut Vec<u8>) -> &'static str {
-    let Some(late) = late else {
-        return "no output was read after the deadline";
-    };
-    print!("{}", String::from_utf8_lossy(&late.bytes));
+/// Echoes `late`, the first output read after a wait's deadline, and what is queued behind it,
+/// and adds them to `transcript`. None of it was read in time, so the caller must have decided
+/// the wait already; a caller that goes on must still check it for a failure. Returns how the
+/// port was left and, for a timeout error, whether the guest printed anything.
+pub(crate) fn after_deadline(
+    rx: &mpsc::Receiver<SerialRead>,
+    late: Option<Late>,
+    transcript: &mut Vec<u8>,
+) -> (Received, &'static str) {
+    let from = transcript.len();
+    transcript.extend(late.into_iter().flat_map(|late| late.bytes));
+    let received = receive_any(rx, Duration::ZERO, transcript);
+    if transcript.len() == from {
+        return (received, "no output was read after the deadline");
+    }
+    print!("{}", String::from_utf8_lossy(&transcript[from..]));
     let _ = std::io::stdout().flush();
-    transcript.extend_from_slice(&late.bytes);
-    "the guest was still printing after the deadline"
+    (received, "the guest was still printing after the deadline")
 }
 
 /// Sends the script to `writer` as the guest's records allow, reading its output into
@@ -565,6 +641,9 @@ pub(crate) fn after_deadline(late: Option<Late>, transcript: &mut Vec<u8>) -> &'
 ///
 /// No step is sent once `deadline` has passed. The acknowledgement of a `done` read in time is:
 /// it ends the exchange, and the guest needs it to exit.
+///
+/// Every check here reads only what is new, so past the deadline the loop catches up with a guest
+/// that kept printing in a time that grows with the backlog, not with its square.
 fn exchange(
     rx: &mpsc::Receiver<SerialRead>,
     writer: &mut impl Write,
@@ -575,6 +654,7 @@ fn exchange(
     let mut reboot_detector = GuestRebootDetector::default();
     let mut failures = GuestFailureScan::default();
     let mut ready_end: Option<usize> = None;
+    let mut records = RecordScan::default();
     let mut sent = 0usize;
     loop {
         let read_from = transcript.len();
@@ -588,7 +668,7 @@ fn exchange(
                 let pending = steps
                     .get(sent.saturating_sub(1))
                     .map_or("ready", |step| step.name);
-                let note = after_deadline(late, transcript);
+                let (_, note) = after_deadline(rx, late, transcript);
                 break Err(XtaskError::Validation(format!(
                     "serial input: timed out after {}s in step {pending:?}; {note}; tail {:?}",
                     TIMEOUT.as_secs(),
@@ -621,22 +701,24 @@ fn exchange(
             )));
         }
         if ready_end.is_none() {
-            ready_end = find(transcript, READY).map(|start| start + READY.len());
+            // Only this read, and the end of the one before, can hold it.
+            let from = read_from.saturating_sub(READY.len() - 1);
+            ready_end = find(&transcript[from..], READY).map(|at| from + at + READY.len());
         }
         let Some(start) = ready_end else {
             continue;
         };
-        let (_, records) = split_records(&transcript[start..]);
+        records.read(&transcript[start..]);
         while sent < steps.len() && Instant::now() < deadline {
             let owed: usize = steps[..sent].iter().map(|step| step.records.len()).sum();
-            if records.len() < owed {
+            if records.count < owed {
                 break;
             }
             writer.write_all(&steps[sent].send)?;
             writer.flush()?;
             sent += 1;
         }
-        if records.iter().any(|record| record == DONE) {
+        if records.done {
             if let Err(missing) = reboot_detector.require_kernel_banner() {
                 break Err(XtaskError::Validation(format!(
                     "serial input: {missing}; tail {:?}",
@@ -710,6 +792,22 @@ pub(crate) mod test_support {
         }
     }
 
+    /// What a guest can print after a step or a wait has been decided that must still fail the
+    /// lane, as reads, and the error it gives. (The text split across reads is found in any but
+    /// the first of them only if all that is queued is taken.)
+    pub(crate) const LATE_FAILURES: [(&[&str], &str); 4] = [
+        (&["\n[X] FAIL boom\n"], "[X] FAIL boom"),
+        (&["\nquiet\n", "[X] FA", "IL boom\n"], "[X] FAIL boom"),
+        (
+            &["\nquiet\n", "[INIT] ga", "ve up service=1\n"],
+            "[INIT] gave up service=1",
+        ),
+        (
+            &["\n[BOOT] UEFI memory", " map acquired\n"],
+            "guest rebooted",
+        ),
+    ];
+
     /// A process that outlives the test unless it is dropped, which kills it.
     pub(crate) fn running_child() -> ReapOnDrop {
         let mut command = if cfg!(windows) {
@@ -741,6 +839,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{keep_printing, read_at};
     use super::*;
+    use crate::marker_spec::SEARCHED;
 
     const POLL: Duration = Duration::from_millis(50);
 
@@ -839,6 +938,23 @@ mod tests {
         assert_eq!(sent, [0u8; 0]);
     }
 
+    /// `ready` and `done` count wherever a read splits them.
+    #[test]
+    fn ready_and_done_are_found_wherever_a_read_splits_them() {
+        let now = Instant::now();
+        let output = format!("{BOOTED}{DONE}\n");
+        for split in 1..output.len() {
+            let (first, second) = output.split_at(split);
+            let reads = vec![
+                read_at(first, now),
+                read_at(second, now),
+                SerialEvent::Closed.into(),
+            ];
+            let (result, _) = exchange_on(reads, now + Duration::from_secs(600));
+            assert_eq!(result.expect("done"), BOOTED.len(), "split at {split}");
+        }
+    }
+
     /// Whether or not its line ends, a guest failure fails the exchange.
     #[test]
     fn a_guest_failure_fails_the_exchange_even_unterminated() {
@@ -861,6 +977,96 @@ mod tests {
         let error = result.unwrap_err().to_string();
         assert!(error.contains("closed the serial port early"), "{error}");
         assert!(error.contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// #733: a guest that prints until the deadline leaves a backlog, and the time to catch up
+    /// must grow with it and not with its square. Counted in bytes searched, not in time.
+    #[test]
+    fn catching_up_after_the_deadline_searches_each_read_a_few_times_at_most() {
+        const READS: usize = 5_000;
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        for (printed, what) in [
+            ("[A]\n", "lines before `ready`"),
+            ("abcd", "one line before `ready`"),
+            ("[TTY ] ready\n[BOOT] ok\n", "lines after `ready`"),
+            ("[TTY ] ready\nok", "one line after `ready`"),
+            ("[TTY ] ready\n[TTY ] x", "one record"),
+        ] {
+            let (first, rest) = printed.split_at(printed.find("ready\n").map_or(0, |at| at + 6));
+            let (tx, rx) = mpsc::channel();
+            tx.send(read_at(first, early)).unwrap();
+            for _ in 0..READS {
+                tx.send(read_at(rest, early)).unwrap();
+            }
+            let mut transcript = Vec::new();
+            let searched = SEARCHED.get();
+            let result = exchange(&rx, &mut Vec::new(), &script(), deadline, &mut transcript);
+            let searched = SEARCHED.get() - searched;
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("timed out"), "{what}: {error}");
+            assert_eq!(transcript.len(), first.len() + READS * rest.len());
+            // At most three searches of a read (its line ends, `ready` or a record's start, a
+            // record's end), each with the end of the one before.
+            let bound = 3 * (transcript.len() + READS * READY.len());
+            assert!(searched <= bound, "{what}: {searched} bytes, not {bound}");
+        }
+    }
+
+    /// #733: records read as they arrive are those of the whole stream, however it is read.
+    #[test]
+    fn records_read_piece_by_piece_are_those_of_the_whole_stream() {
+        for stream in [
+            &b"ab[TTY ] one\ncd[TTY ] two\n\n[TT[TTY ] [TTY ] x\ne[TTY ] done\n[TTY ] thr"[..],
+            b"[TTY ] done \n[TTY ]done\n[TTY ] \n[TTY ] done",
+            &transcript(&script()),
+        ] {
+            for size in (1..=40).chain([stream.len()]) {
+                let mut scan = RecordScan::default();
+                for end in (size..stream.len() + size).step_by(size) {
+                    let read = &stream[..end.min(stream.len())];
+                    scan.read(read);
+                    let (_, records) = split_records(read);
+                    assert_eq!(scan.count, records.len(), "reads of {size}, {end}");
+                    assert_eq!(scan.done, records.iter().any(|record| record == DONE));
+                }
+            }
+        }
+    }
+
+    /// A stream whose reads each end a while after they started, and when.
+    struct SlowStream(mpsc::Sender<Instant>, usize);
+
+    impl Read for SlowStream {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.1 == 0 {
+                return Ok(0);
+            }
+            self.1 -= 1;
+            let started = Instant::now();
+            while Instant::now() <= started {
+                thread::yield_now();
+            }
+            buffer[0] = b'x';
+            self.0.send(Instant::now()).expect("receiver");
+            Ok(1)
+        }
+    }
+
+    /// The deadline rule rests on the stamp: it is taken once the read has returned, so output
+    /// that arrives after a deadline is never stamped before it.
+    #[test]
+    fn the_reader_stamps_a_read_once_it_has_returned() {
+        let (arrived_tx, arrived) = mpsc::channel();
+        let (tx, rx) = mpsc::channel();
+        let reader = spawn_serial_reader(SlowStream(arrived_tx, 20), tx);
+        reader.join().expect("reader");
+        let reads: Vec<SerialRead> = rx.iter().collect();
+        assert_eq!(reads.len(), 21);
+        for (read, arrived_at) in reads.iter().zip(arrived.iter()) {
+            assert!(matches!(read.event, SerialEvent::Bytes(_)));
+            assert!(read.received_at >= arrived_at);
+        }
     }
 
     #[test]
