@@ -5,7 +5,8 @@
 #   - upload-artifact is v3: Gitea does not implement the v4 artifact service.
 #   - apt-get runs without sudo when the job container is already root and has no sudo.
 #   - QEMU and OVMF are installed with plain apt-get, not .github/actions/install-qemu: that action
-#     caches the .deb files with actions/cache and keys on the GitHub runner image (#698).
+#     caches the .deb files with actions/cache and keys on the GitHub runner image (#698). The
+#     check that apt offers both packages (#737) is the action's own check-candidates.sh.
 # Every other step is a copy: a change to a step in pr.yml needs the same change here.
 name: Build
 
@@ -149,6 +150,9 @@ jobs:
           shards="$(for shard in 1 2 3 4; do bash scripts/run-tests.sh --exhaustive --list --shard "$shard/4"; done | sort)"
           test -n "$all"
           diff <(echo "$all") <(echo "$shards")
+
+      - name: QEMU package check (#737)
+        run: bash .github/actions/install-qemu/check-candidates-test.sh
 
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
@@ -584,6 +588,7 @@ jobs:
         run: |
           if command -v sudo >/dev/null; then sudo=sudo; else sudo=; fi
           $sudo apt-get update
+          bash .github/actions/install-qemu/check-candidates.sh qemu-system-x86 ovmf
           $sudo apt-get install -y qemu-system-x86 ovmf
 
       - name: cs run under QEMU
@@ -616,6 +621,7 @@ jobs:
         run: |
           if command -v sudo >/dev/null; then sudo=sudo; else sudo=; fi
           $sudo apt-get update
+          bash .github/actions/install-qemu/check-candidates.sh qemu-system-x86 ovmf
           $sudo apt-get install -y qemu-system-x86 ovmf
 
       # test-m9 and test-m10 run each of their constituents once; --exhaustive does not repeat them.

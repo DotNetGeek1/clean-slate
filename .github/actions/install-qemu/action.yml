@@ -8,6 +8,8 @@ description: "Installs qemu-system-x86 and ovmf through apt, with the downloaded
 # only compares the size of a file already in its archives directory. The archives directory
 # is a runner-owned one under runner.temp (actions/cache runs as the runner user, apt as root);
 # only its *.deb files are cached, never apt's lock file or partial/ directory.
+# check-candidates.sh stops the job with the runner's apt sources and the likely cause when the
+# updated index does not offer the packages (#737). It repairs nothing: such a runner needs a re-run.
 
 runs:
   using: composite
@@ -21,6 +23,7 @@ runs:
         set -euo pipefail
         packages="qemu-system-x86 ovmf"
         sudo apt-get update
+        bash "$GITHUB_ACTION_PATH/check-candidates.sh" $packages
         mkdir -p "$ARCHIVES"
         # Each line is 'URI' file size HASH; the URI (the mirror) is left out of the key.
         sudo apt-get install -y --print-uris -o Dir::Cache::Archives="$ARCHIVES" $packages \
