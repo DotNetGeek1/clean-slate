@@ -15,6 +15,8 @@
 //! transcript never showed the banner ([`GuestRebootDetector::require_kernel_banner`]): rewording
 //! or dropping the banner fails every such lane at once instead of quietly disabling the check.
 
+use crate::marker_spec::note_searched;
+
 /// Printed by OVMF's boot manager for each boot option it tries.
 pub(crate) const FIRMWARE_BOOT_BANNER: &[u8] = b"BdsDxe: loading Boot";
 /// The kernel's first line, printed once per boot.
@@ -93,6 +95,7 @@ impl GuestRebootDetector {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    note_searched(haystack.len());
     haystack
         .windows(needle.len())
         .position(|window| window == needle)

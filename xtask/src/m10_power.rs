@@ -421,6 +421,8 @@ mod tests {
             assert_eq!(kernel_banners(&output), 1 + usize::from(ended));
             let bound = output.len() + (READS + 3) * BANNER.len();
             assert!(searched <= bound, "{searched} bytes, not {bound}");
+            // Fewer means that something else looked for the banners.
+            assert!(searched >= output.len(), "only {searched} bytes");
         }
     }
 

@@ -1119,20 +1119,41 @@ queued:
 The first and the last take their events from `next_acceptance_event`, the others from
 `receive_until` (`serial_input_lane.rs`). In the loops that type steps, a step's own timeout
 (60 s in most) is a deadline of the same kind: output read before it completes the step however
-late the loop gets to it, and output read after it does not, though it stays in the transcript
-for the waits that follow. A `test-system` step that must stay complete for a while (1 s or 3 s),
-and became so in time, may finish that while past its timeout; what the guest prints then can
-only fail it.
+late the loop gets to it, and output read after it does not. A `test-system` step that must stay
+complete for a while (1 s or 3 s), and became so in time, may finish that while past its timeout;
+what the guest prints then can only fail it, and is looked at before the step counts even when the
+host stalled until that while was over.
 
-A complete guest failure line, a reboot, a forbidden line or a closed serial port fails the lane
-whenever a loop takes it in, on time or not. When a step or a wait is complete and its time is up,
-the loop also takes what is queued behind that point (up to 64 KiB more) before it types the next
-step or passes: this output cannot complete anything already waited for or be counted as the next
-step's, but it is checked and saved like the rest. `Session` keeps what was read at or after the
-lane deadline out of every later wait, and out of the transcript a lane checks as a whole. Once
-QEMU's exit has been seen in time, `Session` takes all it printed until the port closes. The scans
-on each read, also in `test-serial-input` and `test-m10-power`, cover only what is new, so a loop
-catches up with a guest that printed until the deadline in a time that grows with the backlog.
+In those loops a complete guest failure line, a reboot the lane did not ask for, a line the lane
+forbids or a closed serial port fails the lane whenever the loop takes it in, on time or not. The
+port may close where QEMU's exit is what is awaited: in `Session::wait_for_exit`, and in
+`test-serial-input` once the `done` record has arrived. (`run_session` checks its output once QEMU
+has ended, and expects both readers to end with it.)
+
+When the pass that decides a step or a wait finds its time up and nothing read in time left, the
+loop also takes what is queued behind that point before it types the next step or passes. None of
+it completes what was waited for, but it is checked and saved like the rest:
+
+- The two `converse` loops take up to 64 KiB more, and put it before the next step, which never
+  sees it.
+- `Session` takes up to 64 KiB read before the lane deadline, which later waits see unless the lane
+  has marked a new start (typing does), then up to 64 KiB read at or after it, which no later wait
+  sees and which is not in the transcript a lane checks as a whole.
+
+Each limit is checked after a read is added, so the last read (at most 4 KiB) can pass it. A pass
+that stopped at its own 64 KiB limit takes nothing behind it, even if the time is up: when it
+completes the step or the wait, the rest is left for the next one, as output of that one, and after
+the last one it is never read. The loops had this limit before #733 too.
+
+Once QEMU's exit has been seen in time, `Session::wait_for_exit` takes all QEMU printed until the
+port closes, whenever it was read, and it is all in the transcript a lane checks, past the lane
+deadline too. If the port does not close, the wait ends at its timeout or 10 s after the exit was
+seen, whichever is later, with what had been read by then. `Session::finish` also fails the lane on
+a failure line that never ended, if it is the last thing taken in.
+
+The scans on each read, also in `test-serial-input` and `test-m10-power`, cover only what is new, so
+a loop catches up with a guest that printed until the deadline in a time that grows with the
+backlog.
 
 Past the deadline the shared loop only drains what is already queued:
 

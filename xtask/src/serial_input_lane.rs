@@ -839,6 +839,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{keep_printing, read_at};
     use super::*;
+    use crate::guest_reboot::KERNEL_BOOT_BANNER;
     use crate::marker_spec::SEARCHED;
 
     const POLL: Duration = Duration::from_millis(50);
@@ -961,7 +962,12 @@ mod tests {
         let now = Instant::now();
         let deadline = now + Duration::from_secs(600);
         let (result, _) = exchange_on(
-            vec![read_at(BOOTED, now), read_at("[X] FAIL boom\n", now)],
+            vec![
+                read_at(BOOTED, now),
+                read_at("[X] FAIL boom\n", now),
+                // Ends the exchange if the failure did not.
+                SerialEvent::Closed.into(),
+            ],
             deadline,
         );
         let error = result.unwrap_err().to_string();
@@ -1006,10 +1012,15 @@ mod tests {
             let error = result.unwrap_err().to_string();
             assert!(error.contains("timed out"), "{what}: {error}");
             assert_eq!(transcript.len(), first.len() + READS * rest.len());
-            // At most three searches of a read (its line ends, `ready` or a record's start, a
-            // record's end), each with the end of the one before.
-            let bound = 3 * (transcript.len() + READS * READY.len());
+            // A read goes through at most six searches (its line ends, two passes over the lines
+            // that ended, a reboot, `ready` or a record's start, a record's end), each with the
+            // end of the read before.
+            let bound = 6 * (transcript.len() + READS * KERNEL_BOOT_BANNER.len());
             assert!(searched <= bound, "{what}: {searched} bytes, not {bound}");
+            // And at least three (its line ends, a reboot, `ready` or a record): fewer means that
+            // something else looked for one of them.
+            let least = 3 * transcript.len();
+            assert!(searched >= least, "{what}: {searched} bytes, not {least}");
         }
     }
 
@@ -1017,7 +1028,7 @@ mod tests {
     #[test]
     fn records_read_piece_by_piece_are_those_of_the_whole_stream() {
         for stream in [
-            &b"ab[TTY ] one\ncd[TTY ] two\n\n[TT[TTY ] [TTY ] x\ne[TTY ] done\n[TTY ] thr"[..],
+            &b"ab[TTY ] one\ncd[TTY ] two\n\n[TT[TTY ] [TTY ] x\ne[TTY ] done\n[TTY ] x\n[TTY ] thr"[..],
             b"[TTY ] done \n[TTY ]done\n[TTY ] \n[TTY ] done",
             &transcript(&script()),
         ] {

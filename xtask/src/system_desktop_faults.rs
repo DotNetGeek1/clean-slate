@@ -46,7 +46,8 @@ pub(crate) type Check<'a, S> = dyn FnMut(usize, &str, Option<&S>) -> Result<S, S
 /// double-fault stack is 16 KiB, so a handler anywhere on it has all of it.
 const CPU_STATE_STACK_PAGES: u64 = 4;
 const CPU_STATE_COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long after QEMU's exit its serial port may take to close once the wait has timed out.
+/// How long after QEMU's exit was seen its serial port may take to close, past the wait's timeout
+/// too.
 const PORT_CLOSE_WAIT: Duration = Duration::from_secs(10);
 
 /// The `info registers` lines worth printing in the lane's own output: where the CPU is
@@ -502,19 +503,48 @@ impl Session {
     ///
     /// QEMU's last output can still be on its way through the reader when its exit is seen, so
     /// the output is then taken until the reader reports the port closed, whenever it was read.
+    /// If that never comes, the wait ends at its timeout or [`PORT_CLOSE_WAIT`] after the exit was
+    /// seen, whichever is later, even if output still arrives: what the reader has read by then is
+    /// taken and checked, and no more. As the exit is seen before the timeout, that is at most
+    /// [`PORT_CLOSE_WAIT`] past the timeout, and the time to take that output.
     pub(crate) fn wait_for_exit(
         &mut self,
         waiting: &str,
         timeout: Duration,
     ) -> Result<ExitStatus, XtaskError> {
+        self.wait_for_exit_and_close(waiting, timeout, PORT_CLOSE_WAIT)
+    }
+
+    /// [`Self::wait_for_exit`], with the time the port may take to close.
+    fn wait_for_exit_and_close(
+        &mut self,
+        waiting: &str,
+        timeout: Duration,
+        port_close_wait: Duration,
+    ) -> Result<ExitStatus, XtaskError> {
         const POLL: Duration = Duration::from_millis(50);
         let until = (Instant::now() + timeout).min(self.deadline);
         let mut serial_open = true;
         // QEMU's status, and when it was seen.
-        let mut exited = None;
+        let mut exited: Option<(ExitStatus, Instant)> = None;
         loop {
             let from = self.transcript.len();
-            if serial_open {
+            let now = Instant::now();
+            // The port should close with QEMU; do not wait for it forever.
+            let last = exited.is_some_and(|(_, seen)| now >= until.max(seen + port_close_wait));
+            if last {
+                // All the reader had read by now, however much: it ends at the first read after.
+                let received = receive_until(
+                    &self.rx,
+                    now,
+                    Duration::ZERO,
+                    usize::MAX,
+                    &mut self.transcript,
+                );
+                if let Received::Deadline(Some(late)) = received {
+                    self.transcript.extend_from_slice(&late.bytes);
+                }
+            } else if serial_open {
                 let mut received = receive_until(
                     &self.rx,
                     until,
@@ -533,8 +563,7 @@ impl Session {
             } else {
                 std::thread::sleep(POLL);
             }
-            let quiet = self.transcript.len() == from;
-            if !quiet {
+            if self.transcript.len() > from {
                 self.flush_output(from);
                 self.check_new(self.transcript.len(), waiting)?;
             }
@@ -545,13 +574,7 @@ impl Session {
                     .map(|status| (status, Instant::now()));
             }
             match exited {
-                Some((status, _)) if !serial_open => return Ok(status),
-                // The port should close with QEMU; past the timeout, do not wait for it forever.
-                Some((status, seen))
-                    if quiet && Instant::now() >= until && seen.elapsed() >= PORT_CLOSE_WAIT =>
-                {
-                    return Ok(status)
-                }
+                Some((status, _)) if !serial_open || last => return Ok(status),
                 Some(_) => {}
                 None if Instant::now() >= until => {
                     let qemu = match self.child.try_wait()? {
@@ -574,12 +597,11 @@ impl Session {
         if let Err(missing) = self.reboot.require_kernel_banner() {
             return self.fail(missing);
         }
-        // Output past the lane deadline is in no [`Self::transcript`] a lane checked as a whole,
-        // so an unterminated failure line at its end is looked for here.
-        if self.usable().len() < self.transcript.len() {
-            if let Some(failure) = first_guest_failure_in_bytes(&self.transcript, true) {
-                return self.fail(format!("{failure:?} printed after the lane deadline"));
-            }
+        // The waits leave an unterminated line alone, as it may still turn out harmless. At the
+        // end it is taken as it is. Only the `m7-tls` self-test prints a harmless line that is a
+        // failure when cut short (`FAIL-CLOSED`), and no session boots that.
+        if let Some(failure) = first_guest_failure_in_bytes(&self.transcript, true) {
+            return self.fail(format!("{failure:?} printed last"));
         }
         self.save()?;
         Ok(self.transcript)
@@ -969,6 +991,65 @@ mod tests {
                 assert!(exit.expect("QEMU exited in time").success());
                 assert!(session.transcript().contains("b\n[PWR ] off slp_typ=0/0\n"));
                 assert!(session.transcript().ends_with(last));
+            }
+        }
+    }
+
+    /// A failure whose line never ends, read before the lane deadline, fails the session at its
+    /// end, whether it came in time for the last wait or was queued behind it.
+    #[test]
+    fn an_unterminated_failure_at_the_end_fails_the_session() {
+        let now = Instant::now();
+        for (last, fails) in [("[X] FAIL-CLOSED ok", false), ("[X] FAIL boom", true)] {
+            for read in [now, now + HOUR / 2] {
+                let (tx, mut session, _guest) = session(running_child(), now + HOUR);
+                let boot = "[BOOT] UEFI memory map acquired\none\n";
+                tx.send(read_at(boot, now)).unwrap();
+                tx.send(read_at(last, read)).unwrap();
+                session
+                    .wait("one", Duration::from_secs(60), &mut wants("one"))
+                    .expect("the wait's line was read in time");
+                match session.finish() {
+                    Ok(whole) => {
+                        assert!(!fails);
+                        assert!(whole.ends_with(last.as_bytes()));
+                    }
+                    Err(error) => {
+                        assert!(fails, "{error}");
+                        assert!(error.to_string().contains("[X] FAIL boom"), "{error}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// QEMU has exited but its port never closes, silent or not: the wait ends at its timeout or
+    /// once the port has had its time to close, whichever is later.
+    #[test]
+    fn a_port_that_stays_open_after_the_exit_ends_the_wait_at_its_limit() {
+        const LONG: Duration = Duration::from_secs(2);
+        for prints in [false, true] {
+            for (timeout, port_close_wait) in [(LONG / 2, LONG), (LONG, Duration::ZERO)] {
+                let mut child = ReapOnDrop(helper_child());
+                child.0.wait().expect("helper exit");
+                let (tx, mut session, _guest) = session(child, Instant::now() + HOUR);
+                // Keeps the port open far longer than the limit, not forever: a wait with no
+                // limit fails the test and does not hang it.
+                let port = thread::spawn(move || {
+                    let opened = Instant::now();
+                    while opened.elapsed() < Duration::from_secs(30) {
+                        if prints && tx.send(read_at("tick\n", Instant::now())).is_err() {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    drop(tx);
+                });
+                let started = Instant::now();
+                let exit = session.wait_for_exit_and_close("power-off", timeout, port_close_wait);
+                assert!(started.elapsed() >= LONG);
+                assert!(!port.is_finished(), "ended only when the port closed");
+                assert!(exit.expect("QEMU exited in time").success());
             }
         }
     }

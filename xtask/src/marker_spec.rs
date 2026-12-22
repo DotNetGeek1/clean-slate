@@ -316,6 +316,7 @@ pub fn first_guest_failure(output: &str, include_tail: bool) -> Option<&str> {
 
 /// [`first_guest_failure`] over a raw serial transcript.
 pub fn first_guest_failure_in_bytes(transcript: &[u8], include_tail: bool) -> Option<String> {
+    note_searched(transcript.len());
     let text = String::from_utf8_lossy(transcript);
     first_guest_failure(&text, include_tail).map(str::to_owned)
 }
@@ -366,7 +367,8 @@ impl GuestFailureScan {
         {
             self.line_start = scanned + end + 1;
         }
-        start..self.line_start.max(start)
+        // Both within the transcript, though it broke the contract and shrank.
+        start..self.line_start.clamp(start, transcript.len())
     }
 }
 
@@ -387,6 +389,7 @@ pub(crate) fn note_searched(bytes: usize) {
 }
 
 fn complete_lines(output: &str, include_tail: bool) -> &str {
+    note_searched(output.len());
     match output.rfind('\n') {
         _ if include_tail => output,
         Some(end) => &output[..=end],
@@ -1096,8 +1099,9 @@ mod tests {
         }
     }
 
-    /// #733: the scan goes through each byte once however it is read and whether or not its line
-    /// ends, and reports a failure on the read that ends its line.
+    /// #733: the scan looks for the line ends in each byte once, and reads (decodes, then
+    /// searches) each line once, when it ends, however it is read. It reports a failure on the
+    /// read that ends its line.
     #[test]
     fn the_failure_scan_reads_each_byte_once_even_without_line_ends() {
         let transcript = format!("ok\n{}[X] FAIL boom\nafter", "x".repeat(20_000)).into_bytes();
@@ -1111,7 +1115,17 @@ mod tests {
             }
         }
         assert_eq!(found, [(line_end, "[X] FAIL boom".to_owned())]);
-        assert_eq!(SEARCHED.get() - searched, transcript.len());
+        assert_eq!(SEARCHED.get() - searched, transcript.len() + 2 * line_end);
+    }
+
+    /// A buffer that shrank breaks the contract, but is read as far as it goes.
+    #[test]
+    fn a_failure_scan_of_a_shrunk_transcript_does_not_panic() {
+        let mut scan = GuestFailureScan::default();
+        assert_eq!(scan.next_in(b"[BOOT] ok\n[KERN] ok\n"), None);
+        assert_eq!(scan.next_in(b"[BOOT]"), None);
+        assert_eq!(scan.next_unexpected_in("", MarkerSet::Ordered(&[])), None);
+        assert_eq!(scan.scanned(), 0);
     }
 
     #[test]

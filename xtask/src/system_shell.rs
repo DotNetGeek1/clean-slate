@@ -742,7 +742,7 @@ fn converse(
         match progress {
             Ok(next) => {
                 state = Some(next);
-                let mut note = "";
+                let mut note = "the lane deadline has passed";
                 if expired {
                     // The step was decided without it, but it can still fail the lane. It is read
                     // before the next step is typed, so it belongs before that one's output.
@@ -1114,6 +1114,22 @@ mod tests {
         assert!(error.contains("timed out in \"boot\""), "{error}");
         assert!(
             error.contains("still printing after the deadline"),
+            "{error}"
+        );
+        assert_eq!(typed, 0);
+    }
+
+    /// A pass that ends at its byte limit reads nothing behind it. Past the deadline the error
+    /// still says why the next step was not typed.
+    #[test]
+    fn a_boot_that_fills_a_pass_past_the_deadline_is_reported_with_a_reason() {
+        let deadline = Instant::now();
+        let early = deadline - Duration::from_secs(5);
+        let boot = format!("{}\n{}", "x".repeat(MAX_RECEIVE_BYTES), kernel_boot());
+        let (result, typed) = converse_with(vec![(boot, early)], good_segments(), deadline);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("not typed yet; the lane deadline has passed; tail"),
             "{error}"
         );
         assert_eq!(typed, 0);
