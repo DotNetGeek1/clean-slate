@@ -1384,7 +1384,7 @@ fn forty_eight_ends_at_once_are_acknowledgeable_within_the_bound() {
             } else {
                 load.rig.refuse_abandonments(true);
             }
-            let bound = bound(records, refused_first);
+            let bound = bound_beside_cleanup(records, refused_first);
             while !load.waiting.is_empty() {
                 assert!(load.served <= bound * HOUSEKEEPING_EVERY, "{label}");
                 if stuck > 0 {
@@ -1443,7 +1443,7 @@ fn forty_eight_slots_kept_occupied_acknowledge_every_end_within_the_bound() {
         assert!(load.acknowledged > KERNEL_SLOTS, "{}", load.acknowledged);
         load.report(
             &format!("48 slots kept occupied, backlog {records} at the start"),
-            bound(records, false),
+            bound_beside_cleanup(records, false),
         );
     }
 }
@@ -1539,7 +1539,7 @@ fn forty_eight_ends_are_acknowledged_after_a_device_failure_suspended_housekeepi
             rig,
             measured,
             arming,
-            bound(records, false),
+            bound_beside_cleanup(records, false),
             &format!("after a device failure, {held} stuck ends, backlog {records}"),
         );
         let coordinator = rig.service.coordinator().unwrap();
@@ -1581,7 +1581,7 @@ fn forty_eight_ends_are_acknowledged_after_housekeeping_was_blocked_for_space() 
             rig,
             &sessions,
             arming,
-            bound(0, refused_first),
+            bound_beside_cleanup(0, refused_first),
             &format!("after cleanup was blocked, refused first: {refused_first}"),
         );
         let coordinator = rig.service.coordinator().unwrap();
