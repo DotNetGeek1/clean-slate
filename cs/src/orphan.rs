@@ -245,7 +245,22 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
     use super::*;
+
+    /// Held by each test that locks a file or starts a process, for its whole length (#750).
+    /// On Linux a started process has a copy of every open file between `fork` and `exec`, and
+    /// a file's lock lasts until its last copy closes: a lock another test drops in that moment
+    /// would still look held.
+    static LOCKS_AND_PROCESSES: Mutex<()> = Mutex::new(());
+
+    /// Waits for this test's turn. A test that failed in its turn does not fail the others.
+    fn take_turn() -> MutexGuard<'static, ()> {
+        LOCKS_AND_PROCESSES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 
     /// A scratch directory, removed when the test ends.
     struct Root(PathBuf);
@@ -280,6 +295,7 @@ mod tests {
 
     #[test]
     fn only_a_dead_runs_old_unlocked_directory_is_removed() {
+        let _turn = take_turn();
         let root = Root::new("sweep");
         let old = Duration::from_secs(120);
         let dead = root.boot_dir("cs-run-1-dead", true, old);
@@ -312,6 +328,7 @@ mod tests {
 
     #[test]
     fn a_held_lock_is_exclusive_until_dropped() {
+        let _turn = take_turn();
         let root = Root::new("hold");
         let dir = root.0.join("cs-run-5-mine");
         fs::create_dir_all(&dir).unwrap();
@@ -327,6 +344,7 @@ mod tests {
     #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn a_child_tied_to_cs_starts_and_is_tied() {
+        let _turn = take_turn();
         // The tie itself is proven by `cs/tests/run.rs` killing `cs` under QEMU; here only
         // that a tied command still starts and runs to its end.
         let mut command = if cfg!(windows) {
