@@ -22,12 +22,12 @@ use clean_slate_native_abi::directory::{
 use clean_slate_service_fixtures::audit_service::AUDIT_STORE_DIRECTORY_ID;
 use clean_slate_store::home_migration::migrate_home_tables;
 use clean_slate_store::slatefs::{
-    commit_objects, read_objects, DatasetClass, MountOptions, NameCheck, ObjectError, ObjectKind,
-    Scope, Volume, OBJECT_ID_BASE, PAGE_SIZE,
+    commit_objects, read_objects, session_end_space, DatasetClass, MountOptions, NameCheck,
+    ObjectError, ObjectKind, Scope, SessionEndSpace, Volume, OBJECT_ID_BASE, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_migrate::{
-    blockers, manifest_digest, migrate, verify, Activation, Blocker, Conflict, DatasetRole,
-    Manifest, MigrationError, MigrationNames, Origin, SkipReason, LINUX_TMP_FIRST_ID,
+    blockers, manifest_digest, migrate, target_space, verify, Activation, Blocker, Conflict,
+    DatasetRole, Manifest, MigrationError, MigrationNames, Origin, SkipReason, LINUX_TMP_FIRST_ID,
 };
 use clean_slate_store::{ObjectStore, ROOT_FOLDER_ID, TREE_ID_BASE};
 use slatefs_testkit::{format_device, Disk};
@@ -1197,4 +1197,234 @@ fn an_encrypted_target_without_keys_is_refused_unwritten() {
     );
     source.assert_untouched(PRE_509);
     assert_eq!(volume.generation(), before);
+}
+
+// ---------------------------------------------------------------------------------------
+// The session-end reserve (#722).
+// ---------------------------------------------------------------------------------------
+
+/// Blocks of the v4 source the reserve tests fill an 8 MiB target from.
+const FULL_SOURCE_BLOCKS: u64 = 40_000;
+/// What [`TARGET`] (2,048 pages) must keep at the service's limit of 16 temporaries, worked out
+/// by hand: twice the commit floor of 32, and 2,048 / 64 for one abandonment commit.
+const TARGET_REQUIRED: u64 = 2 * 32 + 32;
+
+/// A v4 store whose `home` holds one file of `pages` pages.
+fn source_of(pages: u64) -> (Vec<u8>, Vec<u8>) {
+    let bytes: Vec<u8> = (0..pages * PAGE_SIZE as u64)
+        .map(|n| (n % 251) as u8)
+        .collect();
+    let image = v4_image(FULL_SOURCE_BLOCKS, |store| {
+        let home = store.create_folder(ROOT_FOLDER_ID, "home").unwrap();
+        let file = store.create_file(home, "big").unwrap();
+        store.write_object(file, "big", &bytes).unwrap();
+    });
+    (image, bytes)
+}
+
+fn reserve_target(encrypted: bool) -> Volume<FaultDevice> {
+    if encrypted {
+        let mut volume = encrypted_target();
+        volume.attach_keys(slatefs_testkit::keys_for(&[0])).unwrap();
+        volume
+    } else {
+        target()
+    }
+}
+
+/// Migrates a file of `pages` pages to a fresh [`TARGET`]; the source is untouched whatever
+/// comes back.
+fn migrate_pages(
+    pages: u64,
+    encrypted: bool,
+) -> (
+    Result<clean_slate_store::slatefs_migrate::Migration, MigrationError>,
+    Volume<FaultDevice>,
+) {
+    let (image, _) = source_of(pages);
+    let mut source = Watched::new(geometry(FULL_SOURCE_BLOCKS), &image);
+    let mut volume = reserve_target(encrypted);
+    let result = migrate(&mut source, &mut volume, &Nfc);
+    source.assert_untouched(&image);
+    (result, volume)
+}
+
+/// The file size, in pages, whose migration leaves the target exactly at the requirement.
+fn exact_pages(encrypted: bool) -> u64 {
+    // Low enough that the whole source fits; an encrypted target also holds key records.
+    let mut pages = 1_750;
+    for _ in 0..8 {
+        let (result, volume) = migrate_pages(pages, encrypted);
+        assert_ne!(result, Err(MigrationError::Target(ObjectError::NoSpace)));
+        let space = target_space(&volume);
+        assert_eq!(space.required, TARGET_REQUIRED);
+        if space.available == space.required {
+            return pages;
+        }
+        pages = pages + space.available - space.required;
+    }
+    panic!("no file size leaves the target exactly at its requirement");
+}
+
+fn the_reserve_boundary(encrypted: bool) {
+    let exact = exact_pages(encrypted);
+    // Exactly at the requirement: migrated, and verified again.
+    let (migration, mut volume) = migrate_pages(exact, encrypted);
+    let migration = migration.unwrap();
+    assert_eq!(target_space(&volume).shortfall(), 0);
+    verify(&mut volume, &migration.manifest, &Nfc).unwrap();
+    // One page more of source: one page short, with the figures.
+    let (result, mut volume) = migrate_pages(exact + 1, encrypted);
+    let space = SessionEndSpace {
+        available: TARGET_REQUIRED - 1,
+        required: TARGET_REQUIRED,
+    };
+    let error = result.unwrap_err();
+    assert_eq!(error, MigrationError::BelowSessionEndReserve(space));
+    let text = error.to_string();
+    for part in ["95 pages available", "96 required", "1 short"] {
+        assert!(text.contains(part), "{text}");
+    }
+    // Everything else fitted and is as recorded: the same source on a larger target gives the
+    // manifest (the same IDs), and against it `verify` finds the space and nothing else.
+    let (image, bytes) = source_of(exact + 1);
+    let mut source = Watched::new(geometry(FULL_SOURCE_BLOCKS), &image);
+    let larger = Disk::new(512, 512, 4096);
+    let mut device = larger.device(FaultConfig::default());
+    format_device(&mut device, &larger).unwrap();
+    let mut roomy = Volume::mount(device, MountOptions::default()).unwrap();
+    let manifest = migrate(&mut source, &mut roomy, &Nfc).unwrap().manifest;
+    let user = dataset_of(&manifest, DatasetRole::User);
+    assert_eq!(
+        dataset_tree(&mut volume, user).get("home/big"),
+        Some(&Some(bytes))
+    );
+    let failure = verify(&mut volume, &manifest, &Nfc).unwrap_err();
+    assert_eq!(failure.check, "session-end reserve");
+    assert_eq!(failure.space, Some(space));
+    // It is no target for a second attempt either.
+    assert_eq!(
+        migrate(&mut source, &mut volume, &Nfc),
+        Err(MigrationError::TargetNotEmpty)
+    );
+    source.assert_untouched(&image);
+}
+
+#[test]
+fn a_plain_target_passes_at_the_session_end_reserve_and_fails_one_page_below() {
+    the_reserve_boundary(false);
+}
+
+#[test]
+fn an_encrypted_target_passes_at_the_session_end_reserve_and_fails_one_page_below() {
+    the_reserve_boundary(true);
+}
+
+/// The target is checked for the limit the service runs with, and another limit changes what
+/// the same target needs: 17 temporaries take two abandonment commits, 64 take four.
+#[test]
+fn the_required_reserve_is_for_the_services_temporary_limit_and_follows_it() {
+    let service = clean_slate_store::slatefs_service::service_options().max_temporaries;
+    let (migration, volume) = migrate_pages(exact_pages(false), false);
+    assert!(migration.is_ok());
+    let at = |limit| session_end_space(volume.allocator(), limit);
+    assert_eq!(target_space(&volume), at(service));
+    assert!(at(16).is_met());
+    assert_eq!(at(17).required, TARGET_REQUIRED + 32);
+    assert_eq!(at(17).shortfall(), 32);
+    assert_eq!(at(64).required, TARGET_REQUIRED + 3 * 32);
+    assert_eq!(at(64).shortfall(), 3 * 32);
+}
+
+/// Out of space part-way: the error is the engine's, its text says what is left, and the
+/// figures of the last commit come from the target.
+#[test]
+fn a_target_that_runs_out_part_way_says_so_and_still_gives_its_figures() {
+    for encrypted in [false, true] {
+        let (result, volume) = migrate_pages(2_100, encrypted);
+        let error = result.unwrap_err();
+        assert_eq!(error, MigrationError::Target(ObjectError::NoSpace));
+        let text = error.to_string();
+        assert!(text.contains("ran out of space"), "{text}");
+        assert!(text.contains("partial import"), "{text}");
+        let space = target_space(&volume);
+        let counters = volume.allocator().counters();
+        assert_eq!(space.available, counters.free + counters.retired);
+        assert_eq!(space.required, TARGET_REQUIRED);
+    }
+}
+
+/// The capability the served-migration test's client holds: the whole user dataset.
+struct UserDataset(u64);
+
+impl clean_slate_store::slatefs_service::CapabilityScopes for UserDataset {
+    fn scope(&mut self, _: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
+        Some(Scope::dataset(self.0))
+    }
+}
+
+/// A small volume (8 MiB) still migrates, mounts and is served: a fixture's import with room to
+/// spare gets the size warning only, and so does one left exactly at its requirement (the
+/// first start's own commit does not lower S there).
+#[test]
+fn a_small_migrated_volume_is_served_with_the_size_warning_only() {
+    use clean_slate_native_abi::storage_v2::{V2Completion, V2Header, V2Op, V2Status};
+    use clean_slate_store::slatefs_service::{
+        service_format_request, Attested, Notice, SlateService, V2Request,
+    };
+    let (full, _) = source_of(exact_pages(false));
+    for (blocks, image) in [(256, PRE_509), (FULL_SOURCE_BLOCKS, &full[..])] {
+        let device = TARGET.device(FaultConfig::default());
+        let request = service_format_request(512, TARGET.pages, *b"served-migration");
+        clean_slate_store::slatefs::format(&mut device.clone(), &request).unwrap();
+        let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
+        let mut source = Watched::new(geometry(blocks), image);
+        let migration = migrate(&mut source, &mut volume, &Nfc).unwrap();
+        source.assert_untouched(image);
+        drop(volume);
+        let user = dataset_of(&migration.manifest, DatasetRole::User);
+        let mut service = SlateService::start(device, None, UserDataset(user));
+        assert!(service.is_serving());
+        assert_eq!(
+            service.take_notices(),
+            vec![
+                Notice::Serving {
+                    boot_epoch: 1,
+                    resumed: false
+                },
+                Notice::SmallVolume {
+                    pages: TARGET.pages
+                }
+            ]
+        );
+        // The migrated home folder answers to its kept identity.
+        let home = migration
+            .manifest
+            .entries
+            .iter()
+            .find(|e| e.name == b"home")
+            .unwrap();
+        let mut header = V2Header::new(V2Op::Lookup);
+        header.object_id = home.parent;
+        header.epoch = migration
+            .manifest
+            .datasets
+            .iter()
+            .find(|d| d.dataset == user)
+            .unwrap()
+            .epoch;
+        header.input_len = 4;
+        let attested = Attested {
+            holder: 40,
+            session: 7,
+            capability: 1,
+            rights: 0,
+            capacity: 65_536,
+            epoch: 0,
+        };
+        let mut out = vec![0u8; 65_536];
+        let written = service.serve(&V2Request { header, attested }, b"home", &mut out);
+        let completion = V2Completion::decode(&out[..written]).unwrap();
+        assert_eq!(completion.status, V2Status::Ok);
+    }
 }

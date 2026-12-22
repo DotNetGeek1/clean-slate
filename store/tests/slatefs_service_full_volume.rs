@@ -9,18 +9,19 @@ mod slatefs_testkit;
 
 use std::collections::BTreeMap;
 
-use clean_slate_block::fault_device::{FaultConfig, FaultDevice};
+use clean_slate_block::fault_device::{FailedFlush, FaultConfig, FaultDevice};
+use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_native_abi::storage_v2::{
     V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES, V2_MAX_DATA_BYTES,
     V2_MAX_SLICE_BYTES,
 };
 use clean_slate_store::slatefs::{
     commit_objects, format, CoordinatorFaults, DatasetClass, MountOptions, ObjectInfo, ObjectKind,
-    Scope, Volume,
+    Scope, SessionEndSpace, Volume, MAX_IO_BYTES, RESERVE_FULL_VOLUME_PAGES,
 };
 use clean_slate_store::slatefs_service::{
-    service_format_request, Attested, CapabilityScopes, ServiceNames, SessionEnd, SlateService,
-    V2Request,
+    service_format_request, Attested, CapabilityScopes, NoAliases, Notice, ServiceNames,
+    SessionEnd, SlateService, V2Request,
 };
 use slatefs_testkit::{Disk, UUID};
 
@@ -388,4 +389,176 @@ fn stuck_ends_retried_on_every_idle_step_write_nothing_after_the_first_reclaim()
     assert_eq!(after, settled, "retries of stuck ends wrote");
     assert_eq!(service.ended_sessions().1, holders.len());
     assert!(service.take_acknowledgeable().is_empty());
+}
+
+// --- Notices about the reserve (#722) -----------------------------------------------------
+
+/// Starts a new boot and returns the notices of the start.
+fn start_noticed(fixture: &Fixture) -> (Service, Vec<Notice>) {
+    let scopes = Scopes(BTreeMap::from([(CAP, fixture.scope)]));
+    let mut service = SlateService::start(fixture.device.clone(), None, scopes);
+    let notices = service.take_notices();
+    assert!(service.is_serving(), "{notices:?}");
+    (service, notices)
+}
+
+fn below_reserve(notices: &[Notice]) -> Vec<SessionEndSpace> {
+    notices
+        .iter()
+        .filter_map(|notice| match notice {
+            Notice::BelowSessionEndReserve(space) => Some(*space),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A volume filled by the rule before #717 mounts, says it is below the reserve, serves and
+/// refuses as before, says it once (a reopen included), and no longer says it when started
+/// again after space was freed.
+#[test]
+fn a_volume_filled_by_the_old_rule_is_served_with_a_notice_until_space_is_freed() {
+    let fixture = provision();
+    let mut service = start(&fixture);
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults {
+            no_abandonment_reserve: true,
+            ..CoordinatorFaults::default()
+        });
+    fill(&mut service, &fixture.home, 0, 0);
+    drop(service);
+
+    let (mut service, notices) = start_noticed(&fixture);
+    let below = below_reserve(&notices);
+    assert_eq!(below.len(), 1, "{notices:?}");
+    let space = below[0];
+    let allocator = service.coordinator().unwrap().volume().allocator();
+    let counters = allocator.counters();
+    assert_eq!(space.available, counters.free + counters.retired);
+    // 16 MiB: 4,096 / 64 pages above twice the floor.
+    assert_eq!(space.required, 2 * allocator.commit_floor() + 64);
+    assert!(space.available < space.required, "{space:?}");
+    let notice = Notice::BelowSessionEndReserve(space);
+    let text = notice.to_string();
+    for part in [
+        format!("{} pages are available", space.available),
+        format!("{} are needed", space.required),
+        format!("({} short)", space.required - space.available),
+        "session ends may stall".to_owned(),
+        "Free that much space".to_owned(),
+    ] {
+        assert!(text.contains(&part), "{text}");
+    }
+    assert!(notices.contains(&Notice::SmallVolume { pages: DISK.pages }));
+
+    // Served as before: reads answer, and growth is refused for space.
+    let lookup = in_home(V2Op::Lookup, 1, &fixture.home);
+    let (status, _) = call(&mut service, 9, lookup, b"filler");
+    assert_eq!(status, V2Status::Ok);
+    let create = in_home(V2Op::CreateFile, 1, &fixture.home);
+    let (status, _) = call(&mut service, 9, create, b"more");
+    assert_eq!(status, V2Status::NoSpace);
+
+    // An unknown outcome reopens the volume, still below the reserve: not said again.
+    let flush = fixture.device.flush_count() + 1;
+    fixture.device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    let remove = in_home(V2Op::Remove, 1, &fixture.home);
+    let (status, _) = call(&mut service, 10, remove, b"filler");
+    assert_eq!(status, V2Status::UnknownOutcome);
+    assert!(!service.coordinator().unwrap().session_end_space().is_met());
+    assert_eq!(service.take_notices(), vec![Notice::Reopened]);
+
+    // The identical re-send finds the remove; cleanup frees the file.
+    let (status, _) = call(&mut service, 10, remove, b"filler");
+    assert_eq!(status, V2Status::Ok);
+    while service.idle() {}
+    assert_eq!(service.take_notices(), vec![]);
+    drop(service);
+    let (_, notices) = start_noticed(&fixture);
+    assert_eq!(below_reserve(&notices), vec![], "{notices:?}");
+}
+
+/// A formatted, empty service volume of `pages` pages.
+fn blank(pages: u64) -> FaultDevice {
+    let mut device = Disk::new(512, 512, pages).device(FaultConfig::default());
+    format(&mut device, &service_format_request(512, pages, UUID)).unwrap();
+    device
+}
+
+fn serving(boot_epoch: u64) -> Notice {
+    Notice::Serving {
+        boot_epoch,
+        resumed: false,
+    }
+}
+
+#[test]
+fn a_volume_under_64_mib_is_served_with_a_warning_and_one_of_64_mib_without() {
+    assert_eq!(RESERVE_FULL_VOLUME_PAGES * 4096, 64 << 20);
+    let device = blank(RESERVE_FULL_VOLUME_PAGES - 1);
+    let mut service = SlateService::start(device, None, NoAliases);
+    assert!(service.is_serving());
+    let small = Notice::SmallVolume { pages: 16_383 };
+    let text = small.to_string();
+    for part in [
+        "16383 pages",
+        "64 MiB",
+        "not proved",
+        "session ends may stall",
+    ] {
+        assert!(text.contains(part), "{text}");
+    }
+    assert_eq!(service.take_notices(), vec![serving(1), small]);
+
+    let device = blank(RESERVE_FULL_VOLUME_PAGES);
+    let mut service = SlateService::start(device, None, NoAliases);
+    assert_eq!(service.take_notices(), vec![serving(1)]);
+}
+
+/// The two notices are separate: a 64 MiB volume filled without the coordinator (no commit of
+/// its kept the reserve) is below the reserve and not small.
+#[test]
+fn a_full_64_mib_volume_gets_the_reserve_notice_alone() {
+    let device = blank(RESERVE_FULL_VOLUME_PAGES);
+    let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
+    let (file, _) = commit_objects(&mut volume, &ServiceNames, |w| {
+        let root = w.create_dataset(DatasetClass::User, 1)?;
+        w.create(
+            &Scope::dataset(root.dataset),
+            root.id,
+            b"filler",
+            ObjectKind::File,
+            None,
+        )
+    })
+    .unwrap();
+    let mut offset = 0;
+    while commit_objects(&mut volume, &ServiceNames, |w| {
+        w.write_at(
+            &Scope::dataset(file.dataset),
+            file.id,
+            file.epoch,
+            offset,
+            &[7; MAX_IO_BYTES],
+            None,
+        )
+    })
+    .is_ok()
+    {
+        offset += MAX_IO_BYTES as u64;
+    }
+    drop(volume);
+    let mut service = SlateService::start(device, None, NoAliases);
+    assert!(service.is_serving());
+    let notices = service.take_notices();
+    let below = below_reserve(&notices);
+    assert_eq!(below.len(), 1, "{notices:?}");
+    assert_eq!(below[0].required, 2 * 32 + 256);
+    assert_eq!(notices.len(), 2, "{notices:?}");
 }

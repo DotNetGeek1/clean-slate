@@ -41,6 +41,15 @@
 //! of children; the high-water; the structural scrub and the page scrub. [`migrate`] returns
 //! only after it passes.
 //!
+//! **Space for session ends** (#722). Last, [`verify`] requires the target to hold the space
+//! the storage service keeps for session ends ([`target_space`]: the engine's own calculation,
+//! at the service's own temporary limit). The migration's commits do not keep that reserve, so
+//! a source can fit and still fail here ([`MigrationError::BelowSessionEndReserve`], with the
+//! figures). The target then holds the full import: no verdict exists for it, a second
+//! migration refuses it and [`verify`] keeps failing on it. Nothing on the disk marks it, as
+//! for any refused target (**Activation**, below): mounted by the storage service regardless,
+//! it is served with the service's notice for a volume below the reserve.
+//!
 //! **Activation.** The engine has no security alias (tag 0x06) and no grant record (tag
 //! 0x09) yet, and this migration writes neither. Every [`Blocker`] is data;
 //! [`Activation::Ready`] carries a [`Verified`] token that only [`migrate`] and a successful
@@ -52,7 +61,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::vec::Vec;
-use core::fmt::Write as _;
+use core::fmt::{self, Write as _};
 use core::ops::Bound;
 
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
@@ -69,12 +78,15 @@ use sha2::{Digest, Sha256};
 use crate::home_migration::migrate_home_tables;
 use crate::service::resolve_folder_directory;
 use crate::slatefs::{
-    check_volume_namespace, commit_objects, read_objects, BTree, DatasetClass, NameCheck,
-    ObjectError, ObjectInfo, ObjectKind, ObjectWriter, PageRef, Scope, SlateError, TreeId,
-    TreeIdentity, Volume, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_IO_BYTES, MAX_LIST_ENTRIES,
-    MAX_NAME_BYTES, PAGE_REF_BYTES,
+    check_volume_namespace, commit_objects, read_objects, session_end_space, BTree, DatasetClass,
+    NameCheck, ObjectError, ObjectInfo, ObjectKind, ObjectWriter, PageRef, Scope, SessionEndSpace,
+    SlateError, TreeId, TreeIdentity, Volume, DATA_OBJECT_TAG, DIRECTORY_DATASET_TAG, MAX_IO_BYTES,
+    MAX_LIST_ENTRIES, MAX_NAME_BYTES, PAGE_REF_BYTES,
 };
-use crate::{ObjectKind as V4Kind, ObjectStore, StoreError, ROOT_FOLDER_ID, TREE_ID_BASE};
+use crate::{
+    ObjectKind as V4Kind, ObjectStore, StoreError, ROOT_FOLDER_ID, SLATEFS_SERVICE_MAX_TEMPORARIES,
+    TREE_ID_BASE,
+};
 
 /// The Linux personality's `/tmp` objects (#101): `LINUX_TMP_OBJECT_ID_BASE` and
 /// `LINUX_TMP_MAX_FILES` in the kernel's `linux_fs/object_backend.rs`, which the store does
@@ -232,9 +244,72 @@ pub enum MigrationError {
     TargetKeysMissing,
     /// The target refused a write: it holds a partial import (its high-water already
     /// raised) and must be formatted again before another attempt. The source is untouched.
+    /// With [`ObjectError::NoSpace`] the target ran out of space part-way: [`target_space`]
+    /// gives what its last commit left; how much more the source needs is not known.
     Target(ObjectError),
+    /// The whole source was copied and reads back as the manifest records, but the target is
+    /// left with less space than session ends need (#722): these are the figures. No verdict
+    /// is given. The target holds the full import, a second migration refuses it
+    /// ([`MigrationError::TargetNotEmpty`]) and [`verify`] keeps failing on it; it must be
+    /// formatted again, larger. The source is untouched.
+    BelowSessionEndReserve(SessionEndSpace),
     /// The target does not hold what the manifest records.
     Verification(VerifyFailure),
+}
+
+impl fmt::Display for MigrationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(error) => write!(
+                f,
+                "migration failed: the source was refused ({error:?}); nothing was written"
+            ),
+            Self::Conflicts(conflicts) => write!(
+                f,
+                "migration failed: {} conflicts in the source; nothing was written",
+                conflicts.len()
+            ),
+            Self::TargetNotEmpty => f.write_str(
+                "migration failed: the target is not an empty volume; nothing was written",
+            ),
+            Self::TargetKeysMissing => f.write_str(
+                "migration failed: the target is encrypted and has no keys attached; nothing \
+                 was written",
+            ),
+            Self::Target(ObjectError::NoSpace) => f.write_str(
+                "migration failed: the target ran out of space before the source was copied; it \
+                 holds a partial import and must be formatted again, larger. The source is \
+                 unchanged",
+            ),
+            Self::Target(error) => write!(
+                f,
+                "migration failed: the target refused a write ({error:?}); it holds a partial \
+                 import and must be formatted again. The source is unchanged"
+            ),
+            Self::BelowSessionEndReserve(space) => write!(
+                f,
+                "migration failed: the source fits on the target but leaves too little space \
+                 for session ends: {} pages available, {} required, {} short. The target must \
+                 not be used and must be formatted again, larger. The source is unchanged",
+                space.available,
+                space.required,
+                space.shortfall()
+            ),
+            Self::Verification(failure) => write!(
+                f,
+                "migration failed: the target does not hold what was copied ({}; source object \
+                 {:#x}, target object {:#x}). The source is unchanged",
+                failure.check, failure.source_id, failure.target_id
+            ),
+        }
+    }
+}
+
+/// `target`'s space against what session ends will need when the storage service serves it: at
+/// the service's own temporary limit ([`SLATEFS_SERVICE_MAX_TEMPORARIES`]). What [`verify`]
+/// requires to be met.
+pub fn target_space<T: BlockDevice>(target: &Volume<T>) -> SessionEndSpace {
+    session_end_space(target.allocator(), SLATEFS_SERVICE_MAX_TEMPORARIES)
 }
 
 /// Why a migrated target may not become the active store.
@@ -482,6 +557,8 @@ pub struct VerifyFailure {
     pub source_id: u64,
     pub target_id: u64,
     pub check: &'static str,
+    /// The figures, when the check that failed is the session-end reserve (#722).
+    pub space: Option<SessionEndSpace>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1077,7 +1154,11 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
     }
 
     let manifest = build_manifest(&plan, &roots, &made, high_water, source_generation)?;
-    let activation = verify(target, &manifest, names).map_err(MigrationError::Verification)?;
+    // The last commit is made: `verify` checks the final target, its space included.
+    let activation = verify(target, &manifest, names).map_err(|failure| match failure.space {
+        Some(space) => MigrationError::BelowSessionEndReserve(space),
+        None => MigrationError::Verification(failure),
+    })?;
     Ok(Migration {
         manifest,
         activation,
@@ -1418,7 +1499,8 @@ fn target_objects<T: BlockDevice>(
 
 /// Reads `volume`'s current generation back against `manifest`: exactly its datasets and,
 /// in each, exactly its objects; every object and its bytes; every folder's exact children;
-/// the high-water, the structural scrub and the page scrub. On success, the activation
+/// the high-water, the structural scrub, the page scrub and the space session ends need
+/// ([`target_space`], #722). On success, the activation
 /// verdict over `manifest` (advisory: see the module notes). The manifest is the caller's:
 /// a verdict over an edited one is only as good as the edit.
 pub fn verify<T: BlockDevice>(
@@ -1430,6 +1512,7 @@ pub fn verify<T: BlockDevice>(
         source_id,
         target_id,
         check,
+        space: None,
     };
     let record = volume.volume_record();
     if record.object_epoch_high_water < manifest.high_water {
@@ -1616,6 +1699,14 @@ pub fn verify<T: BlockDevice>(
         .map_err(|_: SlateError| fail(0, 0, "page scrub"))?;
     if !scrub.is_clean() {
         return Err(fail(0, 0, "page scrub findings"));
+    }
+    // Room for session ends (#722), last: this failure says everything else is as recorded.
+    let space = target_space(volume);
+    if !space.is_met() {
+        return Err(VerifyFailure {
+            space: Some(space),
+            ..fail(0, 0, "session-end reserve")
+        });
     }
     let blockers = blockers(manifest);
     Ok(if blockers.is_empty() {
