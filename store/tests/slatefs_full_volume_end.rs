@@ -2048,3 +2048,521 @@ fn the_space_calculation_and_the_client_commit_rule_draw_the_same_line() {
         assert!(let_through.shortfall() > 0);
     }
 }
+
+// ---------------------------------------------------------------------------------------
+// #723: deletes at the reserve.
+// ---------------------------------------------------------------------------------------
+
+/// Empty files `e{i}` a delete test may remove.
+const EMPTY_FILES: u64 = 400;
+/// Files `l{i}` of `LARGE_PAGES` pages: more than one transaction can free, so a remove
+/// unlinks the file behind an orphan record and frees nothing in that commit.
+const LARGE_FILES: u64 = 24;
+const LARGE_PAGES: u64 = 65;
+const LARGE_BYTES: u64 = LARGE_PAGES * PAGE;
+const _: () = assert!(LARGE_PAGES > clean_slate_store::slatefs::MAX_PAYLOAD_PAGES);
+
+/// Page `page` of large file `file`: its own bytes.
+fn large_page(file: u64, page: u64) -> Vec<u8> {
+    vec![(file * 7 + page * 3 + 1) as u8; PAGE_SIZE]
+}
+
+fn make_large(h: &mut Harness, session: SessionId, file: u64) {
+    let made = object(&h.create(session, format!("l{file}").as_bytes()));
+    let per_write = (MAX_IO_BYTES / PAGE_SIZE) as u64;
+    for first in (0..LARGE_PAGES).step_by(per_write as usize) {
+        let data = (first..LARGE_PAGES.min(first + per_write))
+            .flat_map(|page| large_page(file, page))
+            .collect();
+        assert!(is_ok(&h.write(session, &made, first * PAGE, data)));
+    }
+}
+
+/// Every byte of large file `file`, read through its name.
+fn assert_large_content(coord: &mut Coord, file: u64) {
+    let info = lookup(coord, format!("l{file}").as_bytes()).unwrap();
+    assert_eq!(info.length, LARGE_BYTES);
+    for page in 0..LARGE_PAGES {
+        let mut out = vec![0; PAGE_SIZE];
+        let read = coord
+            .read(|r| r.read_at(&scope(), info.id, info.epoch, page * PAGE, &mut out))
+            .unwrap();
+        assert_eq!(read, PAGE_SIZE);
+        assert!(out == large_page(file, page), "l{file} page {page}");
+    }
+}
+
+fn lookup(
+    coord: &mut Coord,
+    name: &[u8],
+) -> Result<clean_slate_store::slatefs::ObjectInfo, ObjectError> {
+    coord.read(|r| r.lookup(&scope(), A, name))
+}
+
+/// A 16 MiB volume with the empty and the large files and a 16-page file `small`, filled by
+/// clients until a write and then a create are refused: S at the reserve.
+fn deletable_image() -> (Vec<u8>, u64) {
+    let mut h = booted(
+        formatted(&MID),
+        CoordinatorOptions::default(),
+        CoordinatorFaults::default(),
+    );
+    let maker = h.session(3);
+    let names: Vec<Vec<u8>> = (0..EMPTY_FILES)
+        .map(|i| format!("e{i}").into_bytes())
+        .collect();
+    for chunk in names.chunks(8) {
+        let creates = chunk
+            .iter()
+            .map(|name| Mutation::Create {
+                scope: scope(),
+                folder: A,
+                name: name.clone(),
+                kind: ObjectKind::File,
+                expected_revision: None,
+            })
+            .collect();
+        assert!(is_ok(&h.group(vec![(maker, creates)])[0]));
+    }
+    for file in 0..LARGE_FILES {
+        make_large(&mut h, maker, file);
+    }
+    let small = object(&h.create(maker, b"small"));
+    assert!(is_ok(&h.write(maker, &small, 0, vec![9; MAX_IO_BYTES])));
+    fill_up(&mut h);
+    h.drain();
+    let epoch = h.coord.boot_epoch();
+    let (volume, _) = h.coord.into_parts();
+    (volume.into_device().durable_image(), epoch)
+}
+
+fn removal(name: &[u8]) -> Mutation {
+    Mutation::Remove {
+        scope: scope(),
+        folder: A,
+        name: name.to_vec(),
+        expected_revision: None,
+    }
+}
+
+/// S is at or above twice the live floor plus the reserve.
+fn assert_reserve_whole(coord: &Coord) {
+    let (s, floor) = space(coord);
+    let bound = 2 * floor + reserve_of(coord);
+    assert!(s >= bound, "S {s}, bound {bound}");
+}
+
+/// What the names a request touches hold.
+type Found = Vec<Result<clean_slate_store::slatefs::ObjectInfo, ObjectError>>;
+
+/// Request `i` of a series at the reserve: the names it touches, the mutation given what they
+/// hold, and whether what they hold before and after is the mutation done.
+struct Series<'a> {
+    names: &'a dyn Fn(u64) -> Vec<String>,
+    mutation: &'a dyn Fn(u64, &Found) -> Mutation,
+    done: &'a dyn Fn(&Found, &Found) -> bool,
+}
+
+/// Sends requests 0, 1, ... with no housekeeping between them until one is refused. S never
+/// goes below the bound; the refused request is an unrecorded `NoSpace` that wrote nothing
+/// and left its files as they were. Then space is freed and the identical request sent again:
+/// it runs once. Returns how many were accepted first, `None` when all were.
+fn send_until_refused(
+    h: &mut Harness,
+    count: u64,
+    session: impl Fn(&Harness, u64) -> SessionId,
+    series: &Series<'_>,
+) -> Option<u64> {
+    let find = |h: &mut Harness, i: u64| -> Found {
+        (series.names)(i)
+            .iter()
+            .map(|name| lookup(&mut h.coord, name.as_bytes()))
+            .collect()
+    };
+    assert_reserve_whole(&h.coord);
+    for i in 0..count {
+        let before = find(h, i);
+        let mutation = (series.mutation)(i, &before);
+        let (generation, s) = (h.coord.volume().generation(), space(&h.coord));
+        let client = session(h, i);
+        let done = h.submit(client, mutation.clone());
+        assert_reserve_whole(&h.coord);
+        if is_ok(&done) {
+            assert!((series.done)(&before, &find(h, i)), "request {i}");
+            continue;
+        }
+        assert_eq!(status(&done), Err(ObjectError::NoSpace), "{done:?}");
+        assert_eq!(h.coord.volume().generation(), generation, "it wrote");
+        assert_eq!(space(&h.coord), s);
+        assert_eq!(find(h, i), before);
+        // The same request while there is no space: refused the same way.
+        let sequence = h.next_sequence(client);
+        let again = h.submit(client, mutation.clone());
+        assert_eq!(status(&again), Err(ObjectError::NoSpace));
+        assert_eq!(h.next_sequence(client), sequence);
+        // Space comes back; the request, with its sequence, runs now and only once.
+        let other = h.session(3);
+        assert!(is_ok(&h.remove(other, b"small")));
+        h.drain();
+        assert_eq!(find(h, i), before);
+        let ran = h.submit(client, mutation);
+        assert!(is_ok(&ran), "{ran:?}");
+        assert_eq!(ran.sequence, sequence);
+        assert!((series.done)(&before, &find(h, i)));
+        let generation = h.coord.volume().generation();
+        let Begun::Duplicate(outcome) = h
+            .coord
+            .begin(client, sequence, RequestTag::default())
+            .unwrap()
+        else {
+            panic!("the request would run twice");
+        };
+        assert_eq!(Disposition::Durable(outcome), ran.disposition);
+        assert_eq!(h.coord.volume().generation(), generation);
+        assert_reserve_whole(&h.coord);
+        return Some(i);
+    }
+    None
+}
+
+/// The removes of `prefix`0, `prefix`1, ... ([`send_until_refused`]).
+fn remove_until_refused(
+    h: &mut Harness,
+    prefix: &str,
+    files: u64,
+    session: impl Fn(&Harness, u64) -> SessionId,
+) -> Option<u64> {
+    let removes = Series {
+        names: &|i| vec![format!("{prefix}{i}")],
+        mutation: &|i, _| removal(format!("{prefix}{i}").as_bytes()),
+        done: &|_, after| after[0] == Err(ObjectError::NotFound),
+    };
+    send_until_refused(h, files, session, &removes)
+}
+
+/// #723: removes of empty files on a full volume, from one session and from a new session
+/// each, stop at the reserve.
+#[test]
+fn empty_file_removes_on_a_full_volume_stop_at_the_reserve_and_the_refused_one_runs_once_later() {
+    let (image, epoch) = deletable_image();
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    let start = space(&h.coord);
+    let one = remove_until_refused(&mut h, "e", EMPTY_FILES, |h, _| h.session(3));
+    h.drain();
+    check(h.coord);
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    let each = remove_until_refused(&mut h, "e", EMPTY_FILES, |h, i| h.session(6_000 + i));
+    h.drain();
+    check(h.coord);
+    eprintln!("empty-file removes from (S, floor) {start:?} (MEASURED, 16 MiB): refused after {one:?} by one session, after {each:?} by a new session each");
+    assert!(each.is_some(), "no remove was refused");
+}
+
+/// A new session for each request of `series` on a full volume: some are accepted, one is
+/// refused, and S never goes below the bound ([`send_until_refused`]).
+fn new_sessions_stop_at_the_reserve(what: &str, count: u64, series: &Series<'_>) {
+    let (image, epoch) = deletable_image();
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    let start = space(&h.coord);
+    let accepted = send_until_refused(&mut h, count, |h, i| h.session(6_000 + i), series);
+    h.drain();
+    check(h.coord);
+    eprintln!("{what} from (S, floor) {start:?}, a new session each (MEASURED, 16 MiB): refused after {accepted:?}");
+    assert!(
+        accepted.expect("none was refused") > 0,
+        "none was accepted at the reserve"
+    );
+}
+
+fn renaming(from: String, to: String, replace: bool) -> Mutation {
+    Mutation::Rename {
+        from: scope(),
+        from_parent: A,
+        from_name: from.into_bytes(),
+        to: scope(),
+        to_parent: A,
+        to_name: to.into_bytes(),
+        replace,
+        expected_revision: None,
+    }
+}
+
+/// The second name holds the file the first one had, which has no file now.
+fn renamed(before: &Found, after: &Found) -> bool {
+    let id = |found: &Found, at: usize| found[at].clone().map(|info| (info.id, info.epoch));
+    after[0] == Err(ObjectError::NotFound) && id(after, 1).is_ok() && id(after, 1) == id(before, 0)
+}
+
+/// #723: renames to a free name from new sessions stop at the reserve like removes.
+#[test]
+fn renames_on_a_full_volume_stop_at_the_reserve() {
+    let renames = Series {
+        names: &|i| vec![format!("e{i}"), format!("r{i}")],
+        mutation: &|i, _| renaming(format!("e{i}"), format!("r{i}"), false),
+        done: &renamed,
+    };
+    new_sessions_stop_at_the_reserve("renames", EMPTY_FILES, &renames);
+}
+
+/// #723: a rename that replaces a file deletes that file, and is under the same rule. A
+/// refused one leaves both files under their names.
+#[test]
+fn renames_that_replace_a_file_on_a_full_volume_stop_at_the_reserve() {
+    let renames = Series {
+        names: &|i| vec![format!("e{}", 2 * i), format!("e{}", 2 * i + 1)],
+        mutation: &|i, _| renaming(format!("e{}", 2 * i), format!("e{}", 2 * i + 1), true),
+        done: &renamed,
+    };
+    new_sessions_stop_at_the_reserve("replacing renames", EMPTY_FILES / 2, &renames);
+}
+
+/// #723: truncates from new sessions stop at the reserve. These lengthen an empty file, which
+/// writes no payload page: what they cost is metadata.
+#[test]
+fn truncates_on_a_full_volume_stop_at_the_reserve() {
+    let truncates = Series {
+        names: &|i| vec![format!("e{i}")],
+        mutation: &|_, before| {
+            let file = before[0].as_ref().unwrap();
+            Mutation::Truncate {
+                scope: scope(),
+                file: file.id,
+                epoch: file.epoch,
+                length: PAGE,
+                expected_revision: None,
+            }
+        },
+        done: &|_, after| after[0].as_ref().is_ok_and(|info| info.length == PAGE),
+    };
+    new_sessions_stop_at_the_reserve("truncates", EMPTY_FILES, &truncates);
+}
+
+/// #723: a file of more than 64 pages is removed when the rules allow it, and refused for
+/// space, whole, when its unlink would spend the reserve. Its cleanup then returns its pages.
+#[test]
+fn large_file_removes_on_a_full_volume_are_accepted_or_refused_by_the_same_rule() {
+    let (image, epoch) = deletable_image();
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    let start = space(&h.coord);
+    let mut accepted = 0;
+    let mut refused = None;
+    for i in 0..LARGE_FILES {
+        let name = format!("l{i}").into_bytes();
+        let before = lookup(&mut h.coord, &name).unwrap();
+        let used = h.coord.volume().allocator().counters().used;
+        let client = h.session(7_000 + i);
+        let done = h.submit(client, removal(&name));
+        assert_reserve_whole(&h.coord);
+        if is_ok(&done) {
+            accepted += 1;
+            // The pages are not free yet: only the name is gone.
+            assert_eq!(lookup(&mut h.coord, &name), Err(ObjectError::NotFound));
+            assert!(h.coord.volume().allocator().counters().used + 8 >= used);
+            continue;
+        }
+        assert_eq!(status(&done), Err(ObjectError::NoSpace), "{done:?}");
+        assert_eq!(lookup(&mut h.coord, &name), Ok(before));
+        assert_large_content(&mut h.coord, i);
+        refused = Some((client, name));
+        break;
+    }
+    eprintln!("large-file removes from (S, floor) {start:?} (MEASURED, 16 MiB): {accepted} accepted, then refused: {}", refused.is_some());
+    assert!(accepted > 0);
+    let (client, name) = refused.expect("no large-file remove was refused");
+    // The accepted ones' cleanup returns their pages; the refused remove then runs.
+    let before = space(&h.coord).0;
+    let mut lowest = before;
+    while h.coord.housekeeping_pending() {
+        assert!(h.coord.run_once().unwrap().is_empty());
+        assert_eq!(h.coord.cleanup_error(), None);
+        lowest = lowest.min(space(&h.coord).0);
+    }
+    let after = space(&h.coord).0;
+    eprintln!("their cleanup (MEASURED): S {before} -> {after}, lowest {lowest}");
+    assert!(after + 8 >= before + accepted * LARGE_PAGES);
+    assert!(is_ok(&h.submit(client, removal(&name))));
+    h.drain();
+    assert_eq!(orphan_count(&mut h.coord), 0);
+    check(h.coord);
+}
+
+/// #723: 48 sessions at the temporary limit end on a full volume while clients keep removing
+/// empty and large files. Every end completes, client commits leave the reserve alone, and a
+/// remove is accepted or refused for space, never anything else.
+#[test]
+fn removes_while_many_sessions_abandon_temporaries_never_stop_an_end() {
+    let mut h = booted(
+        formatted(&MID),
+        CoordinatorOptions::default(),
+        CoordinatorFaults::default(),
+    );
+    let maker = h.session(3);
+    for i in 0..150 {
+        assert!(is_ok(&h.create(maker, format!("e{i}").as_bytes())));
+    }
+    for file in 0..6 {
+        make_large(&mut h, maker, file);
+    }
+    let holders: Vec<SessionId> = (0..48).map(|n| h.session(100 + n)).collect();
+    for holder in &holders {
+        for _ in 0..MAX_TEMPORARIES {
+            assert!(is_ok(&h.temporary(*holder)));
+        }
+    }
+    fill_up(&mut h);
+    let names: Vec<String> = (0..150)
+        .map(|i| {
+            if i % 25 == 24 {
+                format!("l{}", i / 25)
+            } else {
+                format!("e{i}")
+            }
+        })
+        .collect();
+    let mut removes = names.iter().enumerate();
+    let mut waiting = holders.clone();
+    let (mut accepted, mut refused, mut ends_refused, mut attempts) = (0, 0, 0, 0);
+    while !waiting.is_empty() {
+        let holder = waiting.remove(0);
+        attempts += 1;
+        assert!(attempts < 48 * 20, "an end is stuck");
+        match h.coord.end_session(holder) {
+            Ok(()) => {}
+            Err(ObjectError::NoSpace) => {
+                ends_refused += 1;
+                waiting.push(holder);
+                h.coord.run_once().unwrap();
+            }
+            Err(other) => panic!("{other:?}"),
+        }
+        for (i, name) in removes.by_ref().take(3) {
+            let session = h.session(8_000 + i as u64);
+            let (done, _) = client_step(&mut h, session, removal(name.as_bytes()));
+            let found = lookup(&mut h.coord, name.as_bytes());
+            if is_ok(&done) {
+                assert_eq!(found, Err(ObjectError::NotFound));
+                accepted += 1;
+            } else {
+                assert_eq!(status(&done), Err(ObjectError::NoSpace), "{done:?}");
+                assert!(found.is_ok(), "a refused remove removed {name}");
+                refused += 1;
+            }
+        }
+    }
+    h.drain();
+    let mut released = h.coord.take_released();
+    released.sort();
+    assert_eq!(released, holders);
+    assert_eq!(orphan_count(&mut h.coord), 0);
+    eprintln!("48 ends among removes (MEASURED, 16 MiB): {ends_refused} end attempts refused, {accepted} removes accepted, {refused} refused for space");
+    assert!(accepted > 0 && refused > 0);
+    check(h.coord);
+}
+
+/// One remove of the large file `l0` by session 40, then its cleanup to the end. Returns
+/// whether the remove was answered as a success; stops at the first failure.
+fn remove_and_clean(h: &mut Harness) -> bool {
+    let client = h.session(40);
+    let sequence = h.next_sequence(client);
+    let Ok(Begun::Operation(operation)) = h.coord.begin(client, sequence, RequestTag::default())
+    else {
+        panic!("not begun");
+    };
+    h.coord.stage(operation, removal(b"l0")).unwrap();
+    h.coord.commit(operation).unwrap();
+    let answered = match h.coord.run() {
+        Ok(done) => done
+            .iter()
+            .any(|c| matches!(&c.disposition, Disposition::Durable(o) if o.status == STATUS_OK)),
+        Err(_) => false,
+    };
+    while !h.coord.is_poisoned() && h.coord.housekeeping_pending() {
+        if h.coord.run_once().is_err() {
+            break;
+        }
+    }
+    answered
+}
+
+/// #723: power cut at every write and flush of a large-file remove on a full volume and of
+/// its whole cleanup, then a restart (the same boot, and the next one). The file is whole
+/// under its name or the name is gone; it is gone whenever the remove had been answered; the
+/// restarted cleanup returns the space, and the checkers find nothing.
+#[test]
+fn a_crash_in_a_large_remove_or_its_cleanup_leaves_the_file_whole_or_gone() {
+    let mut h = booted(
+        formatted(&CRASH_DISK),
+        CoordinatorOptions::default(),
+        CoordinatorFaults::default(),
+    );
+    let maker = h.session(3);
+    make_large(&mut h, maker, 0);
+    fill_up(&mut h);
+    let id = lookup(&mut h.coord, b"l0").unwrap();
+    let used_full = h.coord.volume().allocator().counters().used;
+    let epoch = h.coord.boot_epoch();
+    let (volume, _) = h.coord.into_parts();
+    let image = volume.into_device().durable_image();
+
+    let device = CRASH_DISK.device_from_image(&image);
+    let open = |device: FaultDevice, next_boot: bool| {
+        let volume = slatefs_testkit::mount(device, MountOptions::default()).unwrap();
+        let options = CoordinatorOptions::default();
+        Harness::new(if next_boot {
+            Coordinator::start_boot(volume, Nfc, options).unwrap()
+        } else {
+            Coordinator::resume(volume, Nfc, options, epoch).unwrap()
+        })
+    };
+    let mut h = open(device.clone(), false);
+    let start = device.log().len();
+    assert!(remove_and_clean(&mut h), "the remove was refused");
+    let end = device.log().len();
+    let mut rng = Rng(SEED);
+    let (mut whole, mut gone, mut gone_with_cleanup, mut answered_cases) = (0, 0, 0, 0);
+    for at in start..end {
+        let device = CRASH_DISK.device_from_image_with(&image, crash_config(at));
+        let answered = remove_and_clean(&mut open(device.clone(), false));
+        let pending = device.pending();
+        let mut plans: Vec<Vec<CrashStep>> = vec![
+            Vec::new(),
+            (0..pending.len()).map(CrashStep::Persist).collect(),
+        ];
+        plans.extend(sampled_plans(pending.len(), 1, &mut rng));
+        for (case, plan) in plans.iter().enumerate() {
+            let crashed = device.crash_image(plan);
+            let mut h = open(CRASH_DISK.device_from_image(&crashed), case % 2 == 1);
+            let orphans = orphan_count(&mut h.coord);
+            match lookup(&mut h.coord, b"l0") {
+                Ok(found) => {
+                    assert!(!answered, "op {at}: answered, and the name is back");
+                    assert_eq!(found, id, "op {at}");
+                    assert_eq!(orphans, 0, "op {at}: a named file with an orphan record");
+                    assert_large_content(&mut h.coord, 0);
+                    whole += 1;
+                }
+                Err(error) => {
+                    assert_eq!(error, ObjectError::NotFound);
+                    assert_eq!(
+                        h.coord.read(|r| r.open(&scope(), id.id, id.epoch)).err(),
+                        Some(ObjectError::Stale)
+                    );
+                    gone += 1;
+                    gone_with_cleanup += usize::from(orphans > 0);
+                    answered_cases += usize::from(answered);
+                    h.drain();
+                    let used = h.coord.volume().allocator().counters().used;
+                    assert!(
+                        used + LARGE_PAGES <= used_full + 8,
+                        "op {at}: used {used_full} -> {used}"
+                    );
+                }
+            }
+            h.drain();
+            assert_eq!(orphan_count(&mut h.coord), 0);
+            check(h.coord);
+        }
+    }
+    eprintln!("large remove and cleanup: {} crash points; file whole {whole}, gone {gone} ({gone_with_cleanup} with cleanup left, {answered_cases} after the answer)", end - start);
+    assert!(whole > 0 && gone_with_cleanup > 0 && answered_cases > 0);
+}

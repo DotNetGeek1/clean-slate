@@ -106,6 +106,12 @@ pub trait Store {
     fn rename(&mut self, from: &[u8], to: &[u8]) -> Result<(), Error>;
     /// Removes `name`.
     fn delete(&mut self, name: &[u8]) -> Result<(), Error>;
+    /// Whether an `ENOSPC` from [`Self::delete`] means the file is kept as it was (#723). It
+    /// does when a delete is one request, which the store refuses for space whole; not when a
+    /// delete stages more than one change.
+    fn delete_refused_for_space_keeps_the_file(&self) -> bool {
+        false
+    }
     /// Reads the picked `file` from its start into `out`; returns the bytes read. `EACCES`
     /// when its handle is not a picked file's capability in the app's table (never was, or
     /// revoked since: the picker restarted).
@@ -388,6 +394,13 @@ impl<S: Syscalls> Store for DocStore<S> {
         self.dir.unlink(&mut self.sys, name)
     }
 
+    /// A folder's remove is one request, committed before it completes: "no space" is a refusal
+    /// that staged nothing (a busy queue is `WouldBlock`, a failed commit `EIO`). A name table's
+    /// is not: the file's bytes are emptied before the table is written.
+    fn delete_refused_for_space_keeps_the_file(&self) -> bool {
+        self.folder.is_some()
+    }
+
     fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {
         let object = verified_file(&mut self.sys, file)?;
         object.read_at(&mut self.sys, 0, out)
@@ -581,6 +594,10 @@ pub fn describe(error: Error) -> &'static str {
         _ => "storage refused",
     }
 }
+
+/// The notice for a delete the store refused for space, the file kept (#723).
+pub const DELETE_NO_SPACE: &str =
+    "Not enough free space to complete deletion. The file has been kept.";
 
 /// A short reason for the status line about a picked file. A handle the app's table no longer
 /// holds was revoked when the picker restarted (or never was a pick): the person picks again.

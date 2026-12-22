@@ -479,3 +479,38 @@ fn a_save_fails_and_keeps_both_files_when_the_move_aside_fails() {
         assert_eq!(durable(&store, Kind::Folder, b"recovered-save"), None);
     }
 }
+
+/// #723: a delete in the folder is one request, so "no space" means the file is kept, and the
+/// store says it may be claimed. A name table's delete empties the bytes first: "no space"
+/// from a later request leaves an emptied file, so it may not.
+#[test]
+fn only_a_folder_delete_refused_for_space_is_known_to_keep_the_file() {
+    let no_space = Err(Error::Failed(STATUS_ENOSPC));
+    // Requests: 1 look the name up, 2 remove it.
+    for n in 1..=2 {
+        let mut store = store(Kind::Folder);
+        store.sys_mut().faults = vec![(n, Fault::Refuse(STATUS_ENOSPC))];
+        assert_eq!(store.delete(NAME), no_space, "request {n}");
+        assert!(store.delete_refused_for_space_keeps_the_file());
+        assert_eq!(durable(&store, Kind::Folder, NAME).as_deref(), Some(OLD));
+        store.sys_mut().faults.clear();
+        assert_eq!(store.delete(NAME), Ok(()));
+        assert_eq!(
+            store.sys().submits,
+            n + 2,
+            "a folder delete is two requests"
+        );
+        assert_eq!(durable(&store, Kind::Folder, NAME), None);
+    }
+    // Requests: 1 read the table, 2 empty the file, 3 write the table, 4 commit.
+    let mut store = store(Kind::Table);
+    store.sys_mut().faults = vec![(3, Fault::Refuse(STATUS_ENOSPC))];
+    assert_eq!(store.delete(NAME), no_space);
+    assert!(!store.delete_refused_for_space_keeps_the_file());
+    let mut out = [0; 64];
+    assert_eq!(
+        store.read(NAME, &mut out),
+        Ok(0),
+        "the bytes are kept after all"
+    );
+}

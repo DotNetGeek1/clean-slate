@@ -44,7 +44,8 @@ use clean_slate_ui::CLEAN_SLATE_DARK;
 use crate::document::{self, Loaded, ReadOnly};
 use crate::render;
 use crate::store::{
-    describe, describe_picked, list, status_name, FileInfo, Name, Store, SAVE_UNCONFIRMED,
+    describe, describe_picked, list, status_name, FileInfo, Name, Store, DELETE_NO_SPACE,
+    SAVE_UNCONFIRMED,
 };
 
 /// What Save says for a file opened from elsewhere (#460).
@@ -190,6 +191,16 @@ pub enum Tone {
 pub struct Notice {
     pub tone: Tone,
     pub text: String,
+    /// Set for a notice painted in place of the cursor's position (#723): the editor's
+    /// revision and cursor when it was shown. The next edit or cursor move clears it.
+    over_position: Option<(u64, usize)>,
+}
+
+impl Notice {
+    /// Whether the status line shows this notice in place of the cursor's position.
+    pub const fn takes_the_position(&self) -> bool {
+        self.over_position.is_some()
+    }
 }
 
 /// The file in the editor.
@@ -371,8 +382,24 @@ impl App {
     }
 
     fn set_notice(&mut self, tone: Tone, text: String) {
-        self.notice = Some(Notice { tone, text });
+        self.notice = Some(Notice {
+            tone,
+            text,
+            over_position: None,
+        });
         self.changed = true;
+    }
+
+    /// After an edit or a cursor move, the status line shows the position again beside the
+    /// notice that took its place (#723).
+    fn restore_position(&mut self) {
+        let now = (self.editor.revision(), self.editor.cursor());
+        if let Some(notice) = self.notice.as_mut() {
+            if notice.over_position.is_some_and(|shown| shown != now) {
+                notice.over_position = None;
+                self.changed = true;
+            }
+        }
     }
 
     fn fail(&mut self, op: &str, what: &str, error: Error) {
@@ -616,6 +643,18 @@ impl App {
                 self.close_file();
                 self.set_notice(Tone::Info, format!("Deleted {}", name.display()));
                 self.refresh(store);
+            }
+            // #723: refused for space, and the store kept the file: say both. The sentence does
+            // not fit beside the cursor's position, so it takes its place.
+            Err(error @ Error::Failed(STATUS_ENOSPC))
+                if store.delete_refused_for_space_keeps_the_file() =>
+            {
+                self.fail("delete", "Not deleted", error);
+                self.notice = Some(Notice {
+                    tone: Tone::Error,
+                    text: DELETE_NO_SPACE.to_string(),
+                    over_position: Some((self.editor.revision(), self.editor.cursor())),
+                });
             }
             Err(error) => self.fail("delete", "Not deleted", error),
         }
@@ -1184,6 +1223,7 @@ impl App {
                 "The editor is full: 1 MiB or 65536 lines".to_string(),
             ),
         }
+        self.restore_position();
     }
 
     fn press(&mut self, event: &Event, store: &mut dyn Store) {
@@ -1345,6 +1385,7 @@ impl App {
                 "The editor is full: 1 MiB or 65536 lines".to_string(),
             ),
         }
+        self.restore_position();
     }
 
     // ---- clipboard (#460) -----------------------------------------------------------------
@@ -1388,6 +1429,7 @@ impl App {
                 if self.editor.cut(|_| {}) {
                     self.view.follow_cursor(&mut self.editor);
                     self.changed = true;
+                    self.restore_position();
                 }
                 "cut"
             }
@@ -1421,6 +1463,7 @@ impl App {
             Ok(()) => {
                 self.view.follow_cursor(&mut self.editor);
                 self.changed = true;
+                self.restore_position();
                 self.log(format!("[DOC ] paste bytes={}\n", text.len()));
             }
             Err(_) => {

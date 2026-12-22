@@ -12,6 +12,8 @@ use clean_slate_graphics::geometry::{Fixed24_8, Point, Size};
 use clean_slate_graphics::ids::{ClientBufferId, ObjectId, OutputId, Serial, SurfaceId, WindowId};
 use clean_slate_graphics::input::{KeyState, KeyUsage, Modifiers, PointerButton};
 use clean_slate_graphics::mode::{OutputInfo, REFERENCE_MODE};
+use clean_slate_graphics::protocol::clipboard::ClipboardKind;
+use clean_slate_graphics::protocol::picker::PickOutcome;
 use clean_slate_graphics::protocol::{Event, Features, ProtocolVersion, Request};
 use clean_slate_graphics::window::{DecorationMode, WindowStates};
 use clean_slate_graphics::{BufferLayout, PixelFormat, Scale120, TextRun};
@@ -387,6 +389,231 @@ fn deleting_the_open_file_asks_first() {
     assert!(!app.enabled(Button::Delete));
     app.click(Button::Delete, &mut store);
     assert!(app.prompt().is_none());
+}
+
+/// #723: a delete the store refused for space says so and that the file was kept: it stays
+/// listed and open with its text, and deleting it later works. Any other failure keeps its own
+/// words and claims nothing about the file.
+#[test]
+fn a_delete_refused_for_space_says_the_file_has_been_kept_and_keeps_it_listed() {
+    let mut store = MemStore::with(&[("notes", b"n"), ("todo", b"t")]);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    type_into(&mut app, "+");
+    for (error, status, notice) in [
+        (
+            Error::Failed(STATUS_ENOSPC),
+            "out-of-space",
+            "Not enough free space to complete deletion. The file has been kept.",
+        ),
+        (
+            Error::Failed(STATUS_EIO),
+            "io-failed",
+            "Not deleted: storage could not read or write",
+        ),
+        (
+            Error::WouldBlock,
+            "would-block",
+            "Not deleted: storage is busy; try again",
+        ),
+    ] {
+        lines(&mut app);
+        store.fail_next(Op::Delete, error);
+        app.click(Button::Delete, &mut store);
+        app.answer(0, &mut store);
+        let shown = app.notice().expect("notice");
+        assert_eq!((shown.tone, shown.text.as_str()), (Tone::Error, notice));
+        let out = lines(&mut app);
+        let line = format!("[DOC ] error op=delete status={status}\n");
+        assert!(has_line(&out, &line), "{out:?}");
+        assert_eq!(names(&app), ["notes", "todo"]);
+        assert_eq!(open_name(&app).as_deref(), Some("notes"));
+        assert_eq!(app.editor().text(), "n+");
+        assert_eq!(store.get("notes"), Some(&b"n"[..]));
+    }
+    app.click(Button::Delete, &mut store);
+    app.answer(0, &mut store);
+    assert_eq!(names(&app), ["todo"]);
+}
+
+/// #723: when the store cannot say that a delete refused for space kept the file (a name
+/// table's delete empties it first), the notice keeps its old words and claims nothing.
+#[test]
+fn a_delete_refused_for_space_claims_nothing_when_the_store_cannot_tell() {
+    let mut store = MemStore::with(&[("notes", b"n")]);
+    store.set_delete_keeps_the_file(false);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    store.fail_next(Op::Delete, Error::Failed(STATUS_ENOSPC));
+    app.ask_delete();
+    app.answer(0, &mut store);
+    let shown = app.notice().expect("notice");
+    assert_eq!(
+        (shown.tone, shown.text.as_str()),
+        (Tone::Error, "Not deleted: no space left in storage")
+    );
+    assert!(!shown.takes_the_position());
+}
+
+/// The status line's pixels from column `from` on, as `app` is painted now.
+fn status_from(app: &App, from: i32) -> Vec<Rgba> {
+    let mut frame = Frame::new();
+    let layout = frame.layout;
+    render::paint(&mut Canvas::new(&mut frame.bytes, layout).unwrap(), app);
+    let bar = render::status_rect();
+    (from..bar.right())
+        .flat_map(|x| (bar.y..bar.y + bar.height as i32).map(move |y| Point { x, y }))
+        .map(|p| frame.rgb(p))
+        .collect()
+}
+
+fn caption_width(text: &str) -> u32 {
+    let theme = crate::app::THEME;
+    clean_slate_ui::text::measure(theme, theme.type_scale.caption, text).width
+}
+
+/// `notes` open, and its delete refused for space.
+fn refused_delete() -> (MemStore, App) {
+    let mut store = MemStore::with(&[("notes", b"ab")]);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    store.fail_next(Op::Delete, Error::Failed(STATUS_ENOSPC));
+    app.ask_delete();
+    app.answer(0, &mut store);
+    (store, app)
+}
+
+/// #723: the whole sentence is painted: its last glyph is on the status line, which shows it in
+/// place of the cursor's position. The next notice has the position beside it again.
+#[test]
+fn the_kept_file_notice_is_not_cut() {
+    let (mut store, mut app) = refused_delete();
+    let width = caption_width(crate::store::DELETE_NO_SPACE);
+    let bar = render::status_rect();
+    // Two pads of 8 on each side.
+    assert!(width <= bar.width - 4 * 8, "{width} px in {}", bar.width);
+    let end = bar.x + 16 + width as i32;
+    let blank = |pixels: &[Rgba]| {
+        // The bar's top row is a border; every other pixel is its surface.
+        pixels
+            .chunks(bar.height as usize)
+            .all(|column| column[1..].iter().all(|&p| p == column[1]))
+    };
+    assert!(!blank(&status_from(&app, end - 8)), "the sentence is cut");
+    assert!(
+        blank(&status_from(&app, end)),
+        "the position is painted too"
+    );
+    store.fail_next(Op::Delete, Error::WouldBlock);
+    app.ask_delete();
+    app.answer(0, &mut store);
+    assert!(!blank(&status_from(&app, end)), "no position");
+}
+
+/// #723: the position comes back at the next edit or cursor move, whichever way it is made,
+/// and stays when the cursor returns; the notice itself stays. Input that does neither (a
+/// key release, the pointer, a move that goes nowhere) leaves the sentence whole.
+#[test]
+fn the_position_comes_back_at_the_next_edit_or_cursor_move() {
+    const RIGHT: u16 = 0x4F;
+    const LEFT: u16 = 0x50;
+    const DELETE: u16 = 0x4C;
+    let from = render::status_rect().right() - 16 - caption_width("Ln 1, Col 1") as i32;
+    let (mut store, mut app) = refused_delete();
+    let mut plain = App::new(SMALL);
+    plain.refresh(&mut store);
+    plain.open(name("notes"), &mut store);
+    let position = status_from(&plain, from);
+    for event in [
+        key(LEFT, 0),
+        Event::PointerMotion {
+            time_ns: 0,
+            x: fixed(editor_rect().x + 20),
+            y: fixed(editor_rect().y + 8),
+        },
+        Event::PointerButton {
+            serial: Serial(9),
+            time_ns: 0,
+            button: PointerButton::Left,
+            state: KeyState::Released,
+        },
+    ] {
+        app.event(&event, &mut store);
+        assert!(app.notice().expect("notice").takes_the_position());
+        assert_ne!(status_from(&app, from), position);
+    }
+    // There and back: the cursor is where it was, and the position is shown.
+    app.take_changed();
+    app.event(&key(RIGHT, 0), &mut store);
+    assert!(app.take_changed());
+    assert!(!app.notice().expect("notice").takes_the_position());
+    app.event(&key(LEFT, 0), &mut store);
+    assert_eq!(app.editor().cursor(), 0);
+    assert_eq!(
+        app.notice().expect("notice").text,
+        crate::store::DELETE_NO_SPACE
+    );
+    assert_eq!(status_from(&app, from), position);
+
+    // An edit that leaves the cursor where it is.
+    let (mut store, mut app) = refused_delete();
+    app.event(&key(DELETE, 0), &mut store);
+    assert_eq!((app.editor().text(), app.editor().cursor()), ("b", 0));
+    assert_eq!(status_from(&app, from), position);
+
+    // Typed text, a paste and a cut.
+    let (mut store, mut app) = refused_delete();
+    app.set_text_events(true);
+    app.event(&text("x"), &mut store);
+    assert!(!app.notice().expect("notice").takes_the_position());
+    let (_, mut app) = refused_delete();
+    app.paste("x");
+    assert!(!app.notice().expect("notice").takes_the_position());
+    let mut store = MemStore::with(&[("notes", b"ab")]);
+    let mut app = app_with(&mut store);
+    app.open(name("notes"), &mut store);
+    app.editor_mut().select_all();
+    store.fail_next(Op::Delete, Error::Failed(STATUS_ENOSPC));
+    app.ask_delete();
+    app.answer(0, &mut store);
+    assert!(app.notice().expect("notice").takes_the_position());
+    app.offered(ClipboardKind::Cut, 2);
+    assert_eq!(app.editor().text(), "");
+    assert!(!app.notice().expect("notice").takes_the_position());
+}
+
+/// #723: only that notice takes the position's place. One that would be whole only without
+/// the position, and one too long even alone, are cut beside it as before.
+#[test]
+fn every_other_long_notice_is_cut_beside_the_position() {
+    let bar = render::status_rect();
+    let from = bar.right() - 16 - caption_width("Ln 1, Col 1") as i32;
+    let beside = bar.width - 5 * 8 - caption_width("Ln 1, Col 1");
+    let alone = bar.width - 4 * 8;
+    let mut store = MemStore::with(&[("notes", b"")]);
+    let mut app = app_with(&mut store);
+    app.set_picker(true);
+    app.open(name("notes"), &mut store);
+    let position = status_from(&app, from);
+    let mut copy = |app: &mut App, name: &str, fails: bool| {
+        let file = store.pick(name, b"", true);
+        if fails {
+            store.fail_picked_write(0, true);
+        }
+        app.save_copy();
+        let (_, serial) = app.take_pick_request().expect("asked");
+        app.picked(serial, &PickOutcome::Picked(file), &mut store);
+        caption_width(&app.notice().expect("notice").text)
+    };
+    let fits_alone = copy(&mut app, &"W".repeat(25), false);
+    assert!(
+        fits_alone > beside && fits_alone <= alone,
+        "{fits_alone} px, {beside} beside, {alone} alone"
+    );
+    assert_eq!(status_from(&app, from), position);
+    let too_long = copy(&mut app, &"W".repeat(32), true);
+    assert!(too_long > alone, "{too_long} px, {alone} alone");
+    assert_eq!(status_from(&app, from), position);
 }
 
 #[test]

@@ -54,6 +54,9 @@ pub struct MemStore {
     /// Files the store holds at most: a folder holds more than the 15 a name table shows
     /// (#509). `None` is [`DIRECTORY_MAX_ENTRIES`].
     capacity: Option<usize>,
+    /// A delete is more than one request, as in a name table (#723): a refusal for space does
+    /// not say that the file is kept.
+    delete_in_steps: bool,
 }
 
 impl MemStore {
@@ -83,6 +86,12 @@ impl MemStore {
     /// [`Store::table`] still shows the first 15.
     pub fn set_capacity(&mut self, files: usize) {
         self.capacity = Some(files);
+    }
+
+    /// Whether a delete refused for space is known to keep the file (#723); it is, unless this
+    /// says otherwise.
+    pub fn set_delete_keeps_the_file(&mut self, known: bool) {
+        self.delete_in_steps = !known;
     }
 
     fn full(&self) -> bool {
@@ -248,6 +257,10 @@ impl Store for MemStore {
         let index = self.index(name).ok_or(Error::Failed(STATUS_ENOENT))?;
         self.files.remove(index);
         Ok(())
+    }
+
+    fn delete_refused_for_space_keeps_the_file(&self) -> bool {
+        !self.delete_in_steps
     }
 
     fn read_picked(&mut self, file: &PickedFile, out: &mut [u8]) -> Result<usize, Error> {

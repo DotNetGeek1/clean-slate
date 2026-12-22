@@ -581,7 +581,13 @@ fn paint_status(canvas: &mut Canvas<'_>, app: &App) {
         let _ = write!(position, "Ln {}, Col {}", line + 1, col + 1);
     }
     let position_width = text::measure(t, t.type_scale.caption, position.as_str()).width;
+    let mut room = bar.width - 5 * PAD - position_width;
     if let Some(notice) = app.notice() {
+        // Only the notice of a delete refused for space (#723), until an edit or a move.
+        if notice.takes_the_position() {
+            position = Text::new();
+            room = bar.width - 4 * PAD;
+        }
         let color: Rgba = match notice.tone {
             Tone::Info => p.text_secondary,
             Tone::Warning => p.warning,
@@ -594,7 +600,7 @@ fn paint_status(canvas: &mut Canvas<'_>, app: &App) {
             &notice.text,
             t.type_scale.caption,
             color,
-            bar.width - 5 * PAD - position_width,
+            room,
         );
     }
     draw_right(

@@ -2152,6 +2152,35 @@ mod guard_tests {
         );
     }
 
+    /// #723: what a client may conclude from a failed `REMOVE`. It is answered
+    /// `OBJECT_STATUS_NO_SPACE` only if the store kept the child, so a commit that finds the
+    /// volume full after the removal was staged is `OBJECT_STATUS_STORE_ERROR`: the staged
+    /// store no longer has the child, and the next commit that fits makes that durable.
+    #[test]
+    fn a_remove_whose_commit_finds_the_volume_full_is_not_answered_no_space() {
+        let mut store = store();
+        let home = resolve_folder_directory(&store, HOME).unwrap();
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_CREATE_FILE, HOME, 0, b"f").0,
+            OBJECT_STATUS_OK
+        );
+        // More staged than the volume holds, as no request can stage past the budget.
+        let volume = 4 * 1024 * 1024;
+        store.write_object(9, "big", &vec![1; volume]).unwrap();
+        assert!(matches!(
+            store.commit(),
+            Err(StoreError::StorageFull { .. })
+        ));
+        assert_eq!(
+            run(&mut store, HOME, OBJECT_OP_REMOVE, HOME, 0, b"f").0,
+            OBJECT_STATUS_STORE_ERROR
+        );
+        assert!(store.lookup(home, "f").is_err());
+        store.write_object(9, "big", &[]).unwrap();
+        store.commit().unwrap();
+        assert!(restart(store).lookup(home, "f").is_err());
+    }
+
     /// #509 review: growth near `u64::MAX` (a write-at at a huge offset) never wraps past
     /// the limit check.
     #[test]
