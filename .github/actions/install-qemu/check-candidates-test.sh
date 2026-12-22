@@ -90,24 +90,29 @@ lacks "::error::"
 
 printf 'Types: deb\nURIs: https://alice-login:p/w@rd-secret@private.example/ubuntu\n' > "$etc/sources.list.d/private.sources"
 echo "deb https://bare-token@private.example/debian stable main" > "$etc/sources.list"
-echo "::add-mask::x" > "$etc/sources.list.d/command.list"
+printf '::add-mask::x\n# note ##[group]y\n' > "$etc/sources.list.d/command.list"
 run "credentials are redacted" 1
 has "| URIs: https://REDACTED@private.example/ubuntu"
 has "| deb https://REDACTED@private.example/debian stable main"
 has "| ::add-mask::x"
+has "| # note ## [group]y"
+lacks "##["
 for secret in alice-login p/w rd-secret bare-token; do lacks "$secret"; done
 
-# Everything after an update must pass through the check before apt-get is used again.
+# The line after every update must be exactly the check for both packages: a suffix such as
+# `|| true`, or a dropped package, fails here.
 case_name="the check follows every apt-get update"
-for entry in .github/actions/install-qemu/action.yml:1 .gitea/workflows/build.yaml:2; do
-  file=${entry%:*}
-  out=$(grep -vE '^ *#' "$root/$file" | grep -A1 -E 'apt-get update$' || true)
+wired() {
+  local file=$1 expected=$2 line=$3 updates checks
+  out=$(grep -vE '^ *#' "$root/$file" | grep -A1 -E 'apt-get update$' | sed 's/^ *//' || true)
   updates=$(grep -c 'apt-get update$' <<< "$out" || true)
-  checks=$(grep -c 'check-candidates.sh"\? ' <<< "$out" || true)
-  if [ "$updates" -ne "${entry##*:}" ] || [ "$checks" -ne "$updates" ]; then
-    fail "$file: $updates updates, $checks followed by the check, expected ${entry##*:}"
+  checks=$(grep -cxF -- "$line" <<< "$out" || true)
+  if [ "$updates" -ne "$expected" ] || [ "$checks" -ne "$expected" ]; then
+    fail "$file: $updates updates, $checks followed by exactly '$line', expected $expected"
   fi
-done
+}
+wired .github/actions/install-qemu/action.yml 1 'bash "$GITHUB_ACTION_PATH/check-candidates.sh" $packages'
+wired .gitea/workflows/build.yaml 2 'bash .github/actions/install-qemu/check-candidates.sh qemu-system-x86 ovmf'
 echo "ran: $case_name"
 
 case_name="no apt-get and no sudo"

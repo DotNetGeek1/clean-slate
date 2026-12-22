@@ -6,8 +6,10 @@
 # likely cause (#737: some runners start with an empty ubuntu.sources, and `apt-get update` then
 # exits 0 without the Ubuntu archive). Detection only: it changes no apt file and does not retry.
 #
-# auth.conf and auth.conf.d are never read, and credentials in a URI are redacted. APT_ETC_DIR
-# replaces /etc/apt in the printed files only, for check-candidates-test.sh.
+# auth.conf and auth.conf.d are never read, and the user:password@ part of a URI is redacted. A
+# token elsewhere in a URI (its path or query) is printed as it is, so a self-hosted runner must
+# not keep one in its apt sources. APT_ETC_DIR replaces /etc/apt in the printed files only, for
+# check-candidates-test.sh.
 
 # No -e: a failing diagnostic must not hide the message at the end.
 set -uo pipefail
@@ -33,9 +35,10 @@ if [ ${#missing[@]} -eq 0 ]; then
 fi
 
 # Everything up to the last @ of a URI goes, so a password holding / or @ is covered. The prefix
-# also keeps a line of a file from being read as a workflow command.
+# keeps a line starting with :: from being read as a workflow command; the older ##[command] form
+# is matched anywhere in a line, so it is broken up.
 show() {
-  sed -E 's#://[^[:space:]]*@#://REDACTED@#g' | awk '{ print "  | " $0 }'
+  sed -E 's#://[^[:space:]]*@#://REDACTED@#g; s/##\[/## [/g' | awk '{ print "  | " $0 }'
 }
 
 show_file() {
