@@ -139,6 +139,9 @@ jobs:
           test -n "$all"
           diff <(echo "$all") <(echo "$shards")
 
+      - name: QEMU package check (#737)
+        run: bash .github/actions/install-qemu/check-candidates-test.sh
+
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: rustfmt
