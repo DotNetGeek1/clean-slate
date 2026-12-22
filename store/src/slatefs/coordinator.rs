@@ -733,7 +733,8 @@ pub const DEFAULT_HELD_PAYLOAD: usize = 1 << 20;
 /// Consecutive idle housekeeping steps that may fail (a device error before writing, or
 /// anything unclassified; never a refusal for space or budget, which only waits) before
 /// housekeeping is suspended and the error reported by `Coordinator::housekeeping_failed`
-/// (#545). Clients are not affected; a published client group lets it try again.
+/// (#545). Clients are not affected; a published client group lets it try again, and so does
+/// `Coordinator::retry_suspended_housekeeping`, once (#729).
 pub const HOUSEKEEPING_FAILURE_BOUND: u32 = 3;
 /// The highest per-session limit of live temporaries a coordinator accepts.
 pub const MAX_TEMPORARIES_LIMIT: usize = 64;
@@ -1727,10 +1728,23 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// [`HOUSEKEEPING_FAILURE_BOUND`] consecutive housekeeping steps that failed for a reason
     /// other than space or budget (a device error before writing, anything unclassified). Not
     /// fatal: admissions, mutations, reads and inquiries carry on. A published client group
-    /// lets the next idle call try again; a housekeeping step that commits, or finds nothing
+    /// or [`Coordinator::retry_suspended_housekeeping`] lets the next idle call try again; a
+    /// housekeeping step that commits, or finds nothing
     /// to do, clears it. `None` otherwise.
     pub const fn housekeeping_failed(&self) -> Option<ObjectError> {
         self.housekeeping_failed
+    }
+
+    /// Lets suspended housekeeping try once more, for the caller's timer (#729): the next
+    /// [`Coordinator::run_once`] with nothing queued is a real attempt. One that fails suspends
+    /// housekeeping again at once, and [`Coordinator::housekeeping_failed`] stays set until an
+    /// attempt commits or finds nothing to do. Without this only a published client group lifts
+    /// the suspension, so clients that only read would leave housekeeping suspended for ever,
+    /// however healthy the device. Nothing changes while housekeeping is not suspended.
+    pub fn retry_suspended_housekeeping(&mut self) {
+        self.housekeeping_failures = self
+            .housekeeping_failures
+            .min(HOUSEKEEPING_FAILURE_BOUND - 1);
     }
 
     /// Whether housekeeping (retirement or orphan cleanup) has work: the service runs it with
@@ -2435,11 +2449,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// unclassified) counts as a failure; after [`HOUSEKEEPING_FAILURE_BOUND`] in a row
     /// housekeeping is suspended and the error reported by [`Coordinator::housekeeping_failed`]:
     /// clients are not affected. A published client group resets the count, which lifts the
-    /// suspension for the next idle call. So housekeeping never stays pending unless
+    /// suspension for the next idle call; [`Coordinator::retry_suspended_housekeeping`] allows
+    /// one attempt. So housekeeping never stays pending unless
     /// `housekeeping_blocked`, `housekeeping_failed`, `cleanup_error` or `is_poisoned` says why.
     fn housekeep(&mut self) {
         if self.housekeeping_failures >= HOUSEKEEPING_FAILURE_BOUND {
-            // Suspended: tried again only after a client group published.
+            // Suspended: tried again only after a client group published, or when the caller
+            // asks for one try (`retry_suspended_housekeeping`).
             return;
         }
         let mut failure = None;
