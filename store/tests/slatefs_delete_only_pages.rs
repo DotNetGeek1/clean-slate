@@ -405,8 +405,8 @@ struct Filled {
     temporaries: Vec<(u64, u64)>,
 }
 
-/// Contents, one of each other kind of thing to delete, then a filler written 64 KiB at a time and empty files made, each until refused
-/// for space, by the rule of `faults`.
+/// Contents, one of each other kind of thing to delete, then a filler written 64 KiB at a time
+/// and empty files made, each until refused for space, by the rule of `faults`.
 fn filled(faults: CoordinatorFaults, contents: Contents) -> Filled {
     let mut h = booted(&BIG, faults);
     let mut temporaries = Vec::new();
@@ -938,7 +938,10 @@ fn empty_deletes_from_many_sessions_leave_room_for_large_ones() {
         let empties = (0..800).map(|n| remove(&format!("e{n}"))).collect();
         let (empty, lowest) = from_new_sessions(&mut h, 100, empties);
         let (large, after) = from_new_sessions(&mut h, 950, large_deletes(LARGE));
-        eprintln!("800 empty deletes (MEASURED): {empty} refused, lowest room {lowest}; then 20 large: {large} refused, lowest {after}");
+        eprintln!(
+            "800 empty deletes (MEASURED): {empty} refused, lowest room {lowest}; then 20 large: \
+             {large} refused, lowest {after}"
+        );
         assert!(lowest >= 0 && after >= 0);
         refusals.push((empty, large));
         h.drain();

@@ -293,16 +293,17 @@ impl fmt::Display for MigrationError {
                 f,
                 "migration failed: the target ran out of space before the whole source was \
                  copied. At its last commit {} pages were available; {} are required for session \
-                 ends and deletes after the copy. The next part of the source did not fit in the space the \
-                 volume can give to new data; how much larger the target must be is not known. \
-                 The target must be formatted again, larger. The source is unchanged",
+                 ends and deletes after the copy. The next part of the source did not fit in the \
+                 space the volume can give to new data; how much larger the target must be is \
+                 not known. The target must be formatted again, larger. The source is unchanged",
                 space.available, space.required
             ),
             Self::BelowSessionEndReserve(space) => write!(
                 f,
                 "migration failed: the source fits on the target but leaves too little space \
-                 for session ends and deletes: {} pages available, {} required, {} short. The target must \
-                 not be used and must be formatted again, larger. The source is unchanged",
+                 for session ends and deletes: {} pages available, {} required, {} short. \
+                 The target must not be used and must be formatted again, larger. The source is \
+                 unchanged",
                 space.available,
                 space.required,
                 space.shortfall()
@@ -1521,10 +1522,10 @@ fn target_objects<T: BlockDevice>(
 
 /// Reads `volume`'s current generation back against `manifest`: exactly its datasets and,
 /// in each, exactly its objects; every object and its bytes; every folder's exact children;
-/// the high-water, the structural scrub, the page scrub and the space session ends
-/// and deletes need ([`target_space`], #722). On success, the activation verdict over `manifest` (advisory:
-/// see the module notes). The manifest is the caller's: a verdict over an edited one is only
-/// as good as the edit.
+/// the high-water, the structural scrub, the page scrub and the space session ends and deletes
+/// need ([`target_space`], #722, #723). On success, the activation verdict over `manifest`
+/// (advisory: see the module notes). The manifest is the caller's: a verdict over an edited
+/// one is only as good as the edit.
 pub fn verify<T: BlockDevice>(
     volume: &mut Volume<T>,
     manifest: &Manifest,
@@ -1722,7 +1723,8 @@ pub fn verify<T: BlockDevice>(
     if !scrub.is_clean() {
         return Err(fail(0, 0, "page scrub findings"));
     }
-    // Room for session ends and deletes (#722, #723), last: this failure says everything else is as recorded.
+    // Room for session ends and deletes (#722, #723), last: this failure says everything else
+    // is as recorded.
     let space = target_space(volume);
     if !space.is_met() {
         return Err(VerifyFailure {

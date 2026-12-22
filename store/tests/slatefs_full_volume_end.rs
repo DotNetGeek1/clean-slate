@@ -2001,10 +2001,12 @@ fn ends_that_stay_refused_publish_one_reclaim_until_something_else_commits() {
 // The shared calculation (#722).
 // ---------------------------------------------------------------------------------------
 
-/// `Coordinator::session_end_space` (what the service's notice and the migration's check
-/// use) draws the line where client commits are refused, at every temporary limit: one-page
-/// writes run until one is refused, with the requirement still met; the same write let through
-/// by the negative control leaves it unmet.
+/// `Coordinator::session_end_space` (what the service's start notice uses) draws the line where
+/// client commits are refused, at every temporary limit: one-page writes run until one is
+/// refused, with the requirement still met; the same write let through by the negative control
+/// leaves it unmet. This volume is below 64 MiB, where that line and `client_commit_space`'s
+/// (what the migration's check uses) are the same. From 64 MiB up client commits other than a
+/// single delete stop 64 pages above it (#723, `slatefs_delete_only_pages.rs`).
 #[test]
 fn the_space_calculation_and_the_client_commit_rule_draw_the_same_line() {
     for (limit, abandonments) in [(1, 1), (16, 1), (17, 2), (64, 4)] {
