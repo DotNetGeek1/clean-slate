@@ -4,7 +4,8 @@
 // below twice the live commit floor plus the reserve. Abandonment, retirement, orphan
 // cleanup and `start_boot` keep the planner's rules and may spend it. The reserve is 256
 // pages per abandonment commit on 64 MiB and up (one worst-case end, under the conditions the coordinator states), 1/64 of the
-// volume below (measured only; under about 5 MiB no guarantee).
+// volume below (measured only; under about 5 MiB no guarantee). From 64 MiB up, client commits
+// other than single deletes stop 64 pages earlier (#723, `slatefs_delete_only_pages.rs`).
 //
 // What is tested here: every session ends on a full volume and cleanup returns the
 // temporaries' space; the reproduction of the chain without the reserve (negative control);
@@ -1260,15 +1261,17 @@ fn usable_space_lost_to_the_reserve_is_measured_per_volume_size() {
             written[0],
             written[1]
         );
-        // What clients can no longer take is the S they leave behind: the reserve, to
-        // within a node or two of the last refused commit. How it splits between payload
-        // and empty files' nodes depends on where the 64 KiB writes stop.
+        // What clients can no longer take is the S they leave behind: the reserve, and at
+        // 64 MiB the 64 pages for deletes (#723), to within a node or two of the last refused
+        // commit. How it splits between payload and empty files' nodes depends on where the
+        // 64 KiB writes stop.
+        let expected = reserve as i64 + if disk.pages == BIG.pages { 64 } else { 0 };
         let kept = written[0].2 as i64 - written[1].2 as i64;
         assert!(
-            (kept - reserve as i64).abs() <= 4,
-            "S kept {kept}, reserve {reserve}"
+            (kept - expected).abs() <= 4,
+            "S kept {kept}, expected {expected}"
         );
-        assert!(lost <= reserve as i64, "lost {lost}, reserve {reserve}");
+        assert!(lost <= expected, "lost {lost}, expected {expected}");
     }
     for (label, pages) in [
         ("1 GiB", (1u64 << 30) / PAGE),
@@ -1998,10 +2001,12 @@ fn ends_that_stay_refused_publish_one_reclaim_until_something_else_commits() {
 // The shared calculation (#722).
 // ---------------------------------------------------------------------------------------
 
-/// `Coordinator::session_end_space` (what the service's notice and the migration's check
-/// use) draws the line where client commits are refused, at every temporary limit: one-page
-/// writes run until one is refused, with the requirement still met; the same write let through
-/// by the negative control leaves it unmet.
+/// `Coordinator::session_end_space` (what the service's start notice uses) draws the line where
+/// client commits are refused, at every temporary limit: one-page writes run until one is
+/// refused, with the requirement still met; the same write let through by the negative control
+/// leaves it unmet. This volume is below 64 MiB, where that line and `client_commit_space`'s
+/// (what the migration's check uses) are the same. From 64 MiB up client commits other than a
+/// single delete stop 64 pages above it (#723, `slatefs_delete_only_pages.rs`).
 #[test]
 fn the_space_calculation_and_the_client_commit_rule_draw_the_same_line() {
     for (limit, abandonments) in [(1, 1), (16, 1), (17, 2), (64, 4)] {

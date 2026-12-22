@@ -92,8 +92,8 @@ pub mod slatefs_service;
 
 /// The temporary limit the storage service's coordinator uses on a SlateFS volume
 /// (`slatefs_service::service_options`), and the one the offline migration sizes its target's
-/// session-end reserve for (#722). One constant, here because either feature can be built
-/// without the other, so the two cannot differ.
+/// reserve for (#722). One constant, here because either feature can be built without the
+/// other, so the two cannot differ.
 #[cfg(any(feature = "slatefs-migration", feature = "slatefs-service"))]
 pub const SLATEFS_SERVICE_MAX_TEMPORARIES: usize = slatefs::MAX_TEMPORARIES;
 

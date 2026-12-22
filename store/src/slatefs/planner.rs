@@ -63,7 +63,8 @@
 //! 3. S(N + 1) >= twice that floor if S(N + 1) < S(N) (a transaction that lowers S leaves
 //!    enough for the smallest next commit to pass rule 1 itself), plus the reserve a caller
 //!    keeps with [`SpaceTransaction::keep_reserve`] (0 by default; the coordinator's client
-//!    commits keep the session-abandonment reserve, #717).
+//!    commits keep the session-abandonment reserve, #717, and all but single deletes keep
+//!    the pages for deletes too, #723).
 //!
 //! The consumption bounds behind rules 1 and 2 are also checked before the pool and after
 //! every pool doubling, and a payload page is refused as soon as it, the metadata so far
@@ -870,8 +871,9 @@ impl SpaceTransaction {
     /// Keeps `pages` out of this transaction's reach when it lowers S: rule 3 becomes
     /// S(N + 1) >= twice the floor plus `pages`, the floor being the live one computed for
     /// N + 1. A transaction that does not lower S is not affected, and neither are rules 1
-    /// and 2. The commit coordinator sets it on client group commits (#717), so the pages
-    /// stay for session abandonment and the housekeeping after it, which never set it.
+    /// and 2. The commit coordinator sets it on client group commits (#717, #723), so the
+    /// pages stay for session abandonment and the housekeeping after it, which never set it,
+    /// and some of them for deletes, for which it sets less.
     pub fn keep_reserve(&mut self, pages: u64) {
         self.kept_reserve = pages;
     }
