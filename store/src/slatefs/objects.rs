@@ -398,6 +398,9 @@ pub struct ObjectFaults {
     /// A cleanup batch frees an abandoned temporary's pages in the same commit that fences it
     /// (#545), instead of in a later one.
     pub free_with_abandonment: bool,
+    /// A cleanup batch abandons earlier boots' temporaries before it frees anything already
+    /// fenced, the order before #747.
+    pub abandon_before_freeing: bool,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -416,6 +419,9 @@ impl ObjectFaults {
     }
     pub(super) const fn frees_with_abandonment(self) -> bool {
         self.free_with_abandonment
+    }
+    pub(super) const fn abandons_first(self) -> bool {
+        self.abandon_before_freeing
     }
     const fn tombstone_skipped(self) -> bool {
         self.skip_tombstone
@@ -466,6 +472,9 @@ impl ObjectFaults {
         false
     }
     pub(super) const fn frees_with_abandonment(self) -> bool {
+        false
+    }
+    pub(super) const fn abandons_first(self) -> bool {
         false
     }
 
