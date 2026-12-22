@@ -43,8 +43,12 @@ struct Fixture {
 }
 
 fn provision() -> Fixture {
-    let mut device = DISK.device(FaultConfig::default());
-    let request = service_format_request(512, DISK.pages, UUID);
+    provision_on(&DISK)
+}
+
+fn provision_on(disk: &Disk) -> Fixture {
+    let mut device = disk.device(FaultConfig::default());
+    let request = service_format_request(512, disk.pages, UUID);
     format(&mut device, &request).unwrap();
     let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
     let (home, _) = commit_objects(&mut volume, &ServiceNames, |w| {
@@ -947,4 +951,92 @@ fn a_remove_is_answered_only_once_it_is_durable_and_an_unknown_one_can_be_sent_a
         end - start
     );
     assert!(kept > 0 && gone > 0);
+}
+
+/// The pages only deletes may use (#723), through the service: on a 64 MiB volume that writes
+/// have filled, 20 large files are deleted by 20 sessions with no idle step between, and after
+/// them, at less room than writes must leave, a write is still refused and a delete still
+/// accepted. By the rule before #723 some of the 20 are refused.
+#[test]
+fn on_a_full_64_mib_volume_large_deletes_are_accepted_where_a_write_is_refused() {
+    let mut refusals = Vec::new();
+    for no_delete_only_pages in [false, true] {
+        let fixture = provision_on(&Disk::new(512, 512, RESERVE_FULL_VOLUME_PAGES));
+        let home = &fixture.home;
+        let mut service = start(&fixture);
+        let faults = CoordinatorFaults {
+            no_delete_only_pages,
+            ..CoordinatorFaults::default()
+        };
+        service.coordinator_mut().unwrap().inject_faults(faults);
+        // Room above the session-end line: twice the floor and 256 pages.
+        let room = |service: &Service| {
+            let allocator = service.coordinator().unwrap().volume().allocator();
+            let counters = allocator.counters();
+            (counters.free + counters.retired) as i64 - 2 * allocator.commit_floor() as i64 - 256
+        };
+        for n in 0..20 {
+            let name = format!("big{n}");
+            let create = in_home(V2Op::CreateFile, 1, home);
+            let (status, output) = call(&mut service, 200 + n, create, name.as_bytes());
+            assert_eq!(status, V2Status::Ok);
+            let chunk = vec![5u8; V2_MAX_DATA_BYTES];
+            // More than 64 pages, and so unlinked now and freed later.
+            for part in 0..(80 + 7 * n) * 4096 / chunk.len() as u64 {
+                let offset = part * chunk.len() as u64;
+                let file = handle(&output);
+                let wrote = write_at(&mut service, 200 + n, 2 + part, file, offset, &chunk);
+                assert_eq!(wrote, V2Status::Ok);
+            }
+        }
+        fill(&mut service, home, 0, 0);
+        let remove = in_home(V2Op::Remove, 1, home);
+        let mut refused = 0;
+        for n in 0..20 {
+            let name = format!("big{n}");
+            match call(&mut service, 300 + n, remove, name.as_bytes()).0 {
+                V2Status::Ok => {}
+                V2Status::NoSpace => refused += 1,
+                other => panic!("removing {name}: {other:?}"),
+            }
+        }
+        eprintln!(
+            "20 large deletes through the service (MEASURED, 64 MiB): {refused} refused, room {}",
+            room(&service)
+        );
+        refusals.push(refused);
+        if no_delete_only_pages {
+            break;
+        }
+        // Deletes of empty files, each adding a new session's first record, until room is
+        // below what a write must leave.
+        let mut n = 0;
+        while room(&service) >= 64 || n == 0 {
+            let name = format!("c{n}");
+            let (status, _) = call(&mut service, 400 + n, remove, name.as_bytes());
+            assert_eq!(status, V2Status::Ok);
+            n += 1;
+        }
+        let create = in_home(V2Op::CreateFile, 1, home);
+        let long = [b'n'; 200];
+        let (status, output) = call(&mut service, 390, create, &long);
+        // A new name may fit into a node; its first page does not.
+        if status == V2Status::Ok {
+            let wrote = write_at(&mut service, 390, 2, handle(&output), 0, &[1; 4096]);
+            assert_eq!(wrote, V2Status::NoSpace);
+        } else {
+            assert_eq!(status, V2Status::NoSpace);
+        }
+        let name = format!("c{n}");
+        let (status, _) = call(&mut service, 391, remove, name.as_bytes());
+        assert_eq!(status, V2Status::Ok);
+        assert!((0..64).contains(&room(&service)));
+        // Housekeeping gives the files' pages back, and writes are accepted again.
+        while service.idle() {}
+        let (status, _) = call(&mut service, 392, create, b"after");
+        assert_eq!(status, V2Status::Ok);
+        assert!(room(&service) > 64);
+    }
+    assert_eq!(refusals[0], 0);
+    assert!(refusals[1] > 0, "the control refused nothing");
 }
