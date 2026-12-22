@@ -21,9 +21,9 @@ use clean_slate_store::slatefs::{
     check_orphan_records, check_volume_namespace, commit_objects, format, reclaim_orphans, Begun,
     Completion, Coordinator, CoordinatorFaults, CoordinatorOptions, DatasetClass, Disposition,
     Features, MountOptions, Mutation, NameCheck, ObjectError, ObjectFaults, ObjectKind, Orphan,
-    OrphanKind, RequestTag, ResultObject, Scope, SessionId, Volume, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_SESSIONS, MAX_TEMPORARIES, OBJECT_ID_BASE,
-    ORPHAN_BATCH, PAGE_SIZE, STATUS_OK,
+    OrphanKind, RequestTag, ResultObject, Scope, SessionId, Volume, HOUSEKEEPING_FAILURE_BOUND,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_SESSIONS, MAX_TEMPORARIES,
+    OBJECT_ID_BASE, ORPHAN_BATCH, PAGE_SIZE, STATUS_OK,
 };
 use slatefs_testkit::{check_scrub, Disk};
 
@@ -864,6 +864,53 @@ fn a_side_refused_for_space_gives_every_step_to_the_other() {
         assert_eq!(step(&mut h), refused);
         assert_eq!(h.coord.housekeeping_blocked(), None);
         assert_eq!(h.housekeep().stopped, None);
+        h.check();
+    }
+}
+
+/// A side that fails before writing hands its step over in the same way: the other takes every
+/// step, and nothing is counted or reported meanwhile. Once the other is done, the failures count
+/// alone, and suspend housekeeping after the bound with that side's work still waiting. When it
+/// can pass, one try goes to it and housekeeping finishes.
+#[test]
+fn a_side_that_fails_gives_every_step_to_the_other_and_suspends_only_when_alone() {
+    let cleanup_fails = CoordinatorFaults {
+        cleanup_fails: true,
+        ..built()
+    };
+    let retirement_fails = CoordinatorFaults {
+        retirement_fails: true,
+        ..built()
+    };
+    for (faults, failing, other) in [
+        (cleanup_fails, Cleanup, Retirement),
+        (retirement_fails, Retirement, Cleanup),
+    ] {
+        // Four batches each.
+        let mut h = both_waiting(4, 2, faults);
+        for n in 0..4 {
+            assert_eq!(step(&mut h), other, "step {n}, {failing:?} fails");
+            assert_eq!(h.coord.housekeeping_failed(), None);
+            assert_eq!(h.coord.housekeeping_blocked(), None);
+        }
+        for n in 1..=HOUSEKEEPING_FAILURE_BOUND {
+            assert_eq!(h.coord.housekeeping_failed(), None, "failure {n}");
+            assert_eq!(step(&mut h), Nothing);
+        }
+        assert!(h.coord.housekeeping_failed().is_some());
+        assert_eq!(h.coord.housekeeping_blocked(), None);
+        assert!(h.coord.housekeeping_pending());
+        assert!(!h.coord.is_poisoned() && h.coord.cleanup_error().is_none());
+
+        h.coord.inject_faults(built());
+        assert_eq!(step(&mut h), Nothing, "suspended");
+        h.coord.retry_suspended_housekeeping();
+        assert_eq!(
+            steps(&mut h, 5),
+            [failing, failing, failing, failing, Nothing]
+        );
+        assert_eq!(h.coord.housekeeping_failed(), None);
+        assert!(!h.coord.housekeeping_pending());
         h.check();
     }
 }

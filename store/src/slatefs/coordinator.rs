@@ -769,10 +769,10 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 /// 1. S >= 2 * floor + reserve when the end arrives. Client commits that lower S never take
 ///    it below that (one that does not lower S can still drain F(N): item 2), but the exempt
 ///    commits do, and nothing restores it until space is freed: a previous
-///    session end (its tombstones and fences are permanent); after a reboot, the first
-///    cleanup batch of the earlier boot's temporaries, which only abandons (from then on each
-///    batch frees at least as many as it abandons, or its limit of pages, #747: measured to
-///    cost a page or less in all, not proved);
+///    session end (its tombstones and fences are permanent); after a reboot, a cleanup batch
+///    that finds nothing fenced, which only abandons the earlier boot's temporaries (the first
+///    one; beside enough fenced files a batch frees as many as it abandons, or its limit of
+///    pages, #747: measured to cost a page or less in all, not proved);
 ///    retirement of outcome records; `start_boot`'s commit. A volume filled by an engine
 ///    before #717 can arrive below the reserve already; the storage service says so when it
 ///    starts ([`session_end_space`]), and the offline migration refuses such a target
@@ -932,6 +932,10 @@ pub struct CoordinatorFaults {
     pub cleanup_refused_for_space: bool,
     /// The same for every retirement batch (#742).
     pub retirement_refused_for_space: bool,
+    /// Every orphan cleanup batch fails before writing, as a device read error makes it (#742).
+    pub cleanup_fails: bool,
+    /// The same for every retirement batch (#742).
+    pub retirement_fails: bool,
     /// Negative control (#717): client commits keep no abandonment reserve.
     pub no_abandonment_reserve: bool,
     /// Negative control (#723): client commits keep no pages for deletes, the rule before it.
@@ -987,6 +991,12 @@ impl CoordinatorFaults {
     const fn retirement_refused_for_space(self) -> bool {
         self.retirement_refused_for_space
     }
+    const fn cleanup_fails(self) -> bool {
+        self.cleanup_fails
+    }
+    const fn retirement_fails(self) -> bool {
+        self.retirement_fails
+    }
     const fn drops_abandonment_reserve(self) -> bool {
         self.no_abandonment_reserve
     }
@@ -1034,6 +1044,12 @@ impl CoordinatorFaults {
         false
     }
     const fn retirement_refused_for_space(self) -> bool {
+        false
+    }
+    const fn cleanup_fails(self) -> bool {
+        false
+    }
+    const fn retirement_fails(self) -> bool {
         false
     }
     const fn drops_abandonment_reserve(self) -> bool {
@@ -2532,9 +2548,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// waiting, the side that did not commit the last one goes first (#742), so neither takes two
     /// steps in a row; one that is refused or fails hands the same step to the other, and one
     /// that waits alone takes every step. A step that commits, or finds nothing to do, clears the
-    /// count, the blocked reason and the failure. A refusal for space or the transaction budget before
-    /// writing (even at the smallest size) only waits, as #544's retention always did: it is
-    /// reported by [`Coordinator::housekeeping_blocked`] and never counts. Any other step that
+    /// count, the blocked reason and the failure. A refusal for space or the transaction budget
+    /// before writing (even at the smallest size) only waits, as #544's retention always did: it
+    /// is reported by [`Coordinator::housekeeping_blocked`] and never counts. Any other step that
     /// leaves housekeeping pending without committing (a device error before writing, anything
     /// unclassified) counts as a failure; after [`HOUSEKEEPING_FAILURE_BOUND`] in a row
     /// housekeeping is suspended and the error reported by [`Coordinator::housekeeping_failed`]:
@@ -2600,6 +2616,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         };
         if !batch.is_empty() && self.faults.retirement_refused_for_space() {
             return Housework::Blocked(ObjectError::NoSpace);
+        }
+        if !batch.is_empty() && self.faults.retirement_fails() {
+            return Housework::Failed(ObjectError::Corrupt);
         }
         let mut size = RETIRE_BATCH;
         while !batch.is_empty() {
@@ -2690,6 +2709,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let limit = self.options.max_temporaries;
         let mut last = ObjectError::Corrupt;
         let refused_for_space = self.faults.cleanup_refused_for_space();
+        let fails = self.faults.cleanup_fails();
         for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
             let names: &dyn NameCheck = &self.names;
             let mut batch = None;
@@ -2698,6 +2718,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
                 if refused_for_space {
                     return Err(SlateError::NoSpace);
+                }
+                if fails {
+                    failure = Some(ObjectError::Corrupt);
+                    return Err(SlateError::Unsupported);
                 }
 
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {

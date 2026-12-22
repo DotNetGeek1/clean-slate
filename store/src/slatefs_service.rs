@@ -1540,8 +1540,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// session still waiting for retirement is presented again, and every end still queued is
     /// eligible at once (#729: what it was refused for was the old coordinator's state); the
     /// turn stays as it was, and so does the one between retirement and cleanup inside
-    /// housekeeping (#742). Holder bindings stay, in both the writer and the reader table (kernel session numbers do not change when the
-    /// coordinator reopens).
+    /// housekeeping (#742). Holder bindings stay, in both the writer and the reader table (kernel
+    /// session numbers do not change when the coordinator reopens).
     fn reopen(&mut self) {
         let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
             return;

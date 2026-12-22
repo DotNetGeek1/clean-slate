@@ -863,10 +863,12 @@ impl ObjectWriter<'_> {
     /// probe from page 0 finds none either), the hidden object record and the orphan record
     /// removed, never the tombstone. While each has more than half of `max_orphans` waiting each
     /// gets half (a batch of one takes a kind 1 record), so abandoning, which takes space, is
-    /// paid for by freeing beside it, and neither holds the other back (#747). A temporary
-    /// waiting to be abandoned is reachable by no one: only its own session reaches it, and a
-    /// session of an earlier boot is never admitted. Every record taken is checked first (fail closed:
-    /// [`ObjectError::Corrupt`], nothing written). Writes nothing when no orphan is eligible.
+    /// paid for by freeing beside it, and neither holds the other back (#747). With nothing
+    /// fenced a batch only abandons, and needs the space for it. A temporary waiting to be
+    /// abandoned is reachable by no one: only its own session reaches it, and a session of an
+    /// earlier boot is never admitted. Every record taken is checked first (fail closed:
+    /// [`ObjectError::Corrupt`], nothing written), so one that cannot be read holds back the
+    /// abandoning beside it too. Writes nothing when no orphan is eligible.
     pub fn reclaim_orphans(
         &mut self,
         abandon_before: u64,
