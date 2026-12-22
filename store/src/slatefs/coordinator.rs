@@ -838,8 +838,8 @@ impl SessionEndSpace {
 
 /// Whether `state` has the space a coordinator with temporary limit `max_temporaries` keeps
 /// for session ends. Reads only what the state holds. The bound is the one the planner holds
-/// that coordinator's client commits to (`least_reclaimable`), so a client commit that lowers
-/// S is refused exactly when it would leave a state for which this is not met.
+/// that coordinator's client commits to (`least_reclaimable`), so no client commit that
+/// lowers S leaves a state for which this is not met.
 pub const fn session_end_space(state: &AllocatorState, max_temporaries: usize) -> SessionEndSpace {
     let counters = state.counters();
     SessionEndSpace {

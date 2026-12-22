@@ -731,9 +731,9 @@ impl fmt::Display for Notice {
             Self::SmallVolume { pages } => write!(
                 f,
                 "storage: WARNING: the SlateFS volume has {pages} pages, under the \
-                 {RESERVE_FULL_VOLUME_PAGES} (64 MiB) from which a session end on a full volume \
-                 is covered in the worst case. It is served, but at this size that is not \
-                 proved: if the volume fills up, session ends may stall until space is freed."
+                 {RESERVE_FULL_VOLUME_PAGES} (64 MiB) that the guarantee for session ends on a \
+                 full volume needs. It is served, but at this size the guarantee is not proved: \
+                 if the volume fills up, session ends may stall until space is freed."
             ),
             Self::Serving {
                 boot_epoch,

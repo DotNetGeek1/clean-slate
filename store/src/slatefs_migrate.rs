@@ -1500,9 +1500,9 @@ fn target_objects<T: BlockDevice>(
 /// Reads `volume`'s current generation back against `manifest`: exactly its datasets and,
 /// in each, exactly its objects; every object and its bytes; every folder's exact children;
 /// the high-water, the structural scrub, the page scrub and the space session ends need
-/// ([`target_space`], #722). On success, the activation
-/// verdict over `manifest` (advisory: see the module notes). The manifest is the caller's:
-/// a verdict over an edited one is only as good as the edit.
+/// ([`target_space`], #722). On success, the activation verdict over `manifest` (advisory:
+/// see the module notes). The manifest is the caller's: a verdict over an edited one is only
+/// as good as the edit.
 pub fn verify<T: BlockDevice>(
     volume: &mut Volume<T>,
     manifest: &Manifest,
