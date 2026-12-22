@@ -26,6 +26,7 @@ use clean_slate_store::home_migration::migrate_home_tables;
 use clean_slate_store::slatefs::{
     commit_objects, read_objects, session_end_space, DatasetClass, MountOptions, NameCheck,
     ObjectError, ObjectKind, Scope, SessionEndSpace, Volume, OBJECT_ID_BASE, PAGE_SIZE,
+    SECURITY_CLASS_TAG,
 };
 use clean_slate_store::slatefs_migrate::{
     blockers, manifest_digest, migrate, target_space, verify, Activation, Blocker, Conflict,
@@ -1359,6 +1360,75 @@ fn a_target_both_damaged_and_short_fails_on_its_content() {
     }
 }
 
+/// The reserve comes after both scrubs too: a short target with a fault that only one of them
+/// reads (every object, name and byte is as recorded) is reported for that fault, without
+/// figures.
+#[test]
+fn a_short_target_with_a_fault_only_a_scrub_finds_fails_on_the_scrub() {
+    for encrypted in [false, true] {
+        let pages = exact_pages(encrypted) + 1;
+        let (result, mut volume) = migrate_pages(pages, encrypted);
+        assert!(matches!(
+            result,
+            Err(MigrationError::BelowSessionEndReserve(_))
+        ));
+        let (image, _) = source_of(pages);
+        let manifest = roomy_manifest(&mut Watched::new(geometry(FULL_SOURCE_BLOCKS), &image));
+        assert_eq!(
+            verify(&mut volume, &manifest, &Nfc).unwrap_err().check,
+            "session-end reserve"
+        );
+        let device = volume.into_device();
+        let mounted = |device: FaultDevice| {
+            let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+            if encrypted {
+                volume.attach_keys(slatefs_testkit::keys_for(&[0])).unwrap();
+            }
+            volume
+        };
+
+        // The page scrub: the free tree's root, damaged under a mounted volume.
+        let mut shared = TARGET.device_from_image(&device.durable_image());
+        let mut volume = mounted(shared.clone());
+        let page = volume.allocator().free_root().page;
+        shared
+            .write_blocks(page * (PAGE_SIZE / 512) as u64, 1, &[0xa5; 512])
+            .unwrap();
+        assert_eq!(target_space(&volume).shortfall(), 1);
+        let failure = verify(&mut volume, &manifest, &Nfc).unwrap_err();
+        assert_eq!((failure.check, failure.space), ("page scrub", None));
+
+        // The structural scrub: a class record for a dataset that does not exist.
+        let mut volume = mounted(TARGET.device_from_image(&device.durable_image()));
+        let class_key = |dataset: u64| {
+            let mut key = vec![SECURITY_CLASS_TAG];
+            key.extend_from_slice(&dataset.to_be_bytes());
+            key
+        };
+        let user = dataset_of(&manifest, DatasetRole::User);
+        volume
+            .commit(|tx| {
+                let parts = tx.parts();
+                let class = parts.security.get(parts.store, &class_key(user))?.unwrap();
+                parts.security.insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &class_key(u64::MAX),
+                    &class,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(target_space(&volume).shortfall() > 0);
+        let failure = verify(&mut volume, &manifest, &Nfc).unwrap_err();
+        assert_eq!(
+            (failure.check, failure.space),
+            ("structural scrub findings", None)
+        );
+    }
+}
+
 /// The target is checked for the limit the service runs with, and another limit changes what
 /// the same target needs: 17 temporaries take two abandonment commits, 64 take four.
 #[test]
@@ -1393,7 +1463,7 @@ fn a_target_that_runs_out_part_way_says_so_and_still_gives_its_figures() {
             "ran out of space",
             &format!("{} pages were available", space.available),
             "96 are required",
-            "shortfall is not known, but it is not zero",
+            "how much larger the target must be is not known",
             "must be formatted again, larger",
             "source is unchanged",
         ] {

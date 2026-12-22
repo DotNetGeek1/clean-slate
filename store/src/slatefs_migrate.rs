@@ -291,9 +291,9 @@ impl fmt::Display for MigrationError {
                 f,
                 "migration failed: the target ran out of space before the whole source was \
                  copied. At its last commit {} pages were available; {} are required for session \
-                 ends after the copy. The shortfall is not known, but it is not zero: the rest of \
-                 the source did not fit. The target must be formatted again, larger. The source is \
-                 unchanged",
+                 ends after the copy. The next part of the source did not fit in the space the \
+                 volume can give to new data; how much larger the target must be is not known. \
+                 The target must be formatted again, larger. The source is unchanged",
                 space.available, space.required
             ),
             Self::BelowSessionEndReserve(space) => write!(
