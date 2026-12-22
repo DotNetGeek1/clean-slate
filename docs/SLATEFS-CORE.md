@@ -1474,7 +1474,9 @@ FS3 session-end reserve in the offline migration and at the service's start, 202
 5. **The boundary, MEASURED** on 8 MiB targets (floor 32, reserve 32, required 96), one file in `home`: a plain target takes a file of 1,891 pages (S 96: migrated and verified) and is refused at 1,892 (S 95, 1 short); an encrypted one 1,766 and 1,767. A plain target left exactly at 96 was still at 96 after the service's first start, so it gets no reserve notice.
 6. Tests: `slatefs_migration.rs` (the boundary plain and encrypted, the source device's bytes and write count in each case, the limit, running out part-way, a target both damaged and short reported as damaged, whether the content checks or only a scrub finds it, a target that fails before its first write, a small migrated volume served), `slatefs_alloc.rs` (a fragmented free tree, whose live floor is above the minimum, needs more), `slatefs_full_volume_end.rs` and its encrypted twin (item 1), `slatefs_service_full_volume.rs` (a volume filled with the pre-#717 rule: noticed, at a restart within the boot too, served, not said again at a reopen, gone after space is freed and a new start; 16,383 and 16,384 pages; a full 64 MiB volume gets the reserve notice alone; a delete refused below the reserve succeeds once other sessions have ended).
 
-PROPOSAL, not adopted: deletes on a full volume (#723), fourth version, 2026-12-22, for owner review. This entry changes no rule in this document until the owner adopts it, and no code lands before then. Line numbers and measurements are to `origin/main` at 74017c8a, before #729 was merged.
+ADOPTED by the owner on 2026-12-22, with all five recommendations of item 9 (the decisions are on #723); not built yet. The proposal follows as written.
+
+PROPOSAL: deletes on a full volume (#723), fourth version, 2026-12-22, for owner review. Line numbers and measurements are to `origin/main` at 74017c8a, before #729 was merged.
 
 **In short.** On a full volume, deleting a large file can be refused, often with every other large file in the same selection.
 
