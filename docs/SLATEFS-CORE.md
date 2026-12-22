@@ -1474,6 +1474,134 @@ FS3 session-end reserve in the offline migration and at the service's start, 202
 5. **The boundary, MEASURED** on 8 MiB targets (floor 32, reserve 32, required 96), one file in `home`: a plain target takes a file of 1,891 pages (S 96: migrated and verified) and is refused at 1,892 (S 95, 1 short); an encrypted one 1,766 and 1,767. A plain target left exactly at 96 was still at 96 after the service's first start, so it gets no reserve notice.
 6. Tests: `slatefs_migration.rs` (the boundary plain and encrypted, the source device's bytes and write count in each case, the limit, running out part-way, a target both damaged and short reported as damaged, whether the content checks or only a scrub finds it, a target that fails before its first write, a small migrated volume served), `slatefs_alloc.rs` (a fragmented free tree, whose live floor is above the minimum, needs more), `slatefs_full_volume_end.rs` and its encrypted twin (item 1), `slatefs_service_full_volume.rs` (a volume filled with the pre-#717 rule: noticed, at a restart within the boot too, served, not said again at a reopen, gone after space is freed and a new start; 16,383 and 16,384 pages; a full 64 MiB volume gets the reserve notice alone; a delete refused below the reserve succeeds once other sessions have ended).
 
+ADOPTED by the owner on 2026-12-22, with all five recommendations of item 9 (the decisions are on #723); not built yet. The proposal follows as written.
+
+PROPOSAL: deletes on a full volume (#723), fourth version, 2026-12-22, for owner review. Line numbers and measurements are to `origin/main` at 74017c8a, before #729 was merged.
+
+**In short.** On a full volume, deleting a large file can be refused, often with every other large file in the same selection.
+
+- **Recommendation: keep 64 pages (256 KiB) that only deletes may use.** Ordinary writes stop 64 pages earlier. A delete stops exactly where it stops today. Volumes of 64 MiB and up only.
+- **No delete is worse off than today.** In the storage service, a delete that today's rule accepts on a given volume is also accepted under this rule (PROVED, item 4). No delete can spend the session-end reserve by lowering free space.
+- **What the user gains.** On volumes filled under the rule, none of 5,720 large deletes was refused, with up to 180 sessions ended and no other heavy use of the 64 pages (MEASURED; the next section gives the cases where they run out). Item 3 compares today.
+
+What it costs, and what it does not fix:
+
+- **On a volume already full when this ships, some ordinary writes that fit today are refused until deletes or cleanup have raised room above 64 pages (up to 256 KiB more than today must be given back first).** With 10 to 56 pages of room, today's rule creates a new file and writes all 8 of its pages; the new rule writes none (MEASURED). Renames and links that need a page are refused too.
+- **On such a volume, deletes are no better at first.** A whole selection of 20 large files can still be refused. Finished cleanup or deleting one 4-page file cleared every case tried.
+- **The 64 pages can run out.** With 16 temporary files per session, 180 sessions ending together left 3 or 4 pages. After 200 or more, up to 20 of 20 large deletes were refused until cleanup had run (item 5). Many small deletes use them too: after 125 or 150 such ends and then 800 empty files deleted by 800 sessions, 12 to 20 of 20 large deletes were refused until cleanup had run (item 4).
+- **Space:** 0.39% of 64 MiB, 0.02% of 1 GiB. One existing test changes. The decisions are in item 9.
+
+Labels: MEASURED means a throwaway prototype on a copy of 74017c8a (host, in-memory device, release build with debug assertions and overflow checks, 64 MiB volumes); none of it is in the repository. All figures were measured for this version unless an item says otherwise. PROVED: it follows from checks in the code. ARGUED: it follows from how the code works, under stated assumptions.
+
+Terms:
+
+- **S**: free pages plus pages the last commit freed. **floor**: the live commit floor, at least 32 pages.
+- **A**: `abandonment_reserve`, the session-end reserve of #717; 256 pages at 64 MiB and up with the default limit.
+- **The line**: S = 2 × floor + A. Today no client commit may lower S below it. **Room**: S minus the line.
+- **Large file**: more than 64 extents. Its delete only unlinks it; housekeeping frees the pages later, at most 64 per commit.
+
+1. **Why deletes are refused.** A delete adds records and sometimes needs one or two more tree nodes. A large or empty file gives back no data page in that commit. At the line, a commit that lowers S is refused, and the next file meets the same state.
+
+2. **The rule.** For volumes of 16,384 pages (64 MiB) and up:
+   - (a) A client commit that lowers S must leave S ≥ 2 × floor + A + 64.
+   - (b) Exception: if the group is exactly one request and that request is one `Remove`, the limit is 2 × floor + A, as today. This covers files of any size and folders.
+   - (c) Nothing else changes: cleanup, retirement, session ends, `start_boot`, and volumes below 64 MiB.
+
+   Nothing is stored on disk and there is no feature bit. Only the number chosen in the client commit changes (`coordinator.rs:2666-2673`). While S is below the higher limit, ordinary writes that lower S are refused, so pages that come back go to deletes first.
+
+   **Why 64.** One unlink needs at most 20 pages, and a floor step from 32 to 40 costs 16 more (ARGUED). So 36 covers one worst case, and 64 covers three without a floor step. MEASURED: a large unlink took at most 2 pages, and 200 in a row without housekeeping used at most 14.
+
+3. **The options compared.** MEASURED. Large deletes refused, encrypted / plain, each from a new session. "Layouts" differ in how the volume was filled.
+   - **Cleanup-first**: before refusing a large delete, run one waiting cleanup commit and try once more.
+   - **Band**: the same 64 pages, but only for one large delete at a time and only while no cleanup is waiting. The figures leave out its smallest file size, which favours it.
+
+   | Case | Deletes | Today | Band | Cleanup-first | Both | **Recommended** |
+   |---|---|---|---|---|---|---|
+   | 20 files of 65 to 700 pages, 11 layouts | 220 | 168 / 43 | 134 / 101 | 40 / 0 | 0 / 0 | **0 / 0** |
+   | 20 files of 65 pages, 5 layouts | 100 | 81 / 45 | 78 / 45 | 40 / 0 | 0 / 0 | **0 / 0** |
+   | 200 files, no housekeeping, 4 layouts | 800 | 745 / 726 | 740 / 726 | 200 / 0 | 0 / 0 | **0 / 0** |
+   | After a reboot, earlier temporaries waiting, 36 runs | 720 | 490 / 392 | 550 / 392 | 143 / 0 | 160 / 0 | **0 / 0** |
+   | After 3 to 48 session ends, or part-way cleanup, 30 runs | 600 | 244 / 300 | not run | 17 / 22 | not run | **0 / 0** |
+   | Volume already full before the rule, 5 layouts | 100 | 74 / 45 | 83 / 45 | 40 / 0 | 40 / 0 | **74 / 45** |
+
+   - **Cleanup-first alone is rejected**: it helps only if cleanup is waiting. If nothing is waiting when the first delete is refused, the whole selection is.
+   - **The band is rejected**: it needs many more rules, closes after the first accepted delete, and still refused deletes after a reboot.
+   - **Cleanup-first as a later addition** would help on volumes already full (74 / 45 becomes 40 / 0) and cleared the 200-session cases of item 5, but at 400 and 800 changed almost nothing. It adds a commit to the request. Its rules for faults were worked out and measured for the third version, on the earlier base 76a2a24d, and not measured again here. They would be written up and tested again if it is adopted.
+
+4. **Why every delete, not only those that free pages.** A narrower exception was also built: only files that hold at least one page.
+
+   | Case (MEASURED) | Today | Narrower | **Recommended** |
+   |---|---|---|---|
+   | Volumes already full, 40 images: empty files refused, of 800 | 108 | 343 | **108** |
+   | Filled under each rule, one session deletes 6,000 or 12,000 empty files or folders, 32 runs: lowest room | 0 | 64 | **64** |
+   | Worst layout found (tightly packed tree nodes, 900 sessions): refused | stopped after 100 | stopped after 100 | **0**, lowest room 25 |
+   | 100 session ends, then 800 empty files from 800 sessions: refused, encrypted / plain | 687 / 706 | 706 / 687 | **0 / 0**, room left 5 / 7 |
+   | Then 20 large deletes: refused | 5 / 20 | 0 / 0 | **0 / 0** |
+   | The same with 150 session ends: empty files refused of 800, encrypted / plain | 687 / 687 | 687 / 687 | **117 / 98**, room left 0 / 0 |
+   | Then 20 large deletes: refused | 20 / 15 | 0 / 0 | **15 / 20** |
+
+   - **The narrower form makes some deletes worse than today**: 235 more empty files refused. Under the recommended rule every kind of delete, folders included, gave exactly today's count.
+   - **Do empty deletes use up the 64 pages for good**, since tombstones are permanent? That was not seen. In every one-session run room stayed at 64 or more and ended higher: the removed records gave back more than the tombstones took. Pages were used only when many new sessions each wrote a first outcome record, at most 39 pages. After 1,000 sessions each sent one failing delete, room was 34 to 36, and 64 again after they had ended and been cleaned up.
+   - **What the narrower form does better:** empty deletes can never take pages from large ones. Under the recommended rule they can. MEASURED: with 125 session ends in place of 100, all 64 pages were used and 20 / 12 of 20 large deletes were refused (today 12 / 12). With 150 it was 15 / 20 (today 20 / 15), and none under the narrower form. All of them passed after housekeeping. The wider rule is still recommended, because the narrower form refuses most of those empty deletes and makes some deletes worse than today.
+
+   **Status of the claims**
+
+   | Statement | Status |
+   |---|---|
+   | In the service, a delete accepted today on a given volume state is accepted under the rule | PROVED: a request is one mutation (`slatefs_service.rs:1681`), the service holds one operation at a time (`:330`), and the limit is the same number |
+   | The same for groups of several requests | not proved. A refused group is halved down to single requests (`coordinator.rs:2390-2396`), which could in theory need more pages than together. MEASURED on 20 images: groups of four single-delete requests, none refused. One request that carries several deletes gets no exception: on already-full volumes with 4 to 38 pages of room, 3 to 32 of 688 such requests that pass today were refused. The storage service never sends one; if it ever batches deletes, this rule must be looked at again |
+   | No client commit takes S below the line **by lowering it** | PROVED: the planner checks the exact result (`planner.rs:1315-1325`) |
+   | A commit that raises S and the floor keeps room at 0 or more; a session end at the line commits | as today: #717 item 4, with its three conditions |
+
+5. **When the 64 pages run out.** Session ends and cleanup may spend them, as they may spend A. MEASURED: volumes filled under each rule, every session holding 16 empty temporaries, all ending together with no housekeeping between, then 20 large deletes. Figures are encrypted / plain.
+
+   | Sessions | Room at the deletes, new rule | Refused of 20, today | Refused of 20, new rule |
+   |---|---|---|---|
+   | 48 | 52 / 52 | 20 / 14 | **0 / 0** |
+   | 180 | 3 / 4 | 2 / 2 | **0 / 0** |
+   | 200 | 0 / 1 | 9 / 9 | **9 / 6** |
+   | 400 | −84 / −83 | 4 / 2 | **10 / 2** |
+   | 800 | −191 / −193 | 12 / 12 | **12 / 19** |
+   | 1,000 | −211 / −203 | 12 / 11 | **2 / 20** |
+
+   - Some counts are higher than today's. The volumes were filled differently, so item 4 still holds, but once the pages are gone there is no reliable gain.
+   - Every delete refused in this table passed after housekeeping. With housekeeping between the ends, none was refused.
+   - **After a reboot** with these temporaries left over, deletes sent at once were all accepted, up to 1,000 sessions (today: 2 to 19 of 20 refused at 200 sessions and more). Part-way through cleanup up to 10 of 20 were refused; those passed later at 200 to 800 sessions, but not at 1,000.
+   - **Session ends** also ran short: with 800 together, 276 were refused at the first try today and 136 under the rule; with 1,000, 473 / 385 and 297 / 300.
+   - **A separate problem, present today:** after a reboot with 800 such sessions, housekeeping itself stopped for lack of space in all 12 runs. Under the rule it finished in all 12. With 1,000 sessions it stopped under both; 11 of 20 large deletes were then refused under the rule, and housekeeping could not clear them. Deleting something smaller at that point was not tried. Filed as #747.
+
+   **The message.** Here, and on volumes already full, the refusal sounds final although a retry can soon pass. Either keep the one agreed message (recommended), or add a v2 status saying that space is still being returned, with new client wording. That can be added later.
+
+   The rule does not need #729 (merged after these measurements), which stops a steady supply of session ends from holding housekeeping back. The two were not measured together. Inside a housekeeping step, retiring records still goes before cleanup (#742).
+
+6. **Volumes already full when this ships.** MEASURED on volumes filled under today's rule and then opened under each rule. With about 32 to 36 pages of room, of 200 requests each:
+
+   | Request | Refused today | Refused under the rule |
+   |---|---|---|
+   | Create an empty file | 0 | **195** |
+   | Write one page | 0 | **200** |
+   | Rename to a 200-byte name | 0 | **151** |
+   | Rename over a one-page file; truncate to 0; any delete | 0 | 0 |
+
+   With no room at all, both rules gave the same counts. With 85 to 91 pages, both wrote all 8 pages of a new file. Links were not measured; they follow rule (a) like renames.
+
+7. **Migration (#722).** The offline migration and the service's start notice check 2 × floor + A (`slatefs_migrate.rs:321`, `:1722`; `slatefs_service.rs:964`). So a migrated volume can pass with none of the 64 pages, and it then behaves like item 6. MEASURED: 64 MiB targets with S exactly 320 passed, and 20 (encrypted) and 17 (plain) of 20 large deletes were then refused, under both rules. The choice:
+   - **Require the 64 pages too, on targets of 64 MiB and up (recommended).** A larger target can still be chosen at that moment. Cost: a target that passes today by fewer than 64 pages must be formatted again, larger. The error text must then also name deletes.
+   - **Accept it**, with the costs of item 6.
+
+8. **Tests, and what was not checked.**
+   - **Existing tests**, with the rule on: of 836 store library and integration tests, 834 pass and 2 fail. Both are `usable_space_lost_to_the_reserve_is_measured_per_volume_size` (`store/tests/slatefs_full_volume_end.rs:1246`), plain and encrypted. At 64 MiB, S kept becomes 320 instead of 256, and the payload bound A + 64 (288 pages measured).
+   - **Latency**, one run at a time: accepted large deletes took 1.3 to 3.0 ms plain and 1.8 to 4.3 ms encrypted, against 1.2 to 2.6 and 2.2 to 3.0 today. The rule adds no commit.
+   - **Tests to write**, plain and encrypted, with a control without the extra pages: 20 large files; every kind of delete on an image filled under today's rule (same answers as today); writes stopping at A + 64 and deletes at A; a mixed group; empty deletes from many sessions; deletes after a reboot; session ends after the 64 pages are used; 16,383 and 16,384 pages; the migration boundary.
+   - **Not checked:** real storage; volumes above 64 MiB; a temporary limit of 64; trees at the height limit; the running service beyond its existing tests; #729; session ends arriving between deletes; a power cut during a delete that uses the 64 pages; links; client wording.
+
+9. **Decisions for the owner.**
+   - Q1. Adopt the rule of item 2: 64 pages, on volumes of 64 MiB and up, that only deletes may use, with the session-end reserve untouched? Recommend yes.
+   - Q2. If yes, approve the changed values in the test named in item 8? Recommend yes; Q1 cannot land without it.
+   - Q3. Accept that on a volume already full when this ships, writes, renames and links that fit today are refused until room is above 64 pages, so up to 256 KiB more than today must be given back first (item 6), and large deletes are no better at first? Recommend yes.
+   - Q4. Should the migration also require the 64 pages on targets of 64 MiB and up? Recommend yes.
+   - Q5. Accept that the 64 pages can run out (items 4 and 5; seen from 125 sessions ending together followed by many small deletes, and from 200 sessions ending together on their own) and keep the one agreed message? Recommend yes, and add the "space is being returned" status if this is seen in use. If Q1 is no, recommend building it now: such refusals are then common.
+
 ADOPTED: fair scheduling between queued session ends and housekeeping (#729), owner decision 2026-12-22, built in `store/src/slatefs_service.rs`, with one method added to the engine (`Coordinator::retry_suspended_housekeeping`, item 2); no record and no limit changed (`HOUSEKEEPING_EVERY` stays 16, `ENDS_PER_STEP` 4); tested by `store/tests/slatefs_service_fair_maintenance.rs` and `slatefs_service_end_starvation.rs`.
 
 1. **The turn.** A scheduled maintenance step is one `idle` call's, or the one `after_completion` runs every 16 served requests: up to four queued ends, or one housekeeping `run_once`. `idle` and `after_completion` share one turn. With both sides runnable, the side that did not take the last scheduled step takes this one; with one runnable, it takes the step. Whichever runs, the turn passes to the other, so neither side takes two steps in a row while both stay runnable, and a side that had nothing to do is owed one step when it has, not more. A reopen leaves the turn as it was. `idle` now takes one step a call; before, an ends step without progress was followed by a housekeeping commit in the same call.
