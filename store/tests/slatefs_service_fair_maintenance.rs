@@ -12,8 +12,9 @@
 mod outcome_backlog;
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_native_abi::storage_v2::{
@@ -22,7 +23,7 @@ use clean_slate_native_abi::storage_v2::{
 };
 use clean_slate_store::slatefs::{
     commit_objects, format, CoordinatorFaults, DatasetClass, MountOptions, ObjectInfo, ObjectKind,
-    Scope, Volume, MAX_SESSIONS, MAX_TEMPORARIES, RETIRE_BATCH,
+    Orphan, OrphanKind, Scope, SessionId, Volume, MAX_SESSIONS, MAX_TEMPORARIES, RETIRE_BATCH,
 };
 use clean_slate_store::slatefs_service::{
     service_format_request, Attested, CapabilityScopes, Notice, ServiceNames, SlateService,
@@ -47,6 +48,8 @@ struct Faults {
     writes: Rc<Cell<bool>>,
     /// This many flushes fail, from the next one on.
     flushes: Rc<Cell<u32>>,
+    /// Reads asked for, those that failed included.
+    attempted_reads: Rc<Cell<u64>>,
 }
 
 /// A RAM disk whose reads, writes and flushes can fail.
@@ -68,6 +71,8 @@ impl BlockDevice for Flaky {
         blocks: u32,
         buffer: &mut [u8],
     ) -> Result<(), BlockIoError> {
+        let attempted = &self.faults.attempted_reads;
+        attempted.set(attempted.get() + 1);
         if self.faults.reads.get() {
             return Err(FAULT);
         }
@@ -268,24 +273,43 @@ impl Rig {
 
     /// One request of the load, which changes nothing.
     fn lookup(&mut self) {
+        assert_eq!(self.request(), V2Status::NotFound);
+    }
+
+    fn request(&mut self) -> V2Status {
         let header = V2Header {
             object_id: self.home.id,
             epoch: self.home.epoch,
             ..V2Header::new(V2Op::Lookup)
         };
-        let (status, _) = self.serve(READER, header, b"absent");
-        assert_eq!(status, V2Status::NotFound);
+        self.serve(READER, header, b"absent").0
     }
 
     /// Every later abandonment is refused for space, or none.
     fn refuse_abandonments(&mut self, refuse: bool) {
+        self.refuse(refuse, false);
+    }
+
+    /// Every later abandonment is refused for space, or none; and the same for cleanup.
+    fn refuse(&mut self, abandonments: bool, cleanup: bool) {
         self.service
             .coordinator_mut()
             .unwrap()
             .inject_faults(CoordinatorFaults {
-                abandonment_always_refused_for_space: refuse,
+                abandonment_always_refused_for_space: abandonments,
+                cleanup_refused_for_space: cleanup,
                 ..CoordinatorFaults::default()
             });
+    }
+
+    fn generation(&self) -> u64 {
+        self.service.coordinator().unwrap().volume().generation()
+    }
+
+    /// The sessions whose ends became acknowledgeable since the last call.
+    fn acknowledged(&mut self) -> BTreeSet<u64> {
+        let ends = self.service.take_acknowledgeable();
+        ends.iter().map(|end| end.session).collect()
     }
 
     /// `count` sessions from `first` on, each with a temporary, whose ends are delivered while
@@ -353,6 +377,15 @@ impl Rig {
             assert!(calls < 1_000, "the idle loop does not settle");
         }
         calls
+    }
+
+    /// Steps under requests until none has anything to do.
+    fn drain(&mut self) {
+        let mut steps = 0;
+        while self.step(Via::Requests).0.is_some() {
+            steps += 1;
+            assert!(steps < 1_000, "the steps under requests do not settle");
+        }
     }
 
     /// F, S and the commit floor.
@@ -647,7 +680,7 @@ fn ends_the_planner_refused_complete_as_housekeeping_returns_space() {
          scheduled steps",
         rig.steps() - before
     );
-    while rig.step(Via::Requests).0.is_some() {}
+    rig.drain();
     assert_eq!(rig.service.take_acknowledgeable().len(), 4);
 }
 
@@ -728,6 +761,88 @@ fn a_waiting_end_hides_no_eligible_one_and_a_failed_one_does_not_keep_idle_going
     assert_eq!(status, V2Status::Invalid);
 }
 
+/// The ends the ends step after `failed` failing ones presents, of ten that failed before it: the
+/// fault is lifted for that step alone, so the ones it takes are the ones it presented. The ends
+/// fail for space, with a tick before every step, or on the device.
+fn presented_after(failed: usize, for_space: bool) -> BTreeSet<u64> {
+    const ENDS: usize = 10;
+    let mut rig = Rig::new(PAGES, false);
+    if for_space {
+        rig.stuck(101, ENDS);
+    } else {
+        rig.populate("before");
+        for session in 101..101 + ENDS as u64 {
+            rig.temporary(session);
+        }
+        rig.populate("after");
+        // With an empty cache, an abandonment has to read the device.
+        reopen(&mut rig);
+        rig.faults.reads.set(true);
+        for session in 101..101 + ENDS as u64 {
+            rig.end(session);
+        }
+    }
+    for _ in 0..failed {
+        rig.service.timer_tick();
+        let attempts = rig.attempts();
+        assert_eq!(rig.step(Via::Idle).0, Some(Ends));
+        assert_eq!(rig.attempts() - attempts, ENDS_PER_STEP as u64);
+        assert_eq!(rig.queued(), ENDS, "all still fail");
+    }
+    rig.refuse_abandonments(false);
+    rig.faults.reads.set(false);
+    rig.service.timer_tick();
+    assert_eq!(rig.step(Via::Idle).0, Some(Ends));
+    rig.refuse_abandonments(true);
+    rig.settle();
+    assert_eq!(rig.queued(), ENDS - ENDS_PER_STEP);
+    rig.acknowledged()
+}
+
+/// Ends that keep failing take turns among themselves: with ten, each step presents the next
+/// four in the queue's order, the first ones again only after the last, so every end is presented
+/// within ceil(10 / 4) = 3 steps of the ends.
+#[test]
+fn failing_ends_are_presented_in_rotation() {
+    for for_space in [true, false] {
+        let mut seen = BTreeSet::new();
+        for failed in 0..10usize.div_ceil(ENDS_PER_STEP) {
+            let first = failed * ENDS_PER_STEP;
+            let expected = (first..first + ENDS_PER_STEP).map(|at| 101 + (at % 10) as u64);
+            let presented = presented_after(failed, for_space);
+            assert_eq!(
+                presented,
+                expected.collect::<BTreeSet<_>>(),
+                "after {failed} failing steps, for space: {for_space}"
+            );
+            seen.extend(presented);
+        }
+        assert_eq!(seen, (101..=110).collect(), "every end presented");
+    }
+}
+
+/// The most commits a scheduled step publishes: two for each of the ends step's four ends, when
+/// every abandonment is refused for space at first and passes after a reclaim.
+#[test]
+fn an_ends_step_publishes_at_most_two_commits_an_end() {
+    let mut rig = Rig::new(PAGES, false);
+    rig.stuck(101, 2 * ENDS_PER_STEP);
+    // A new generation, since a reclaim did not help at this one.
+    rig.create(WRITER, "moves the generation");
+    rig.service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults {
+            abandonment_refused_for_space: true,
+            ..CoordinatorFaults::default()
+        });
+    rig.service.timer_tick();
+    let generation = rig.generation();
+    assert_eq!(rig.step(Via::Idle).0, Some(Ends));
+    assert_eq!(rig.queued(), ENDS_PER_STEP);
+    assert_eq!(rig.generation() - generation, ENDS_STEP_COMMITS);
+}
+
 // --- Reopen, blocked and failed housekeeping ------------------------------------------------
 
 /// A housekeeping commit of unknown outcome reopens the volume. The idle step says to wait, the
@@ -752,6 +867,26 @@ fn a_reopen_keeps_the_turn_and_makes_every_queued_end_eligible() {
     rig.settle();
     assert_eq!(rig.service.take_acknowledgeable().len(), ENDS_PER_STEP);
     assert_eq!(rig.service.coordinator().unwrap().retiring(), 0);
+}
+
+/// The same for an ends step: an abandonment of unknown outcome reopens the volume, and the next
+/// step is housekeeping's although ends are still eligible.
+#[test]
+fn a_reopen_in_an_ends_step_leaves_the_next_step_to_housekeeping() {
+    for via in [Via::Requests, Via::Idle] {
+        let mut rig = Rig::new(PAGES, true);
+        rig.stuck(101, ENDS_PER_STEP);
+        rig.refuse_abandonments(false);
+        rig.service.timer_tick();
+        rig.faults.flushes.set(1);
+        assert_eq!(rig.step(Via::Idle), (Some(Ends), false));
+        assert!(rig.service.take_notices().contains(&Notice::Reopened));
+        assert_eq!(rig.queued(), 1, "the one whose commit failed, tried again");
+        for expected in [Housekeeping, Ends, Housekeeping] {
+            assert_eq!(rig.step(via).0, Some(expected), "{via:?}");
+        }
+        assert_eq!(rig.queued(), 0);
+    }
 }
 
 /// While every write fails, each idle call takes at most one step and says to wait: no busy
@@ -781,64 +916,154 @@ fn a_device_that_fails_every_commit_never_keeps_idle_going() {
     assert_eq!(rig.service.coordinator().unwrap().retiring(), 0);
 }
 
-/// Cleanup blocked for space with ends waiting for space too: nothing runs until a tick, which
-/// is worth one round of the ends and one try of housekeeping. Ends that become able to
-/// complete then do, with cleanup still blocked.
-#[test]
-fn blocked_housekeeping_with_ends_waiting_runs_once_a_tick() {
+/// A served volume whose cleanup is blocked for space, with `ends` sessions, each with a
+/// temporary, whose ends wait for space too. Both refusals stay on; nothing is armed.
+fn blocked_with_waiting_ends(ends: u64) -> Rig {
     let mut rig = Rig::new(PAGES, false);
     rig.temporary(201);
     rig.end(201);
-    for session in 101..=106 {
+    for session in 101..101 + ends {
         rig.temporary(session);
     }
-    let faults = CoordinatorFaults {
-        abandonment_always_refused_for_space: true,
-        cleanup_refused_for_space: true,
-        ..CoordinatorFaults::default()
-    };
-    let arm = |rig: &mut Rig, faults| {
-        rig.service.coordinator_mut().unwrap().inject_faults(faults);
-    };
-    arm(&mut rig, faults);
-    for session in 101..=106 {
+    rig.refuse(true, true);
+    for session in 101..101 + ends {
         rig.end(session);
     }
-    // The writer's commits armed a try before the ends came.
+    // The clients' commits armed a try before the ends came.
     rig.settle();
     let coordinator = rig.service.coordinator().unwrap();
     assert!(coordinator.housekeeping_blocked().is_some());
     assert!(coordinator.housekeeping_pending());
-    for _ in 0..4 {
-        assert_eq!(rig.step(Via::Idle), (None, false));
-        assert_eq!(rig.step(Via::Requests).0, None);
-    }
-    for _ in 0..3 {
-        let before = rig.service.stats();
+    assert_eq!(rig.acknowledged(), BTreeSet::from([201]));
+    rig
+}
+
+/// Cleanup blocked for space with ends waiting for space too: nothing runs until a tick, which
+/// is worth one round of the ends and one try of housekeeping, at idle and under requests. Ends
+/// that become able to complete then do, with cleanup still blocked, and housekeeping's one try
+/// takes one step in its turn.
+#[test]
+fn blocked_housekeeping_with_ends_waiting_runs_once_a_tick() {
+    for via in [Via::Idle, Via::Requests] {
+        let mut rig = blocked_with_waiting_ends(6);
+        for _ in 0..4 {
+            assert_eq!(rig.step(Via::Idle), (None, false));
+            assert_eq!(rig.step(Via::Requests).0, None);
+        }
+        for ticks in 1..=3 {
+            let before = rig.service.stats();
+            for _ in 0..ticks {
+                rig.service.timer_tick();
+            }
+            for _ in 0..8 {
+                rig.step(via);
+            }
+            let after = rig.service.stats();
+            assert_eq!(after.end_attempts - before.end_attempts, 6, "{via:?}");
+            assert_eq!(after.end_steps - before.end_steps, 2, "{via:?}");
+            assert_eq!(
+                after.housekeeping_runs - before.housekeeping_runs,
+                1,
+                "{via:?}"
+            );
+            assert!(!rig.service.idle());
+        }
+        rig.refuse(false, true);
         rig.service.timer_tick();
-        rig.settle();
-        let after = rig.service.stats();
-        assert_eq!(after.end_attempts - before.end_attempts, 6);
-        assert_eq!(after.end_steps - before.end_steps, 2);
-        assert_eq!(after.housekeeping_runs - before.housekeeping_runs, 1);
+        // The last step was the ends', so cleanup's try goes first, and costs them no other.
+        let taken: Vec<_> = (0..4).map(|_| rig.step(via).0).collect();
+        assert_eq!(
+            taken,
+            [Some(Housekeeping), Some(Ends), Some(Ends), None],
+            "{via:?}"
+        );
+        assert_eq!(rig.queued(), 0);
     }
-    arm(
-        &mut rig,
-        CoordinatorFaults {
-            cleanup_refused_for_space: true,
-            ..CoordinatorFaults::default()
-        },
-    );
-    rig.service.timer_tick();
-    // Under requests: the ends need two steps, and cleanup, blocked, takes none from them.
-    assert_eq!(rig.step(Via::Requests).0, Some(Ends));
-    assert_eq!(rig.step(Via::Requests).0, Some(Ends));
-    assert_eq!(rig.queued(), 0);
+}
+
+/// A try armed while it is the ends' turn waits for housekeeping's: the ends step before it does
+/// not use it up. One armed while it is housekeeping's goes first. Either way it is one try.
+#[test]
+fn an_armed_try_waits_for_its_turn_and_is_not_lost() {
+    for via in [Via::Idle, Via::Requests] {
+        let mut rig = blocked_with_waiting_ends(6);
+        // A tick's round is two steps for the six ends and one for the try: whichever side goes
+        // first, the ends go last, so the next turn is housekeeping's.
+        rig.service.timer_tick();
+        for _ in 0..4 {
+            rig.step(via);
+        }
+        rig.service.timer_tick();
+        let first: Vec<_> = (0..4).map(|_| rig.step(via).0).collect();
+        assert_eq!(first, [Some(Housekeeping), Some(Ends), Some(Ends), None]);
+        // A client commit arms housekeeping alone: its step leaves the turn to the ends.
+        rig.create(WRITER, "arms");
+        assert_eq!(rig.step(via).0, Some(Housekeeping));
+        assert_eq!(rig.step(via).0, None);
+        rig.service.timer_tick();
+        let second: Vec<_> = (0..4).map(|_| rig.step(via).0).collect();
+        assert_eq!(second, [Some(Ends), Some(Housekeeping), Some(Ends), None]);
+    }
+}
+
+/// Tries that keep failing, armed again before every step: with ends to present they take every
+/// other step, never two together, and a client commit alone is worth one step. `idle` settles
+/// after each.
+#[test]
+fn tries_that_keep_failing_take_every_other_step_at_most() {
+    for via in [Via::Idle, Via::Requests] {
+        let mut rig = blocked_with_waiting_ends(ENDS_PER_STEP as u64);
+        let mut taken = Vec::new();
+        for _ in 0..12 {
+            rig.service.timer_tick();
+            taken.push(rig.step(via).0.expect("both sides are runnable"));
+        }
+        for pair in taken.windows(2) {
+            assert_ne!(pair[0], pair[1], "{via:?}: {taken:?}");
+        }
+        assert!(rig.settle() <= 3, "one step of each side at most");
+        for index in 0..4 {
+            let runs = rig.service.stats().housekeeping_runs;
+            rig.create(WRITER, &format!("w{index}"));
+            for _ in 0..4 {
+                rig.step(via);
+            }
+            assert_eq!(rig.service.stats().housekeeping_runs - runs, 1, "{via:?}");
+            assert!(!rig.service.idle());
+        }
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.housekeeping_blocked().is_some());
+    }
+}
+
+/// Ticks while nothing is pending save up no tries: the work that comes later is tried once, and
+/// blocked, waits for the next tick.
+#[test]
+fn a_try_armed_with_nothing_to_do_is_not_a_second_one_later() {
+    for via in [Via::Idle, Via::Requests] {
+        let mut rig = Rig::new(PAGES, false);
+        rig.temporary(201);
+        for _ in 0..3 {
+            rig.service.timer_tick();
+            assert_eq!(rig.step(via), (None, false));
+        }
+        rig.refuse(false, true);
+        rig.end(201);
+        for _ in 0..6 {
+            rig.step(via);
+        }
+        // The record's retirement, then the cleanup that is refused.
+        assert_eq!(rig.service.stats().housekeeping_runs, 2, "{via:?}");
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.housekeeping_blocked().is_some());
+    }
 }
 
 /// Housekeeping suspended after repeated device errors, with ends waiting: `idle` settles; a tick
-/// is worth one round of the ends and one try; the ends complete while it is still suspended,
-/// and are acknowledged once a client commit lifts the suspension.
+/// is worth one round of the ends and one try, which does reach the device, and suspends
+/// housekeeping again when it fails; the ends are taken while it is suspended. Once the device
+/// works a tick is enough, with no client commit: the try succeeds and the ends are
+/// acknowledged.
 #[test]
 fn suspended_housekeeping_with_ends_waiting_does_not_hold_them_back() {
     let mut rig = Rig::new(PAGES, false);
@@ -852,14 +1077,7 @@ fn suspended_housekeeping_with_ends_waiting_does_not_hold_them_back() {
     // With an empty cache, cleanup has to read the device. The ends are refused again first, and
     // cleanup with them, so that it is still to do when the device starts to fail.
     reopen(&mut rig);
-    rig.service
-        .coordinator_mut()
-        .unwrap()
-        .inject_faults(CoordinatorFaults {
-            abandonment_always_refused_for_space: true,
-            cleanup_refused_for_space: true,
-            ..CoordinatorFaults::default()
-        });
+    rig.refuse(true, true);
     rig.settle();
     rig.refuse_abandonments(true);
     rig.faults.reads.set(true);
@@ -872,12 +1090,20 @@ fn suspended_housekeeping_with_ends_waiting_does_not_hold_them_back() {
         assert_eq!(rig.step(Via::Idle), (None, false));
         assert_eq!(rig.step(Via::Requests).0, None);
     }
-    let before = rig.service.stats();
-    rig.service.timer_tick();
-    rig.settle();
-    let after = rig.service.stats();
-    assert_eq!(after.end_attempts - before.end_attempts, 3);
-    assert_eq!(after.housekeeping_runs - before.housekeeping_runs, 1);
+    for _ in 0..3 {
+        let before = rig.service.stats();
+        let reads = rig.faults.attempted_reads.get();
+        rig.service.timer_tick();
+        rig.settle();
+        let after = rig.service.stats();
+        assert_eq!(after.end_attempts - before.end_attempts, 3);
+        assert_eq!(after.housekeeping_runs - before.housekeeping_runs, 1);
+        assert!(rig.faults.attempted_reads.get() > reads, "a real try");
+        // One try and no more, whoever calls the coordinator.
+        let reads = rig.faults.attempted_reads.get();
+        rig.service.coordinator_mut().unwrap().run_once().unwrap();
+        assert_eq!(rig.faults.attempted_reads.get(), reads, "suspended again");
+    }
     rig.faults.reads.set(false);
     rig.refuse_abandonments(false);
     rig.service.timer_tick();
@@ -885,17 +1111,104 @@ fn suspended_housekeeping_with_ends_waiting_does_not_hold_them_back() {
     assert_eq!(rig.queued(), 0);
     let coordinator = rig.service.coordinator().unwrap();
     assert!(coordinator.housekeeping_failed().is_some());
-    assert_eq!(rig.service.take_acknowledgeable(), vec![]);
-    rig.create(WRITER, "after");
-    rig.settle();
-    assert_eq!(rig.service.take_acknowledgeable().len(), 3);
+    assert_eq!(rig.acknowledged(), BTreeSet::new());
+    assert_eq!(rig.step(Via::Requests).0, Some(Housekeeping));
+    let coordinator = rig.service.coordinator().unwrap();
+    assert_eq!(coordinator.housekeeping_failed(), None);
+    assert_eq!(rig.acknowledged(), BTreeSet::from([101, 102, 103]));
+}
+
+/// An orphan record on a live, named file, which no correct commit writes: `owner`'s temporary,
+/// or with none an unlinked object. Whoever meets it fails the coordinator closed.
+fn plant_inconsistent_orphan(rig: &mut Rig, owner: Option<u64>) {
+    let (object, epoch) = rig.create(WRITER, "named");
+    let dataset = rig.home.dataset;
+    let coordinator = rig.service.coordinator_mut().unwrap();
+    let (kind, session) = match owner {
+        Some(session) => (
+            OrphanKind::Temporary,
+            SessionId::new(coordinator.boot_epoch(), session),
+        ),
+        None => (OrphanKind::Unlinked, SessionId::from_bytes([0; 16])),
+    };
+    let orphan = Orphan {
+        dataset,
+        object,
+        epoch,
+        kind,
+        session,
+        cursor: 0,
+    };
+    coordinator
+        .volume_mut()
+        .commit(|tx| {
+            let parts = tx.parts();
+            parts
+                .security
+                .insert(
+                    parts.store,
+                    parts.space,
+                    parts.generation,
+                    &orphan.key(),
+                    &orphan.encode(),
+                )
+                .map(|_| ())
+        })
+        .unwrap();
+}
+
+/// A volume found inconsistent drops every queued end, for the kernel to deliver again, in the
+/// call that finds it: the delivery of an end, an ends step or a housekeeping step.
+#[test]
+fn queued_ends_are_dropped_in_the_call_that_finds_the_volume_failed_closed() {
+    for found_by in [None, Some(Ends), Some(Housekeeping)] {
+        let mut rig = blocked_with_waiting_ends(3);
+        rig.temporary(202);
+        let owner = match found_by {
+            None => Some(202),
+            Some(Ends) => Some(101),
+            Some(Housekeeping) => None,
+        };
+        plant_inconsistent_orphan(&mut rig, owner);
+        // Whatever is not to find it stays refused for space, before it reads anything.
+        let by_housekeeping = found_by == Some(Housekeeping);
+        rig.refuse(by_housekeeping, !by_housekeeping);
+        assert_eq!(rig.queued(), 3);
+        let dropped = rig.service.stats().ends_dropped;
+        let mut expected = 3;
+        match found_by {
+            None => {
+                rig.end(202);
+                expected += 1;
+            }
+            Some(side) => {
+                rig.service.timer_tick();
+                let mut others = 0;
+                while rig.step(Via::Idle).0 != Some(side) {
+                    others += 1;
+                    assert!(others < 8, "no step of {side:?}");
+                    assert_eq!(rig.queued(), 3, "{found_by:?}");
+                    assert_eq!(rig.service.stats().ends_dropped, dropped);
+                }
+            }
+        }
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.cleanup_error().is_some(), "{found_by:?}");
+        assert_eq!(rig.queued(), 0, "{found_by:?}");
+        assert_eq!(rig.service.stats().ends_dropped - dropped, expected);
+        assert_eq!(rig.acknowledged(), BTreeSet::new());
+    }
 }
 
 // --- Acknowledgement latency ----------------------------------------------------------------
 
 /// The most scheduled steps between an end being delivered (or, for one refused for space,
 /// becoming eligible) and its being acknowledgeable, with `backlog` older records waiting, at
-/// most [`KERNEL_SLOTS`] ends unacknowledged, and every storage operation able to progress.
+/// most [`KERNEL_SLOTS`] ends unacknowledged, and every storage operation able to progress. After
+/// a time when housekeeping could not (blocked or suspended), the same bound counts from the
+/// first tick or client commit once it can: that arms its try, which waits its turn as any step
+/// of housekeeping does, is itself the first of the batches needed, and by succeeding clears the
+/// state.
 ///
 /// Every end is taken within ceil(48 / 4) = 12 steps of the ends: an ends step presents the
 /// first four eligible ends, one refused goes behind the others and a new one is queued behind
@@ -922,7 +1235,44 @@ struct Load {
     waiting: BTreeMap<u64, (u64, u64)>,
     acknowledged: usize,
     worst: (u64, u64),
+    ends: StepCost,
+    housekeeping: StepCost,
 }
+
+/// What the scheduled steps of one side cost.
+#[derive(Default)]
+struct StepCost {
+    steps: u32,
+    total: Duration,
+    longest: Duration,
+    /// The most commits one step published.
+    commits: u64,
+}
+
+impl StepCost {
+    fn add(&mut self, took: Duration, commits: u64) {
+        self.steps += 1;
+        self.total += took;
+        self.longest = self.longest.max(took);
+        self.commits = self.commits.max(commits);
+    }
+
+    fn report(&self, label: &str) {
+        if self.steps > 0 {
+            eprintln!(
+                "    {} {label} steps: mean {:.2} ms, longest {:.2} ms, at most {} commits",
+                self.steps,
+                self.total.as_secs_f64() * 1e3 / f64::from(self.steps),
+                self.longest.as_secs_f64() * 1e3,
+                self.commits,
+            );
+        }
+    }
+}
+
+/// The most commits one step of the ends publishes: for each end its abandonment (one batch at
+/// the service's limit of 16 temporaries) and one reclaim. Housekeeping's publishes one.
+const ENDS_STEP_COMMITS: u64 = 2 * ENDS_PER_STEP as u64;
 
 impl Load {
     fn new(rig: Rig) -> Self {
@@ -932,6 +1282,8 @@ impl Load {
             waiting: BTreeMap::new(),
             acknowledged: 0,
             worst: (0, 0),
+            ends: StepCost::default(),
+            housekeeping: StepCost::default(),
         }
     }
 
@@ -943,7 +1295,16 @@ impl Load {
     /// After a request was served.
     fn completed(&mut self) -> Vec<u64> {
         self.served += 1;
+        let (before, generation) = (self.rig.service.stats(), self.rig.generation());
+        let start = Instant::now();
         self.rig.service.after_completion();
+        let took = start.elapsed();
+        let (after, commits) = (self.rig.service.stats(), self.rig.generation() - generation);
+        if after.end_steps > before.end_steps {
+            self.ends.add(took, commits);
+        } else if after.housekeeping_runs > before.housekeeping_runs {
+            self.housekeeping.add(took, commits);
+        }
         let mut freed = Vec::new();
         for end in self.rig.service.take_acknowledgeable() {
             let (served, steps) = self.waiting.remove(&end.session).expect("a delivered end");
@@ -963,6 +1324,10 @@ impl Load {
             self.acknowledged,
             bound * HOUSEKEEPING_EVERY,
         );
+        self.ends.report("ends");
+        self.housekeeping.report("housekeeping");
+        assert!(self.ends.commits <= ENDS_STEP_COMMITS);
+        assert!(self.housekeeping.commits <= 1);
         assert!(self.worst.1 <= bound, "{label}: {} steps", self.worst.1);
         assert!(
             self.worst.0 <= bound * HOUSEKEEPING_EVERY,
@@ -1080,5 +1445,146 @@ fn forty_eight_slots_kept_occupied_acknowledge_every_end_within_the_bound() {
             &format!("48 slots kept occupied, backlog {records} at the start"),
             bound(records, false),
         );
+    }
+}
+
+/// What arms housekeeping's try under the load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arming {
+    /// A timer tick before every request, and no client commit.
+    Ticks,
+    /// One request in 16 is a create, and no tick comes.
+    Commits,
+}
+
+/// Serves requests, with no idle step, until every end of `sessions` (delivered before) is
+/// acknowledgeable, and checks the bound from the first arming on, which is at once.
+fn acknowledge_all(rig: Rig, sessions: &[u64], arming: Arming, bound: u64, label: &str) -> Rig {
+    let mut load = Load::new(rig);
+    assert!(load.rig.service.take_acknowledgeable().is_empty());
+    while load.acknowledged < sessions.len() {
+        assert!(
+            load.served < bound * HOUSEKEEPING_EVERY,
+            "{label}, {arming:?}: {} of {} acknowledged within the bound",
+            load.acknowledged,
+            sessions.len()
+        );
+        if arming == Arming::Ticks {
+            load.rig.service.timer_tick();
+        }
+        if arming == Arming::Commits && load.served % HOUSEKEEPING_EVERY == 0 {
+            let name = format!("load-{}", load.served);
+            load.rig.create(WRITER, &name);
+        } else {
+            load.rig.lookup();
+        }
+        if load.served == 0 {
+            sessions.iter().for_each(|session| load.start(*session));
+        }
+        load.completed();
+    }
+    load.report(&format!("{label}, {arming:?}"), bound);
+    load.rig
+}
+
+/// Sessions `first..first + count`, each with 16 temporaries and an outcome record.
+fn full_sessions(rig: &mut Rig, count: usize) -> Vec<u64> {
+    let sessions: Vec<u64> = (101..101 + count as u64).collect();
+    for session in &sessions {
+        for _ in 0..MAX_TEMPORARIES {
+            rig.temporary(*session);
+        }
+    }
+    sessions
+}
+
+/// Device reads fail for 96 requests, which suspends housekeeping with 2,048 older records to
+/// retire, and then work again; 48 sessions end. Under requests that never let the queue empty,
+/// ticks alone or client commits alone let housekeeping go on, and every end is acknowledged
+/// within the bound; also with four of the 48 slots held by ends that stay refused and take
+/// every other step.
+#[test]
+fn forty_eight_ends_are_acknowledged_after_a_device_failure_suspended_housekeeping() {
+    for (arming, held) in [
+        (Arming::Ticks, 0),
+        (Arming::Commits, 0),
+        (Arming::Ticks, ENDS_PER_STEP),
+    ] {
+        let mut rig = Rig::new(PAGES, true);
+        let sessions = full_sessions(&mut rig, KERNEL_SLOTS);
+        rig.faults.reads.set(true);
+        for _ in 0..96 {
+            // A lookup that has to read the device fails; it is a served request all the same.
+            rig.request();
+            rig.service.after_completion();
+        }
+        rig.faults.reads.set(false);
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.housekeeping_failed().is_some());
+        let records = coordinator.retiring();
+        assert_eq!(records, 2 * MAX_SESSIONS);
+        // The device works, but nothing armed a try.
+        assert_eq!(rig.step(Via::Requests).0, None);
+        let (stuck, measured) = sessions.split_at(held);
+        for session in measured {
+            rig.end(*session);
+        }
+        rig.refuse_abandonments(true);
+        for session in stuck {
+            rig.end(*session);
+        }
+        assert_eq!(rig.queued(), held);
+        assert_eq!(rig.step(Via::Requests).0, None);
+        let rig = acknowledge_all(
+            rig,
+            measured,
+            arming,
+            bound(records, false),
+            &format!("after a device failure, {held} stuck ends, backlog {records}"),
+        );
+        let coordinator = rig.service.coordinator().unwrap();
+        assert_eq!(coordinator.housekeeping_failed(), None);
+    }
+}
+
+/// Cleanup is refused for space, which blocks housekeeping, and then no longer; 48 sessions end,
+/// taken on delivery or refused for space too until then. Every end is acknowledged within the
+/// bound under requests alone, armed by ticks or by client commits.
+#[test]
+fn forty_eight_ends_are_acknowledged_after_housekeeping_was_blocked_for_space() {
+    for (arming, refused_first) in [
+        (Arming::Ticks, false),
+        (Arming::Commits, false),
+        (Arming::Ticks, true),
+    ] {
+        let mut rig = Rig::new(PAGES, false);
+        let sessions = full_sessions(&mut rig, KERNEL_SLOTS);
+        rig.temporary(201);
+        rig.end(201);
+        rig.refuse(true, true);
+        if refused_first {
+            sessions.iter().for_each(|session| rig.end(*session));
+        }
+        rig.drain();
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.housekeeping_blocked().is_some());
+        assert_eq!(rig.acknowledged(), BTreeSet::from([201]));
+        // Space is there again, but nothing armed a try.
+        rig.refuse(false, false);
+        assert_eq!(rig.step(Via::Requests).0, None);
+        if !refused_first {
+            sessions.iter().for_each(|session| rig.end(*session));
+        }
+        assert_eq!(rig.queued(), if refused_first { KERNEL_SLOTS } else { 0 });
+        assert_eq!(rig.step(Via::Requests).0, None);
+        let rig = acknowledge_all(
+            rig,
+            &sessions,
+            arming,
+            bound(0, refused_first),
+            &format!("after cleanup was blocked, refused first: {refused_first}"),
+        );
+        let coordinator = rig.service.coordinator().unwrap();
+        assert_eq!(coordinator.housekeeping_blocked(), None);
     }
 }

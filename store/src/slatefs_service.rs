@@ -86,7 +86,13 @@
 //!
 //! - *Runnable.* Housekeeping is runnable when [`housekeeping_may_run`] says so: while
 //!   `housekeeping_pending()` and neither `housekeeping_blocked()` nor `housekeeping_failed()`;
-//!   while either is set, only in an idle step after a client commit or a timer tick, once.
+//!   while either is set, once after a client commit or a timer tick, which arm one try (in an
+//!   idle step or under requests alike). Only a housekeeping step uses an armed try up: an ends
+//!   step taken first leaves it armed, and any number of commits and ticks arm one. That step is
+//!   a real try even while housekeeping is suspended
+//!   ([`Coordinator::retry_suspended_housekeeping`]); a try that fails leaves housekeeping
+//!   waiting for the next commit or tick. Armed or not, housekeeping keeps to its turn, so tries
+//!   that keep failing cost the ends every other step at most.
 //!   Session ends are runnable when at least one queued end is eligible: not presented yet,
 //!   refused for something other than space, refused for space with more room now than then
 //!   (next item), or re-armed by a timer tick.
@@ -541,8 +547,8 @@ pub const fn boot_plan(handed_over: Option<u64>, volume_epoch: u64) -> BootPlan 
 
 // --- Housekeeping -------------------------------------------------------------------------
 
-/// Whether an idle call may run one housekeeping commit: work is pending, and housekeeping is
-/// neither blocked nor failed, or a client commit or a timer tick armed one more try.
+/// Whether a scheduled step may run one housekeeping commit: work is pending, and housekeeping
+/// is neither blocked nor failed, or a client commit or a timer tick armed one more try.
 pub const fn housekeeping_may_run(pending: bool, blocked: bool, failed: bool, armed: bool) -> bool {
     pending && (!(blocked || failed) || armed)
 }
@@ -877,7 +883,8 @@ pub struct SlateService<D, R> {
     /// mutation; at most [`MAX_READER_SESSIONS`]. Invariants: a session number is in at most
     /// one of `readers` and `holders`; no number here is admitted by the coordinator.
     readers: BTreeMap<u64, u64>,
-    /// One housekeeping try armed by a client commit or a timer tick.
+    /// One housekeeping try armed by a client commit or a timer tick; only a housekeeping step
+    /// clears it.
     armed: bool,
     /// The side that takes the next scheduled step if both are runnable: the one that did not
     /// take the last (#729).
@@ -1230,20 +1237,14 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// own.
     pub fn idle(&mut self) -> bool {
         self.reopened = false;
-        let side = self.next_side(self.armed);
-        let more = match side {
+        let more = match self.next_side() {
             Some(Side::Ends) => {
                 let progressed = self.ends_step();
-                (progressed && self.ends_runnable()) || self.housekeeping_runnable(self.armed)
+                (progressed && self.ends_runnable()) || self.housekeeping_runnable()
             }
-            Some(Side::Housekeeping) => {
-                self.armed = false;
-                self.housekeeping_step() && self.housekeeping_runnable(false)
-            }
-            None => {
-                self.armed = false;
-                false
-            }
+            // The step used the armed try up, so one that failed is not asked for again.
+            Some(Side::Housekeeping) => self.housekeeping_step() && self.housekeeping_runnable(),
+            None => false,
         };
         // Ends not tried since they became eligible: each try leaves one fewer. A step that
         // reopened the volume asks for no other, whatever is left: were the device to fail
@@ -1254,16 +1255,16 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// Called after each completion has been handed back (slice 4: after
     /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
     /// [`HOUSEKEEPING_EVERY`] served requests, one scheduled step, chosen as in
-    /// [`SlateService::idle`] and on the same turn, except that housekeeping runs only unarmed
-    /// (not blocked, not failed). Under requests that never let the queue empty, `idle` never
-    /// runs; this keeps session ends, retirement and cleanup moving. Returns whether a step was
-    /// due (with nothing runnable it does nothing).
+    /// [`SlateService::idle`] and on the same turn, housekeeping's armed try included. Under
+    /// requests that never let the queue empty, `idle` never runs; this keeps session ends,
+    /// retirement and cleanup moving, and lets housekeeping that was blocked or suspended go on
+    /// once it can. Returns whether a step was due (with nothing runnable it does nothing).
     pub fn after_completion(&mut self) -> bool {
         if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
             return false;
         }
         self.served_since_housekeeping = 0;
-        match self.next_side(false) {
+        match self.next_side() {
             Some(Side::Ends) => {
                 self.ends_step();
             }
@@ -1277,8 +1278,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
 
     /// Which side takes this scheduled step (#729): the runnable one, or with both runnable the
     /// one whose turn it is. The turn passes to the other side as the step begins.
-    fn next_side(&self, armed: bool) -> Option<Side> {
-        match (self.ends_runnable(), self.housekeeping_runnable(armed)) {
+    fn next_side(&self) -> Option<Side> {
+        match (self.ends_runnable(), self.housekeeping_runnable()) {
             (true, true) => Some(self.turn),
             (true, false) => Some(Side::Ends),
             (false, true) => Some(Side::Housekeeping),
@@ -1326,24 +1327,29 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     }
 
     /// Whether [`housekeeping_may_run`] now.
-    fn housekeeping_runnable(&self, armed: bool) -> bool {
+    fn housekeeping_runnable(&self) -> bool {
         match &self.state {
             State::Serving(coordinator) => housekeeping_may_run(
                 coordinator.housekeeping_pending(),
                 coordinator.housekeeping_blocked().is_some(),
                 coordinator.housekeeping_failed().is_some(),
-                armed,
+                self.armed,
             ),
             _ => false,
         }
     }
 
-    /// Housekeeping's scheduled step: one `run_once`. Returns whether it ran.
+    /// Housekeeping's scheduled step: one `run_once`, which uses the armed try up. Returns
+    /// whether it ran.
     fn housekeeping_step(&mut self) -> bool {
         self.turn = Side::Ends;
+        let armed = core::mem::take(&mut self.armed);
         let State::Serving(coordinator) = &mut self.state else {
             return false;
         };
+        if armed {
+            coordinator.retry_suspended_housekeeping();
+        }
         self.served_since_housekeeping = 0;
         self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
         let ran = coordinator.run_once().is_ok();
@@ -2080,5 +2086,65 @@ mod tests {
         assert_eq!(budget.remainder + budget.transaction_working, 2_194_840);
         // The headroom floor fits in what no named line claims.
         assert!(HEADROOM_FLOOR_BYTES <= budget.remainder);
+    }
+
+    /// Each of the three terms makes a room better on its own (#729): F, S, and S less twice
+    /// the floor; and nothing else does.
+    #[test]
+    fn a_room_improves_by_any_one_term_and_by_nothing_else() {
+        const REFUSED: Room = Room {
+            free: 100,
+            reclaimable: 200,
+            floor: 30,
+        };
+        let spare = |room: &Room| room.reclaimable as i64 - 2 * room.floor as i64;
+        for (label, free, reclaimable, floor, terms) in [
+            (
+                "F alone: retired pages became free",
+                101,
+                200,
+                30,
+                [true, false, false],
+            ),
+            (
+                "S alone: the floor rose with it",
+                100,
+                202,
+                31,
+                [false, true, false],
+            ),
+            (
+                "S less two floors alone: the floor fell",
+                100,
+                200,
+                29,
+                [false, false, true],
+            ),
+            ("the same with S lower", 100, 199, 29, [false, false, true]),
+            ("unchanged", 100, 200, 30, [false, false, false]),
+            ("the floor rose", 100, 200, 31, [false, false, false]),
+            ("F fell", 99, 200, 30, [false, false, false]),
+            (
+                "S fell with twice the floor",
+                100,
+                198,
+                29,
+                [false, false, false],
+            ),
+            ("all worse", 99, 199, 31, [false, false, false]),
+        ] {
+            let now = Room {
+                free,
+                reclaimable,
+                floor,
+            };
+            let better = [
+                now.free > REFUSED.free,
+                now.reclaimable > REFUSED.reclaimable,
+                spare(&now) > spare(&REFUSED),
+            ];
+            assert_eq!(better, terms, "{label}: the row itself");
+            assert_eq!(now.improves_on(&REFUSED), terms.contains(&true), "{label}");
+        }
     }
 }
