@@ -628,7 +628,9 @@ pub enum Notice {
     /// before; nothing is refused.
     OutcomeBacklog { records: usize },
     /// The volume started with less space than session ends need (#722): it is served as
-    /// usual, but session ends may stall until space is freed.
+    /// usual, but session ends may stall until space is freed. The rule that keeps the reserve
+    /// (#717) can refuse client writes here, and deletes that add records before they free
+    /// pages; a refused delete can succeed once other sessions' ends give space back.
     BelowSessionEndReserve(SessionEndSpace),
     /// The volume has fewer pages (`pages`) than [`RESERVE_FULL_VOLUME_PAGES`] (#722): at that
     /// size it is not proved that the reserve covers a worst-case session end.
@@ -722,8 +724,10 @@ impl fmt::Display for Notice {
                 f,
                 "storage: WARNING: the SlateFS volume is too full: {} pages are available and \
                  {} are needed to end sessions reliably ({} short). It is served, but session \
-                 ends may stall, and then new sessions can be refused. Free that much space \
-                 (delete files) to clear this; the volume is checked again at the next start.",
+                 ends may stall, and then new sessions can be refused. New writes, and sometimes \
+                 deletes, can be refused for lack of space; a refused delete can succeed after \
+                 other sessions end. Free that much space (delete files) to clear this; the \
+                 volume is checked again at the next start.",
                 space.available,
                 space.required,
                 space.shortfall()

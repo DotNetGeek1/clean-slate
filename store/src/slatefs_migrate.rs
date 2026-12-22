@@ -242,11 +242,17 @@ pub enum MigrationError {
     /// The target is encrypted (feature bit 0, #546) and has no keys attached, so no file's
     /// bytes could be written or verified. Nothing was written.
     TargetKeysMissing,
-    /// The target refused a write: it holds a partial import (its high-water already
-    /// raised) and must be formatted again before another attempt. The source is untouched.
-    /// With [`ObjectError::NoSpace`] the target ran out of space part-way: [`target_space`]
-    /// gives what its last commit left; how much more the source needs is not known.
+    /// The target failed, on a read before anything was written or on any later step: it may
+    /// hold a partial import (its high-water already raised, so a second migration refuses it)
+    /// and must then be formatted again. The source is untouched.
     Target(ObjectError),
+    /// The target refused a commit for space before the whole source was copied (#722). The
+    /// figures are those its last commit left ([`target_space`]), not a measure of what is
+    /// missing: the space may even meet the requirement here, because the refused commit's own
+    /// needs and the rest of the source are not in them. How much more the source needs is not
+    /// known. The target must be formatted again, larger; the source is untouched. (The engine
+    /// gives the same error when a volume's object or extent IDs run out.)
+    OutOfSpace(SessionEndSpace),
     /// The whole source was copied and reads back as the manifest records, but the target is
     /// left with less space than session ends need (#722): these are the figures. No verdict
     /// is given. The target holds the full import, a second migration refuses it
@@ -276,15 +282,19 @@ impl fmt::Display for MigrationError {
                 "migration failed: the target is encrypted and has no keys attached; nothing \
                  was written",
             ),
-            Self::Target(ObjectError::NoSpace) => f.write_str(
-                "migration failed: the target ran out of space before the source was copied; it \
-                 holds a partial import and must be formatted again, larger. The source is \
-                 unchanged",
-            ),
             Self::Target(error) => write!(
                 f,
-                "migration failed: the target refused a write ({error:?}); it holds a partial \
-                 import and must be formatted again. The source is unchanged"
+                "migration failed: the target failed ({error:?}). It may hold a partial import, \
+                 and must then be formatted again. The source is unchanged"
+            ),
+            Self::OutOfSpace(space) => write!(
+                f,
+                "migration failed: the target ran out of space before the whole source was \
+                 copied. At its last commit {} pages were available; {} are required for session \
+                 ends after the copy. The shortfall is not known, but it is not zero: the rest of \
+                 the source did not fit. The target must be formatted again, larger. The source is \
+                 unchanged",
+                space.available, space.required
             ),
             Self::BelowSessionEndReserve(space) => write!(
                 f,
@@ -1087,7 +1097,7 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
                 record.object_epoch_high_water = high_water;
                 tx.set_volume_record(record)
             })
-            .map_err(|error| MigrationError::Target(error.into()))?;
+            .map_err(|error| commit_refused(target, error.into()))?;
     }
 
     let mut ops = Vec::new();
@@ -1144,7 +1154,7 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
             }
             Ok((new_roots, new_made))
         })
-        .map_err(MigrationError::Target)?
+        .map_err(|error| commit_refused(target, error))?
         .0;
         for (d, info) in new_roots {
             roots[d] = Some(info);
@@ -1163,6 +1173,15 @@ pub fn migrate<S: BlockDevice, T: BlockDevice>(
         manifest,
         activation,
     })
+}
+
+/// The error for a commit `target` did not make: out of space with the figures of the last one
+/// it did.
+fn commit_refused<T: BlockDevice>(target: &Volume<T>, error: ObjectError) -> MigrationError {
+    match error {
+        ObjectError::NoSpace => MigrationError::OutOfSpace(target_space(target)),
+        error => MigrationError::Target(error),
+    }
 }
 
 fn target_directory_is_empty<T: BlockDevice>(

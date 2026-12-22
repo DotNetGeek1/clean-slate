@@ -13,8 +13,10 @@ mod slatefs_testkit;
 use std::collections::BTreeMap;
 
 use clean_slate_block::fake::FakeBlockDevice;
-use clean_slate_block::fault_device::{FaultConfig, FaultDevice};
-use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_block::fault_device::{FailedWrite, FaultConfig, FaultDevice};
+use clean_slate_block::{
+    BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError, BlockTransportError,
+};
 use clean_slate_native_abi::directory::{
     app_state_directory_id, entry_object_id, DirectoryTable, DOCUMENTS_DIRECTORY_ID,
     HOME_DIRECTORY_ID,
@@ -688,7 +690,10 @@ fn a_target_that_runs_out_of_space_fails_and_leaves_the_source_identical() {
     let mut source = Watched::new(geometry(8192), &image);
     assert_eq!(
         migrate(&mut source, &mut volume, &Nfc),
-        Err(MigrationError::Target(ObjectError::NoSpace))
+        Err(MigrationError::OutOfSpace(SessionEndSpace {
+            available: 99,
+            required: 68
+        }))
     );
     source.assert_untouched(&image);
     // What a partial target looks like: the high-water commit landed and part of the import
@@ -1255,7 +1260,7 @@ fn exact_pages(encrypted: bool) -> u64 {
     let mut pages = 1_750;
     for _ in 0..8 {
         let (result, volume) = migrate_pages(pages, encrypted);
-        assert_ne!(result, Err(MigrationError::Target(ObjectError::NoSpace)));
+        assert!(!matches!(result, Err(MigrationError::OutOfSpace(_))));
         let space = target_space(&volume);
         assert_eq!(space.required, TARGET_REQUIRED);
         if space.available == space.required {
@@ -1264,6 +1269,16 @@ fn exact_pages(encrypted: bool) -> u64 {
         pages = pages + space.available - space.required;
     }
     panic!("no file size leaves the target exactly at its requirement");
+}
+
+/// The manifest of `source`, from a migration to a target twice the size: a smaller target
+/// gets the same IDs, so it is the manifest a refused one would have had.
+fn roomy_manifest(source: &mut Watched) -> Manifest {
+    let larger = Disk::new(512, 512, 4096);
+    let mut device = larger.device(FaultConfig::default());
+    format_device(&mut device, &larger).unwrap();
+    let mut roomy = Volume::mount(device, MountOptions::default()).unwrap();
+    migrate(source, &mut roomy, &Nfc).unwrap().manifest
 }
 
 fn the_reserve_boundary(encrypted: bool) {
@@ -1285,15 +1300,11 @@ fn the_reserve_boundary(encrypted: bool) {
     for part in ["95 pages available", "96 required", "1 short"] {
         assert!(text.contains(part), "{text}");
     }
-    // Everything else fitted and is as recorded: the same source on a larger target gives the
-    // manifest (the same IDs), and against it `verify` finds the space and nothing else.
+    // Everything else fitted and is as recorded: against the source's manifest `verify` finds
+    // the space and nothing else.
     let (image, bytes) = source_of(exact + 1);
     let mut source = Watched::new(geometry(FULL_SOURCE_BLOCKS), &image);
-    let larger = Disk::new(512, 512, 4096);
-    let mut device = larger.device(FaultConfig::default());
-    format_device(&mut device, &larger).unwrap();
-    let mut roomy = Volume::mount(device, MountOptions::default()).unwrap();
-    let manifest = migrate(&mut source, &mut roomy, &Nfc).unwrap().manifest;
+    let manifest = roomy_manifest(&mut source);
     let user = dataset_of(&manifest, DatasetRole::User);
     assert_eq!(
         dataset_tree(&mut volume, user).get("home/big"),
@@ -1320,6 +1331,34 @@ fn an_encrypted_target_passes_at_the_session_end_reserve_and_fails_one_page_belo
     the_reserve_boundary(true);
 }
 
+/// The reserve is checked last: a target one page short that also holds a damaged page is
+/// reported as damaged, without figures, so the reserve failure always means the rest is as
+/// recorded.
+#[test]
+fn a_target_both_damaged_and_short_fails_on_its_content() {
+    for encrypted in [false, true] {
+        let pages = exact_pages(encrypted) + 1;
+        let (result, volume) = migrate_pages(pages, encrypted);
+        assert!(matches!(
+            result,
+            Err(MigrationError::BelowSessionEndReserve(_))
+        ));
+        let (image, _) = source_of(pages);
+        let manifest = roomy_manifest(&mut Watched::new(geometry(FULL_SOURCE_BLOCKS), &image));
+        // The file fills most of the 2,048 pages, this one included (the check below says so).
+        let mut damaged = volume.into_device().durable_image();
+        damaged[1_000 * PAGE_SIZE + 3] ^= 0x20;
+        let device = TARGET.device_from_image(&damaged);
+        let mut volume = Volume::mount(device, MountOptions::default()).unwrap();
+        if encrypted {
+            volume.attach_keys(slatefs_testkit::keys_for(&[0])).unwrap();
+        }
+        assert_eq!(target_space(&volume).shortfall(), 1);
+        let failure = verify(&mut volume, &manifest, &Nfc).unwrap_err();
+        assert_eq!((failure.check, failure.space), ("bytes unreadable", None));
+    }
+}
+
 /// The target is checked for the limit the service runs with, and another limit changes what
 /// the same target needs: 17 temporaries take two abandonment commits, 64 take four.
 #[test]
@@ -1336,22 +1375,56 @@ fn the_required_reserve_is_for_the_services_temporary_limit_and_follows_it() {
     assert_eq!(at(64).shortfall(), 3 * 32);
 }
 
-/// Out of space part-way: the error is the engine's, its text says what is left, and the
-/// figures of the last commit come from the target.
+/// Out of space part-way: the error carries the figures of the target's last commit, and its
+/// text gives them without calling their difference the shortfall.
 #[test]
 fn a_target_that_runs_out_part_way_says_so_and_still_gives_its_figures() {
     for encrypted in [false, true] {
         let (result, volume) = migrate_pages(2_100, encrypted);
-        let error = result.unwrap_err();
-        assert_eq!(error, MigrationError::Target(ObjectError::NoSpace));
-        let text = error.to_string();
-        assert!(text.contains("ran out of space"), "{text}");
-        assert!(text.contains("partial import"), "{text}");
-        let space = target_space(&volume);
         let counters = volume.allocator().counters();
-        assert_eq!(space.available, counters.free + counters.retired);
-        assert_eq!(space.required, TARGET_REQUIRED);
+        let space = SessionEndSpace {
+            available: counters.free + counters.retired,
+            required: TARGET_REQUIRED,
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error, MigrationError::OutOfSpace(space));
+        let text = error.to_string();
+        for part in [
+            "ran out of space",
+            &format!("{} pages were available", space.available),
+            "96 are required",
+            "shortfall is not known, but it is not zero",
+            "must be formatted again, larger",
+            "source is unchanged",
+        ] {
+            assert!(text.contains(part), "{text}");
+        }
     }
+}
+
+/// A target whose first write fails holds nothing of the source, and the error's text does not
+/// say that it does.
+#[test]
+fn a_target_that_fails_before_anything_is_written_is_not_said_to_hold_an_import() {
+    let mut source = Watched::new(geometry(256), PRE_509);
+    let mut volume = target();
+    let empty = volume.device().durable_image();
+    let write = volume.device().write_count();
+    volume.device().configure(|config| {
+        config.failed_writes = vec![FailedWrite {
+            write,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+            landed: false,
+        }];
+    });
+    let error = migrate(&mut source, &mut volume, &Nfc).unwrap_err();
+    source.assert_untouched(PRE_509);
+    assert!(volume.device().durable_image() == empty, "written");
+    assert!(volume.device().pending().is_empty());
+    assert!(matches!(error, MigrationError::Target(_)), "{error:?}");
+    let text = error.to_string();
+    assert!(text.contains("may hold a partial import"), "{text}");
+    assert!(!text.contains("it holds"), "{text}");
 }
 
 /// The capability the served-migration test's client holds: the whole user dataset.

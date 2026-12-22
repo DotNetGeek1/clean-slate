@@ -393,10 +393,11 @@ fn stuck_ends_retried_on_every_idle_step_write_nothing_after_the_first_reclaim()
 
 // --- Notices about the reserve (#722) -----------------------------------------------------
 
-/// Starts a new boot and returns the notices of the start.
-fn start_noticed(fixture: &Fixture) -> (Service, Vec<Notice>) {
+/// Starts the service, for a new boot or again in the boot `handed_over`, and returns the
+/// notices of the start.
+fn start_noticed(fixture: &Fixture, handed_over: Option<u64>) -> (Service, Vec<Notice>) {
     let scopes = Scopes(BTreeMap::from([(CAP, fixture.scope)]));
-    let mut service = SlateService::start(fixture.device.clone(), None, scopes);
+    let mut service = SlateService::start(fixture.device.clone(), handed_over, scopes);
     let notices = service.take_notices();
     assert!(service.is_serving(), "{notices:?}");
     (service, notices)
@@ -414,7 +415,7 @@ fn below_reserve(notices: &[Notice]) -> Vec<SessionEndSpace> {
 
 /// A volume filled by the rule before #717 mounts, says it is below the reserve, serves and
 /// refuses as before, says it once (a reopen included), and no longer says it when started
-/// again after space was freed.
+/// again after space was freed. A restart within the same boot says it too.
 #[test]
 fn a_volume_filled_by_the_old_rule_is_served_with_a_notice_until_space_is_freed() {
     let fixture = provision();
@@ -429,7 +430,7 @@ fn a_volume_filled_by_the_old_rule_is_served_with_a_notice_until_space_is_freed(
     fill(&mut service, &fixture.home, 0, 0);
     drop(service);
 
-    let (mut service, notices) = start_noticed(&fixture);
+    let (service, notices) = start_noticed(&fixture, None);
     let below = below_reserve(&notices);
     assert_eq!(below.len(), 1, "{notices:?}");
     let space = below[0];
@@ -446,11 +447,23 @@ fn a_volume_filled_by_the_old_rule_is_served_with_a_notice_until_space_is_freed(
         format!("{} are needed", space.required),
         format!("({} short)", space.required - space.available),
         "session ends may stall".to_owned(),
+        "New writes, and sometimes deletes, can be refused".to_owned(),
+        "a refused delete can succeed after other sessions end".to_owned(),
         "Free that much space".to_owned(),
     ] {
         assert!(text.contains(&part), "{text}");
     }
-    assert!(notices.contains(&Notice::SmallVolume { pages: DISK.pages }));
+    let small = Notice::SmallVolume { pages: DISK.pages };
+    assert!(notices.contains(&small));
+    drop(service);
+
+    // The service restarted within the boot: no commit, so the same figures.
+    let (mut service, notices) = start_noticed(&fixture, Some(2));
+    let resumed = Notice::Serving {
+        boot_epoch: 2,
+        resumed: true,
+    };
+    assert_eq!(notices, vec![resumed, notice, small]);
 
     // Served as before: reads answer, and growth is refused for space.
     let lookup = in_home(V2Op::Lookup, 1, &fixture.home);
@@ -480,8 +493,45 @@ fn a_volume_filled_by_the_old_rule_is_served_with_a_notice_until_space_is_freed(
     while service.idle() {}
     assert_eq!(service.take_notices(), vec![]);
     drop(service);
-    let (_, notices) = start_noticed(&fixture);
+    let (_, notices) = start_noticed(&fixture, None);
     assert_eq!(below_reserve(&notices), vec![], "{notices:?}");
+}
+
+/// What the notice says about deletes: below the reserve, removes of empty files from new
+/// sessions (each adds a record and frees no page) are refused for space at some point, and
+/// the same remove succeeds once the sessions before it have ended.
+#[test]
+fn a_delete_refused_below_the_reserve_succeeds_after_other_sessions_end() {
+    let fixture = provision();
+    let mut service = start(&fixture);
+    service
+        .coordinator_mut()
+        .unwrap()
+        .inject_faults(CoordinatorFaults {
+            no_abandonment_reserve: true,
+            ..CoordinatorFaults::default()
+        });
+    fill(&mut service, &fixture.home, 0, 0);
+    drop(service);
+    let (mut service, notices) = start_noticed(&fixture, None);
+    assert_eq!(below_reserve(&notices).len(), 1, "{notices:?}");
+
+    let remove = in_home(V2Op::Remove, 1, &fixture.home);
+    let mut ended = Vec::new();
+    let refused = loop {
+        let session = 100 + ended.len() as u64;
+        let name = format!("c{}", ended.len());
+        match call(&mut service, session, remove, name.as_bytes()).0 {
+            V2Status::Ok => ended.push(session),
+            V2Status::NoSpace => break (session, name),
+            other => panic!("removing {name}: {other:?}"),
+        }
+    };
+    assert!(!ended.is_empty());
+    let (acknowledged, _) = end_all(&mut service, &ended);
+    assert_eq!(acknowledged, expected(&ended));
+    let (status, _) = call(&mut service, refused.0, remove, refused.1.as_bytes());
+    assert_eq!(status, V2Status::Ok);
 }
 
 /// A formatted, empty service volume of `pages` pages.
