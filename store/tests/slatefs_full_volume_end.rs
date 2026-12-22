@@ -2097,53 +2097,70 @@ fn assert_reserve_whole(coord: &Coord) {
     assert!(s >= bound, "S {s}, bound {bound}");
 }
 
-/// Removes `prefix`0, `prefix`1, ... with no housekeeping between them until one is refused.
-/// S never goes below the bound; the refused remove is an unrecorded `NoSpace` that wrote
-/// nothing and left the file as it was. Then space is freed and the identical request sent
-/// again: it runs once. Returns how many were accepted first, `None` when all were.
-fn remove_until_refused(
+/// What the names a request touches hold.
+type Found = Vec<Result<clean_slate_store::slatefs::ObjectInfo, ObjectError>>;
+
+/// Request `i` of a series at the reserve: the names it touches, the mutation given what they
+/// hold, and whether what they hold before and after is the mutation done.
+struct Series<'a> {
+    names: &'a dyn Fn(u64) -> Vec<String>,
+    mutation: &'a dyn Fn(u64, &Found) -> Mutation,
+    done: &'a dyn Fn(&Found, &Found) -> bool,
+}
+
+/// Sends requests 0, 1, ... with no housekeeping between them until one is refused. S never
+/// goes below the bound; the refused request is an unrecorded `NoSpace` that wrote nothing
+/// and left its files as they were. Then space is freed and the identical request sent again:
+/// it runs once. Returns how many were accepted first, `None` when all were.
+fn send_until_refused(
     h: &mut Harness,
-    prefix: &str,
-    files: u64,
+    count: u64,
     session: impl Fn(&Harness, u64) -> SessionId,
+    series: &Series<'_>,
 ) -> Option<u64> {
+    let find = |h: &mut Harness, i: u64| -> Found {
+        (series.names)(i)
+            .iter()
+            .map(|name| lookup(&mut h.coord, name.as_bytes()))
+            .collect()
+    };
     assert_reserve_whole(&h.coord);
-    for i in 0..files {
-        let name = format!("{prefix}{i}").into_bytes();
-        let before = lookup(&mut h.coord, &name).unwrap();
+    for i in 0..count {
+        let before = find(h, i);
+        let mutation = (series.mutation)(i, &before);
         let (generation, s) = (h.coord.volume().generation(), space(&h.coord));
         let client = session(h, i);
-        let done = h.submit(client, removal(&name));
+        let done = h.submit(client, mutation.clone());
         assert_reserve_whole(&h.coord);
         if is_ok(&done) {
-            assert_eq!(lookup(&mut h.coord, &name), Err(ObjectError::NotFound));
+            assert!((series.done)(&before, &find(h, i)), "request {i}");
             continue;
         }
         assert_eq!(status(&done), Err(ObjectError::NoSpace), "{done:?}");
         assert_eq!(h.coord.volume().generation(), generation, "it wrote");
         assert_eq!(space(&h.coord), s);
-        assert_eq!(lookup(&mut h.coord, &name), Ok(before.clone()));
+        assert_eq!(find(h, i), before);
         // The same request while there is no space: refused the same way.
         let sequence = h.next_sequence(client);
-        let again = h.submit(client, removal(&name));
+        let again = h.submit(client, mutation.clone());
         assert_eq!(status(&again), Err(ObjectError::NoSpace));
         assert_eq!(h.next_sequence(client), sequence);
         // Space comes back; the request, with its sequence, runs now and only once.
         let other = h.session(3);
         assert!(is_ok(&h.remove(other, b"small")));
         h.drain();
-        assert_eq!(lookup(&mut h.coord, &name), Ok(before));
-        let ran = h.submit(client, removal(&name));
+        assert_eq!(find(h, i), before);
+        let ran = h.submit(client, mutation);
         assert!(is_ok(&ran), "{ran:?}");
         assert_eq!(ran.sequence, sequence);
-        assert_eq!(lookup(&mut h.coord, &name), Err(ObjectError::NotFound));
+        assert!((series.done)(&before, &find(h, i)));
         let generation = h.coord.volume().generation();
         let Begun::Duplicate(outcome) = h
             .coord
             .begin(client, sequence, RequestTag::default())
             .unwrap()
         else {
-            panic!("the remove would run twice");
+            panic!("the request would run twice");
         };
         assert_eq!(Disposition::Durable(outcome), ran.disposition);
         assert_eq!(h.coord.volume().generation(), generation);
@@ -2151,6 +2168,21 @@ fn remove_until_refused(
         return Some(i);
     }
     None
+}
+
+/// The removes of `prefix`0, `prefix`1, ... ([`send_until_refused`]).
+fn remove_until_refused(
+    h: &mut Harness,
+    prefix: &str,
+    files: u64,
+    session: impl Fn(&Harness, u64) -> SessionId,
+) -> Option<u64> {
+    let removes = Series {
+        names: &|i| vec![format!("{prefix}{i}")],
+        mutation: &|i, _| removal(format!("{prefix}{i}").as_bytes()),
+        done: &|_, after| after[0] == Err(ObjectError::NotFound),
+    };
+    send_until_refused(h, files, session, &removes)
 }
 
 /// #723: removes of empty files on a full volume, from one session and from a new session
@@ -2169,6 +2201,85 @@ fn empty_file_removes_on_a_full_volume_stop_at_the_reserve_and_the_refused_one_r
     check(h.coord);
     eprintln!("empty-file removes from (S, floor) {start:?} (MEASURED, 16 MiB): refused after {one:?} by one session, after {each:?} by a new session each");
     assert!(each.is_some(), "no remove was refused");
+}
+
+/// A new session for each request of `series` on a full volume: some are accepted, one is
+/// refused, and S never goes below the bound ([`send_until_refused`]).
+fn new_sessions_stop_at_the_reserve(what: &str, count: u64, series: &Series<'_>) {
+    let (image, epoch) = deletable_image();
+    let mut h = resumed(&MID, &image, epoch, CoordinatorFaults::default());
+    let start = space(&h.coord);
+    let accepted = send_until_refused(&mut h, count, |h, i| h.session(6_000 + i), series);
+    h.drain();
+    check(h.coord);
+    eprintln!("{what} from (S, floor) {start:?}, a new session each (MEASURED, 16 MiB): refused after {accepted:?}");
+    assert!(
+        accepted.expect("none was refused") > 0,
+        "none was accepted at the reserve"
+    );
+}
+
+fn renaming(from: String, to: String, replace: bool) -> Mutation {
+    Mutation::Rename {
+        from: scope(),
+        from_parent: A,
+        from_name: from.into_bytes(),
+        to: scope(),
+        to_parent: A,
+        to_name: to.into_bytes(),
+        replace,
+        expected_revision: None,
+    }
+}
+
+/// The second name holds the file the first one had, which has no file now.
+fn renamed(before: &Found, after: &Found) -> bool {
+    let id = |found: &Found, at: usize| found[at].clone().map(|info| (info.id, info.epoch));
+    after[0] == Err(ObjectError::NotFound) && id(after, 1).is_ok() && id(after, 1) == id(before, 0)
+}
+
+/// #723: renames to a free name from new sessions stop at the reserve like removes.
+#[test]
+fn renames_on_a_full_volume_stop_at_the_reserve() {
+    let renames = Series {
+        names: &|i| vec![format!("e{i}"), format!("r{i}")],
+        mutation: &|i, _| renaming(format!("e{i}"), format!("r{i}"), false),
+        done: &renamed,
+    };
+    new_sessions_stop_at_the_reserve("renames", EMPTY_FILES, &renames);
+}
+
+/// #723: a rename that replaces a file deletes that file, and is under the same rule. A
+/// refused one leaves both files under their names.
+#[test]
+fn renames_that_replace_a_file_on_a_full_volume_stop_at_the_reserve() {
+    let renames = Series {
+        names: &|i| vec![format!("e{}", 2 * i), format!("e{}", 2 * i + 1)],
+        mutation: &|i, _| renaming(format!("e{}", 2 * i), format!("e{}", 2 * i + 1), true),
+        done: &renamed,
+    };
+    new_sessions_stop_at_the_reserve("replacing renames", EMPTY_FILES / 2, &renames);
+}
+
+/// #723: truncates from new sessions stop at the reserve. These lengthen an empty file, which
+/// writes no payload page: what they cost is metadata.
+#[test]
+fn truncates_on_a_full_volume_stop_at_the_reserve() {
+    let truncates = Series {
+        names: &|i| vec![format!("e{i}")],
+        mutation: &|_, before| {
+            let file = before[0].as_ref().unwrap();
+            Mutation::Truncate {
+                scope: scope(),
+                file: file.id,
+                epoch: file.epoch,
+                length: PAGE,
+                expected_revision: None,
+            }
+        },
+        done: &|_, after| after[0].as_ref().is_ok_and(|info| info.length == PAGE),
+    };
+    new_sessions_stop_at_the_reserve("truncates", EMPTY_FILES, &truncates);
 }
 
 /// #723: a file of more than 64 pages is removed when the rules allow it, and refused for

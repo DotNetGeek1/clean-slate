@@ -880,16 +880,17 @@ fn remove<S: Syscalls>(
     if record.is_none() && package.is_none() {
         return Err(format!("{name}: not installed"));
     }
-    // The record first: once it is gone the app is not installed.
+    // The record first: once it is gone the app is not installed. Refused for space there,
+    // nothing is removed yet, so the app is kept; at the package, only the package is (#723).
     if record.is_some() {
         apps.remove(sys, record_name.as_bytes())
-            .map_err(describe_remove)?;
+            .map_err(|error| describe_remove(error, " The app has been kept."))?;
     }
     if package.is_some() {
         apps.remove(sys, package_name.as_bytes()).map_err(|error| {
             format!(
                 "{name} is no longer installed, but its package is left: {}",
-                describe_remove(error)
+                describe_remove(error, "")
             )
         })?;
     }

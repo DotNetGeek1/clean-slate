@@ -7,7 +7,9 @@ use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
 use clean_slate_native_abi::object::{
     OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
-use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EIO, STATUS_ENOSPC};
+use clean_slate_native_abi::status::{
+    STATUS_EAGAIN, STATUS_EIO, STATUS_ENOSPC, STATUS_ESTALE, STATUS_ETIMEDOUT,
+};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::{Error, Syscalls};
@@ -482,12 +484,18 @@ fn rm_refused_for_space_says_the_file_has_been_kept() {
     assert_eq!(home.run("cat a"), ok("keep\n"));
     assert_eq!(home.run("rm a"), ok(""));
 
-    home.out("echo gone > a");
-    assert_eq!(
-        run(&mut home, "rm a", STATUS_EIO, true),
-        ("nsh: rm: a: storage I/O error\n".to_string(), 1)
-    );
-    assert_eq!(home.run("ls"), ok(DOCS));
+    for (status, words) in [
+        (STATUS_EIO, "storage I/O error"),
+        (STATUS_ESTALE, "the storage service is gone"),
+        (STATUS_ETIMEDOUT, "storage timed out"),
+    ] {
+        home.out("echo gone > a");
+        assert_eq!(
+            run(&mut home, "rm a", status, true),
+            (format!("nsh: rm: a: {words}\n"), 1)
+        );
+        assert_eq!(home.run("ls"), ok(DOCS));
+    }
 
     home.out("echo keep > a");
     assert_eq!(
