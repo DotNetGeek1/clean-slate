@@ -18,10 +18,10 @@ use clean_slate_block::{BlockDeviceId, BlockGeometry};
 use clean_slate_store::slatefs::{
     decode_node, encode_deferred_list, encode_node, free_range_key, free_range_value,
     free_tree_identity, genesis_free_root, read_deferred_list, read_free_tree, scrub,
-    AllocatorState, BTree, ChildEntry, Corruption, FreeRange, NodeBody, NodeExpectation,
-    PageAllocator, PageIo, PageRanges, PageRef, PageStore, PlanSummary, PlannerFault, Record,
-    ScrubReport, SlateError, SpaceTransaction, StagedStore, TreeId, TreeIdentity, VolumeRoots,
-    DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, FIRST_TREE_PAGE,
+    session_end_space, AllocatorState, BTree, ChildEntry, Corruption, FreeRange, NodeBody,
+    NodeExpectation, PageAllocator, PageIo, PageRanges, PageRef, PageStore, PlanSummary,
+    PlannerFault, Record, ScrubReport, SlateError, SpaceTransaction, StagedStore, TreeId,
+    TreeIdentity, VolumeRoots, DEFERRED_RANGES_PER_NODE, EMERGENCY_HEADROOM_PAGES, FIRST_TREE_PAGE,
     GENESIS_DIRECTORY_ROOT_PAGE, GENESIS_FREE_ROOT_PAGE, GENESIS_SECURITY_ROOT_PAGE,
     INITIAL_POOL_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES, PAGE_SIZE,
 };
@@ -1823,6 +1823,20 @@ fn fragmented_releasing(
         AllocatorState::open(&mut device, FRAGMENTED_PAGES, generation, root, head).unwrap();
     assert_eq!(state.counters().free, evens.len() as u64);
     (device, state, free, released, leaves)
+}
+
+/// The space session ends need (#722) follows the state's live commit floor, not the least one:
+/// a fragmented free tree needs more.
+#[test]
+fn the_session_end_requirement_counts_the_live_commit_floor() {
+    let (_, state, free, released, _) = fragmented();
+    let floor = state.commit_floor();
+    assert!(floor > MIN_NEXT_COMMIT_PAGES, "{floor}");
+    let space = session_end_space(&state, 16);
+    assert_eq!(space.available, free.pages() + released.pages());
+    // Twice the floor, and 16,384 / 64 pages for one abandonment commit.
+    assert_eq!(space.required, 2 * floor + 256);
+    assert!(space.required > 2 * MIN_NEXT_COMMIT_PAGES + 256);
 }
 
 #[test]

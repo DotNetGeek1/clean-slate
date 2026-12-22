@@ -184,7 +184,8 @@ use super::objects::{
 };
 use super::orphans::{check_orphan_state, has_eligible_orphans, MAX_TEMPORARIES, ORPHAN_BATCH};
 use super::planner::{
-    EMERGENCY_HEADROOM_PAGES, MAX_METADATA_PAGES, MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
+    least_reclaimable, AllocatorState, EMERGENCY_HEADROOM_PAGES, MAX_METADATA_PAGES,
+    MAX_PAYLOAD_PAGES, MIN_NEXT_COMMIT_PAGES,
 };
 use super::scrub::RECORD_VERSION;
 use super::tree::BTree;
@@ -770,7 +771,8 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 ///    cleanup's earlier-boot phase, which abandons the earlier boot's temporaries in batches
 ///    of [`ORPHAN_BATCH`] before it frees anything (up to every session's limit of them);
 ///    retirement of outcome records; `start_boot`'s commit. A volume filled by an engine
-///    before #717, or by the offline migration, can arrive below the reserve already.
+///    before #717 can arrive below the reserve already; the storage service says so when it
+///    starts, and the offline migration refuses such a target (#722, [`session_end_space`]).
 /// 2. F(N) can supply the abandonment's pages. A commit takes new pages from F(N) only, and
 ///    the reserve is counted in S; when F(N) is short, [`Coordinator::end_session`] publishes
 ///    one reclaim (R(N) into F) and retries once, when R(N) is not empty and no reclaim
@@ -812,6 +814,42 @@ pub const fn abandonment_reserve(page_count: u64, max_temporaries: usize) -> u64
     };
     let commits = max_temporaries.div_ceil(ORPHAN_BATCH) as u64;
     commits.saturating_mul(base)
+}
+
+/// A volume's space against what session ends need (#722), in pages: condition 1 of
+/// [`ABANDONMENT_RESERVE_PAGES`]. Made by [`session_end_space`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionEndSpace {
+    /// S: free pages plus retired ones.
+    pub available: u64,
+    /// Twice the live commit floor plus [`abandonment_reserve`].
+    pub required: u64,
+}
+
+impl SessionEndSpace {
+    pub const fn is_met(self) -> bool {
+        self.available >= self.required
+    }
+
+    /// Pages missing; 0 when the requirement is met.
+    pub const fn shortfall(self) -> u64 {
+        self.required.saturating_sub(self.available)
+    }
+}
+
+/// Whether `state` has the space a coordinator with temporary limit `max_temporaries` keeps
+/// for session ends. Reads only what the state holds. The bound is the one the planner holds
+/// that coordinator's client commits to (`least_reclaimable`), so no client commit that
+/// lowers S leaves a state for which this is not met.
+pub const fn session_end_space(state: &AllocatorState, max_temporaries: usize) -> SessionEndSpace {
+    let counters = state.counters();
+    SessionEndSpace {
+        available: counters.free.saturating_add(counters.retired),
+        required: least_reclaimable(
+            state.commit_floor(),
+            abandonment_reserve(state.page_count(), max_temporaries),
+        ),
+    }
 }
 
 impl Default for CoordinatorOptions {
@@ -1589,6 +1627,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// service reports it above [`BACKLOG_NOTICE_RECORDS`].
     pub const fn retirement_backlog(&self) -> usize {
         self.backlog
+    }
+
+    /// The volume's current space against what session ends need at this coordinator's
+    /// temporary limit (#722).
+    pub const fn session_end_space(&self) -> SessionEndSpace {
+        session_end_space(self.volume.allocator(), self.options.max_temporaries)
     }
 
     /// Fills the recorded set's remaining room with sessions no request uses (epoch

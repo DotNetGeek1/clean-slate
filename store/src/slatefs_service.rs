@@ -162,12 +162,13 @@ use crate::slatefs::BACKLOG_NOTICE_RECORDS;
 use crate::slatefs::{
     Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
     MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
-    RecoveryInspection, RequestTag, ResultObject, Scope, SessionId, SlateError, Volume,
-    DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS,
-    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
-    MAX_SESSIONS, PAGE_SIZE, RETIRE_BATCH, SELECTOR_MAGIC, TEMPORARY_NAME,
+    RecoveryInspection, RequestTag, ResultObject, Scope, SessionEndSpace, SessionId, SlateError,
+    Volume, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES,
+    INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES,
+    MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH,
+    SELECTOR_MAGIC, TEMPORARY_NAME,
 };
-use crate::{superblock_format_version, SUPERBLOCK_SLOTS};
+use crate::{superblock_format_version, SLATEFS_SERVICE_MAX_TEMPORARIES, SUPERBLOCK_SLOTS};
 
 // --- Memory -------------------------------------------------------------------------------
 
@@ -362,10 +363,12 @@ pub fn memory_budget(cache: usize, held_payload: usize) -> Result<MemoryBudget, 
 /// one operation outstanding a group never has more than one member.
 pub const SERVICE_MAX_OUTSTANDING: usize = 1;
 
-/// The coordinator's bounds in the service.
+/// The coordinator's bounds in the service. The temporary limit is the constant the offline
+/// migration checks its target against (#722).
 pub fn service_options() -> CoordinatorOptions {
     CoordinatorOptions {
         max_held_payload: SERVICE_HELD_PAYLOAD_BYTES,
+        max_temporaries: SLATEFS_SERVICE_MAX_TEMPORARIES,
         max_outstanding: SERVICE_MAX_OUTSTANDING,
         ..CoordinatorOptions::default()
     }
@@ -658,6 +661,14 @@ pub enum Notice {
     /// [`BACKLOG_NOTICE_RECORDS`] (#718): this many. They are retired in the background, as
     /// before; nothing is refused.
     OutcomeBacklog { records: usize },
+    /// The volume started with less space than session ends need (#722): it is served as
+    /// usual, but session ends may stall until space is freed. The rule that keeps the reserve
+    /// (#717) can refuse client writes here, and deletes that add records before they free
+    /// pages; a refused delete can succeed once other sessions' ends give space back.
+    BelowSessionEndReserve(SessionEndSpace),
+    /// The volume has fewer pages (`pages`) than [`RESERVE_FULL_VOLUME_PAGES`] (#722): at that
+    /// size it is not proved that the reserve covers a worst-case session end.
+    SmallVolume { pages: u64 },
     /// Serving, with this boot epoch (for the kernel's handover, #709).
     Serving { boot_epoch: u64, resumed: bool },
     /// The mount found the selector copies degraded; `restored` says whether the mount put
@@ -683,6 +694,8 @@ impl Notice {
             Self::UnservableFeatures { .. } => "unservable-features",
             Self::OpenFailed(_) => "open-failed",
             Self::OutcomeBacklog { .. } => "outcome-backlog",
+            Self::BelowSessionEndReserve(_) => "below-session-end-reserve",
+            Self::SmallVolume { .. } => "small-volume",
             Self::Serving { .. } => "serving",
             Self::DegradedRedundancy { .. } => "degraded-redundancy",
             Self::CleanupFailedClosed(_) => "cleanup-failed-closed",
@@ -740,6 +753,25 @@ impl fmt::Display for Notice {
                 "storage: {records} outcome records of earlier boots wait for retirement (more \
                  than {BACKLOG_NOTICE_RECORDS}); they are removed in the background, \
                  {RETIRE_BATCH} per housekeeping commit."
+            ),
+            Self::BelowSessionEndReserve(space) => write!(
+                f,
+                "storage: WARNING: the SlateFS volume is too full: {} pages are available and \
+                 {} are needed to end sessions reliably ({} short). It is served, but session \
+                 ends may stall, and then new sessions can be refused. New writes, and sometimes \
+                 deletes, can be refused for lack of space; a refused delete can succeed after \
+                 other sessions end. Free that much space (delete files) to clear this; the \
+                 volume is checked again at the next start.",
+                space.available,
+                space.required,
+                space.shortfall()
+            ),
+            Self::SmallVolume { pages } => write!(
+                f,
+                "storage: WARNING: the SlateFS volume has {pages} pages, under the \
+                 {RESERVE_FULL_VOLUME_PAGES} (64 MiB) that the guarantee for session ends on a \
+                 full volume needs. It is served, but at this size the guarantee is not proved: \
+                 if the volume fills up, session ends may stall until space is freed."
             ),
             Self::Serving {
                 boot_epoch,
@@ -994,6 +1026,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 });
                 service.state = State::Serving(Box::new(coordinator));
                 service.check_backlog();
+                service.check_space();
                 service.check_health();
             }
             Err(error) => {
@@ -1013,6 +1046,28 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let records = coordinator.retirement_backlog();
         if records > BACKLOG_NOTICE_RECORDS {
             self.notice(Notice::OutcomeBacklog { records });
+        }
+    }
+
+    /// Reports a volume below the session-end reserve, and one too small for the reserve to be
+    /// proved (#722). Notices only: nothing is refused. Read from the open coordinator (after
+    /// `start_boot`'s commit), so it is the state, floor included, that clients and session
+    /// ends meet, against that coordinator's own limit.
+    ///
+    /// Called by [`SlateService::start`] only, not after a reopen, so each is said at most once
+    /// per start: a reopen changes neither the volume's size nor its space, and a running
+    /// volume dips below the reserve whenever a session end uses it, as it is meant to.
+    fn check_space(&mut self) {
+        let State::Serving(coordinator) = &self.state else {
+            return;
+        };
+        let space = coordinator.session_end_space();
+        let pages = coordinator.volume().allocator().page_count();
+        if !space.is_met() {
+            self.notice(Notice::BelowSessionEndReserve(space));
+        }
+        if pages < RESERVE_FULL_VOLUME_PAGES {
+            self.notice(Notice::SmallVolume { pages });
         }
     }
 
