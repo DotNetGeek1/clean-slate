@@ -1995,6 +1995,61 @@ fn ends_that_stay_refused_publish_one_reclaim_until_something_else_commits() {
 }
 
 // ---------------------------------------------------------------------------------------
+// The shared calculation (#722).
+// ---------------------------------------------------------------------------------------
+
+/// `Coordinator::session_end_space` (what the service's notice and the migration's check
+/// use) draws the line where client commits are refused, at every temporary limit: one-page
+/// writes run until one is refused, with the requirement still met; the same write let through
+/// by the negative control leaves it unmet.
+#[test]
+fn the_space_calculation_and_the_client_commit_rule_draw_the_same_line() {
+    for (limit, abandonments) in [(1, 1), (16, 1), (17, 2), (64, 4)] {
+        let options = CoordinatorOptions {
+            max_temporaries: limit,
+            ..CoordinatorOptions::default()
+        };
+        let mut h = booted(
+            formatted(&CRASH_DISK),
+            options,
+            CoordinatorFaults::default(),
+        );
+        let session = h.session(2);
+        let file = object(&h.create(session, b"filler"));
+        let mut offset = 0;
+        for bytes in [MAX_IO_BYTES, PAGE_SIZE] {
+            loop {
+                let before = h.coord.session_end_space();
+                let wrote = h.write(session, &file, offset, vec![7; bytes]);
+                if !is_ok(&wrote) {
+                    assert!(is_no_space(&wrote), "{wrote:?}");
+                    break;
+                }
+                offset += bytes as u64;
+                let after = h.coord.session_end_space();
+                assert!(
+                    after.is_met() || after.available >= before.available,
+                    "limit {limit}: an accepted write went from {before:?} to {after:?}"
+                );
+            }
+        }
+        let refused = h.coord.session_end_space();
+        let (s, floor) = space(&h.coord);
+        assert_eq!(refused.available, s);
+        assert_eq!(
+            refused.required,
+            2 * floor + abandonments * (CRASH_DISK.pages / 64)
+        );
+        assert!(refused.is_met(), "limit {limit}: {refused:?}");
+        h.coord.inject_faults(without_reserve());
+        assert!(is_ok(&h.write(session, &file, offset, vec![7; PAGE_SIZE])));
+        let let_through = h.coord.session_end_space();
+        assert!(!let_through.is_met(), "limit {limit}: {let_through:?}");
+        assert!(let_through.shortfall() > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
 // #723: deletes at the reserve.
 // ---------------------------------------------------------------------------------------
 
