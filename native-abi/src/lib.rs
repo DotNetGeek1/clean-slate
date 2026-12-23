@@ -22,6 +22,7 @@ pub mod object;
 pub mod picker;
 pub mod power;
 pub mod shared_buffer;
+pub mod storage_report;
 pub mod storage_session;
 pub mod storage_v2;
 
