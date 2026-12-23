@@ -13,6 +13,8 @@
 //! 2. **Restart**: QEMU runs without `-no-reboot`. A click on Restart stops every row the same
 //!    way, the kernel resets the machine, and the guest boots a second time in the same QEMU
 //!    session, all the way to the settled desktop with the shell listing its apps again.
+//!
+//! Each stop must also log how deep the storage service used its guarded stack (#550).
 
 use std::time::Duration;
 
@@ -24,6 +26,7 @@ use clean_slate_ui::QualityTier;
 
 use crate::guest_reboot::KERNEL_BOOT_BANNER;
 use crate::m10_desktop_visual::{center, check_power_entry, power_item};
+use crate::storage_stack::{check_stack_use, EXITED};
 use crate::system_boot::{ensure_data_disk, start_shell_fixture_peer};
 use crate::system_desktop::{GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
@@ -246,6 +249,9 @@ fn shut_down(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
             "QEMU exited with {status} after the power-off, not the guest-shutdown status 0"
         ));
     }
+    if let Err(error) = check_stack_use(&transcript, EXITED) {
+        return lane.session.fail(error);
+    }
     println!("\n[SSD ] every row stopped, last first, and the guest powered QEMU off");
     lane.session.finish()?;
     Ok(())
@@ -269,6 +275,9 @@ fn restart(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> 
             Err(format!("no {RESET_LINE:?}"))
         }
     })?;
+    if let Err(error) = check_stack_use(&lane.session.transcript(), EXITED) {
+        return lane.session.fail(error);
+    }
     lane.session.mark();
     lane.session
         .wait("second boot", STEP_TIMEOUT * 3, &mut check_second_boot)?;

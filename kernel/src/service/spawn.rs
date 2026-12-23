@@ -183,18 +183,28 @@ include!(concat!(env!("OUT_DIR"), "/storage_userspace_entry.rs"));
 )))]
 const STORAGE_USERSPACE_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/storage_userspace.bin"));
+/// The page below the stack is never mapped, so an overflow is a page fault of the service and
+/// not a write to its bootstrap page.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const STORAGE_SERVICE_STACK_ADDRESS: u64 = STORAGE_SERVICE_BOOTSTRAP_ADDRESS + PAGE_SIZE;
+const STORAGE_SERVICE_STACK_GUARD_ADDRESS: u64 = STORAGE_SERVICE_BOOTSTRAP_ADDRESS + PAGE_SIZE;
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const STORAGE_SERVICE_STACK_PAGES: u64 = 8;
+const STORAGE_SERVICE_STACK_ADDRESS: u64 = STORAGE_SERVICE_STACK_GUARD_ADDRESS + PAGE_SIZE;
+/// 64 KiB: with SlateFS the service used at least 32,632 bytes of stack in the guest (#550
+/// trial), 136 short of the 8 pages mapped before.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_STACK_PAGES: u64 = 16;
 // The storage image's code size (#660) has four figures, kept apart; `docs/SLATEFS-CORE.md`
 // section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
 //
@@ -348,6 +358,50 @@ const _: () = assert!(
     STORAGE_SERVICE_HEAP_ADDRESS
         >= STORAGE_SERVICE_STACK_ADDRESS + STORAGE_SERVICE_STACK_PAGES * PAGE_SIZE
 );
+/// Every range a storage service's address space can hold user pages in, as (start, bytes): what
+/// its launch maps, then the windows system calls map in.
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const STORAGE_SERVICE_USER_RANGES: [(u64, u64); 6] = [
+    (
+        SERVICE_USER_CODE_ADDRESS,
+        STORAGE_SERVICE_MAX_CODE_PAGES as u64 * PAGE_SIZE,
+    ),
+    (STORAGE_SERVICE_BOOTSTRAP_ADDRESS, PAGE_SIZE),
+    (
+        STORAGE_SERVICE_STACK_ADDRESS,
+        STORAGE_SERVICE_STACK_PAGES * PAGE_SIZE,
+    ),
+    (STORAGE_SERVICE_HEAP_ADDRESS, STORAGE_SERVICE_HEAP_BYTES),
+    (
+        clean_slate_native_abi::shared_buffer::SHARED_WINDOW_BASE,
+        clean_slate_native_abi::shared_buffer::SHARED_WINDOW_BYTES,
+    ),
+    (
+        clean_slate_native_abi::memory::NATIVE_MEMORY_WINDOW_BASE,
+        clean_slate_native_abi::memory::NATIVE_MEMORY_WINDOW_BYTES,
+    ),
+];
+#[cfg(not(any(
+    feature = "m1-self-test",
+    feature = "m2-double-fault-self-test",
+    feature = "m2-timer-self-test"
+)))]
+const _: () = {
+    let mut index = 0;
+    while index < STORAGE_SERVICE_USER_RANGES.len() {
+        let (start, bytes) = STORAGE_SERVICE_USER_RANGES[index];
+        assert!(
+            start + bytes <= STORAGE_SERVICE_STACK_GUARD_ADDRESS
+                || start >= STORAGE_SERVICE_STACK_GUARD_ADDRESS + PAGE_SIZE,
+            "a storage service range covers the guard page below its stack"
+        );
+        index += 1;
+    }
+};
 
 /// Heap pages the kernel maps for a fixture mode of the storage service: 128 KiB, the heap
 /// those modes had as a zeroed static in the image until #660 (32 of the image's PT_LOAD
@@ -2007,6 +2061,8 @@ fn launch_storage_userspace_service(
                 STORAGE_USERSPACE_IMAGE,
                 &STORAGE_USERSPACE_SEGMENTS,
             )?;
+            address_space
+                .guard_user_stack(STORAGE_SERVICE_STACK_ADDRESS, STORAGE_SERVICE_STACK_PAGES);
             map_user_stack_pages(
                 address_space,
                 allocator,

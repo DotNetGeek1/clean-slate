@@ -44,6 +44,7 @@ mod qmp;
 mod raster_font;
 mod serial_input_lane;
 mod slatefs_deps;
+mod storage_stack;
 mod system_boot;
 mod system_desktop;
 mod system_desktop_faults;
@@ -3312,16 +3313,15 @@ fn run_m8_linux_image_acceptance() -> Result<(), XtaskError> {
 fn run_m6_object_acceptance() -> Result<(), XtaskError> {
     reset_m5_data_disk_image()?;
     build_m6_fixture_userspace(true)?;
-    run_vm_inner_with_config(
-        false,
-        false,
+    let serial = run_driven_vm_acceptance(
         &["m6-object-self-test"],
-        Some((
-            MarkerSet::Ordered(&M6_OBJECT_ACCEPTANCE_MARKERS),
-            M6_OBJECT_ACCEPTANCE_TIMEOUT,
-        )),
         m5_storage_vm_config(),
-    )
+        MarkerSet::Ordered(&M6_OBJECT_ACCEPTANCE_MARKERS),
+        M6_OBJECT_ACCEPTANCE_TIMEOUT,
+        &mut NoDriver,
+    )?;
+    // The lane kills the storage service for its poll deadline check.
+    storage_stack::check_stack_use(&serial, storage_stack::ENDED).map_err(XtaskError::Validation)
 }
 
 fn run_m7_net_service_acceptance() -> Result<(), XtaskError> {
