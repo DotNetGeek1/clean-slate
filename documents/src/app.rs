@@ -227,8 +227,9 @@ pub struct App {
     hover: Option<Target>,
     focused: bool,
     text_events: bool,
-    /// The Enter or Escape last pressed on a prompt or the name field (#744): its repeats do
-    /// nothing until it is released, pressed again, or lost to a reset or a focus change.
+    /// The Enter or Escape last pressed on a prompt or the name field, or while a pick was
+    /// waited for (#744): its repeats do nothing until it is released, pressed again, or lost to
+    /// a reset or a focus change.
     /// One is enough: the compositor repeats only the key pressed last.
     answer_key: Option<KeyUsage>,
     exit: bool,
@@ -1191,7 +1192,8 @@ impl App {
                 modifiers,
                 ..
             } => {
-                let asking = self.prompt.is_some() || self.rename.is_some();
+                let asking =
+                    self.prompt.is_some() || self.rename.is_some() || self.awaiting.is_some();
                 if asking && matches!(usage.0, USAGE_ENTER | USAGE_KEYPAD_ENTER | USAGE_ESCAPE) {
                     self.answer_key = Some(usage);
                 } else {

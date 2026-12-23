@@ -400,6 +400,29 @@ fn a_modifier_change_does_not_forget_the_held_answer() {
     held_then_released(&mut app, &mut store, ENTER, "shift");
 }
 
+/// Enter pressed while the picker is waited for, and still held when the picked file opens,
+/// types nothing into it.
+#[test]
+fn an_enter_held_while_a_pick_was_waited_for_does_not_type_into_the_picked_file() {
+    for text_events in [false, true] {
+        for enter in [ENTER, KEYPAD_ENTER] {
+            let mut store = MemStore::with(&[("notes", b"n")]);
+            let mut app = app_with(&mut store);
+            app.set_text_events(text_events);
+            app.set_picker(true);
+            app.open_other();
+            let (_, serial) = app.take_pick_request().expect("a pick asked for");
+            app.event(&key(enter, 0), &mut store);
+            app.event(&repeat(enter), &mut store);
+            assert!(app.awaiting().is_some(), "still waiting");
+            let letter = store.pick("letter", b"l", false);
+            app.picked(serial, &PickOutcome::Picked(letter), &mut store);
+            assert_eq!(app.editor().text(), "l");
+            held_then_released(&mut app, &mut store, enter, "the picked file");
+        }
+    }
+}
+
 /// Escape stopped the wait for the picker and is still held when a question or the name field
 /// comes up: only a new press cancels it.
 #[test]
