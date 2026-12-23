@@ -21,6 +21,10 @@ pub const OBJECT_SUBOP_SERVICE_REPORT: u64 = 19;
 /// Bit 0 of the feature bits of [`StorageReportCode::UnservableFeatures`]: encrypted extents.
 pub const STORAGE_FEATURE_ENCRYPTED: u64 = 1;
 
+/// The second value of [`StorageReportCode::CleanupFailedClosed`] when the alias records, not the
+/// orphan state, closed the volume (#706).
+pub const STORAGE_CLOSED_BY_ALIASES: u64 = 1;
+
 /// An enum of numbered codes with its decoder. A number used twice does not compile.
 macro_rules! codes {
     ($(#[$meta:meta])* $name:ident { $($(#[$doc:meta])* $variant:ident = $number:literal,)* }) => {
@@ -76,8 +80,10 @@ codes! {
         Serving = 9,
         /// The selector copies were degraded. Value: 1 when the mount restored them.
         DegradedRedundancy = 10,
-        /// Orphan cleanup found an inconsistent state; every request is refused. Value: a
-        /// [`StorageErrorCode`].
+        /// The volume failed closed while it was served; every request is refused. Values: a
+        /// [`StorageErrorCode`], and [`STORAGE_CLOSED_BY_ALIASES`] when the records of the folders
+        /// that fixed IDs name are damaged or could not be read (0: orphan cleanup found an
+        /// inconsistent state).
         CleanupFailedClosed = 11,
         /// Housekeeping is suspended after repeated failures. Value: a [`StorageErrorCode`].
         HousekeepingSuspended = 12,
