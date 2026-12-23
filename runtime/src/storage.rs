@@ -875,7 +875,9 @@ impl WriteCounter {
     /// it meets the two.
     ///
     /// **Once another write has moved the counter, making the abandoned call again is a new
-    /// write and can apply it a second time.** Look at what is stored first.
+    /// write and can apply it a second time.** Look at what is stored first. Even before that the
+    /// call counts as a first send: a refusal of it does not say that the abandoned one did not
+    /// run.
     pub fn abandon_unsettled(&self) {
         self.unsettled.set(None);
     }
