@@ -10,6 +10,8 @@ const KEYPAD_ENTER: u16 = 0x58;
 const ESCAPE: u16 = 0x29;
 const BACKSPACE: u16 = 0x2A;
 const B: u16 = 0x05;
+const LEFT_SHIFT: u16 = 0xE1;
+const SHIFT: u16 = Modifiers::SHIFT;
 
 fn repeat(usage: u16) -> Event {
     Event::KeyRepeat {
@@ -368,4 +370,87 @@ fn a_focus_loss_through_the_session_forgets_the_held_answer() {
     }
     session.handle(&repeat(ENTER), &mut host, &mut store);
     assert_eq!(session.app().editor().text(), "\nn");
+}
+
+/// Shift goes down and up while the answering Enter is held: the compositor goes on repeating
+/// Enter, because a modifier does not stop a repeat, and it is still that answer.
+#[test]
+fn a_modifier_change_does_not_forget_the_held_answer() {
+    let (mut app, mut store) = refused_delete_prompt(true);
+    app.event(&key(ENTER, 0), &mut store);
+    let before = seen(&app);
+    let shift = Modifiers::from_bits(SHIFT).unwrap();
+    let none = Modifiers::from_bits(0).unwrap();
+    for event in [
+        key(LEFT_SHIFT, SHIFT),
+        Event::ModifiersChanged { modifiers: shift },
+        Event::KeyRepeat {
+            serial: Serial(10),
+            time_ns: 0,
+            usage: KeyUsage(ENTER),
+            modifiers: shift,
+        },
+        release(LEFT_SHIFT),
+        Event::ModifiersChanged { modifiers: none },
+        repeat(ENTER),
+    ] {
+        app.event(&event, &mut store);
+        assert_eq!(seen(&app), before, "{event:?}");
+    }
+    held_then_released(&mut app, &mut store, ENTER, "shift");
+}
+
+/// Escape stopped the wait for the picker and is still held when a question or the name field
+/// comes up: only a new press cancels it.
+#[test]
+fn an_escape_that_stopped_a_pick_does_not_cancel_what_comes_up_next() {
+    for text_events in [false, true] {
+        for renaming in [false, true] {
+            let (mut app, mut store) = dirty(text_events);
+            app.set_picker(true);
+            app.open_other();
+            assert!(app.awaiting().is_some());
+            app.event(&key(ESCAPE, 0), &mut store);
+            assert!(app.awaiting().is_none(), "the wait is over");
+            escape_held_since_before(&mut app, &mut store, renaming);
+        }
+    }
+}
+
+/// The same for an Escape pressed in the editor, before anything asked.
+#[test]
+fn an_escape_held_since_before_a_question_does_not_cancel_it() {
+    for text_events in [false, true] {
+        for renaming in [false, true] {
+            let (mut app, mut store) = dirty(text_events);
+            app.event(&key(ESCAPE, 0), &mut store);
+            escape_held_since_before(&mut app, &mut store, renaming);
+        }
+    }
+}
+
+/// With Escape held, a rename or the unsaved-changes question begins; the repeats leave it
+/// and a new press cancels it.
+fn escape_held_since_before(app: &mut App, store: &mut MemStore, renaming: bool) {
+    if renaming {
+        app.begin_rename();
+    } else {
+        app.open(name("todo"), store);
+    }
+    let asks = |app: &App| {
+        (
+            app.prompt().is_some(),
+            app.rename_text().map(String::from),
+            String::from(app.editor().text()),
+        )
+    };
+    let field = renaming.then(|| String::from("notes"));
+    for _ in 0..2 {
+        assert_eq!(asks(app), (!renaming, field.clone(), String::from("n+")));
+        app.event(&repeat(ESCAPE), store);
+    }
+    assert_eq!(asks(app), (!renaming, field, String::from("n+")));
+    app.event(&release(ESCAPE), store);
+    app.event(&key(ESCAPE, 0), store);
+    assert_eq!(asks(app), (false, None, String::from("n+")));
 }

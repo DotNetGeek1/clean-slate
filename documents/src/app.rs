@@ -1333,7 +1333,7 @@ impl App {
         if let Some(prompt) = self.prompt {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.answer(0, store),
-                USAGE_ESCAPE => self.answer(prompt.cancel(), store),
+                USAGE_ESCAPE if !repeat => self.answer(prompt.cancel(), store),
                 _ => {}
             }
             return;
@@ -1351,7 +1351,7 @@ impl App {
         if self.rename.is_some() {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.commit_rename(store),
-                USAGE_ESCAPE => self.cancel_rename(),
+                USAGE_ESCAPE if !repeat => self.cancel_rename(),
                 USAGE_BACKSPACE => {
                     if let Some(field) = self.rename.as_mut() {
                         field.pop();
