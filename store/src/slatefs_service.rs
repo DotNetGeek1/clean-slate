@@ -15,7 +15,8 @@
 //! formats it); anything else is unknown (the v4 path refuses it without writing). All four
 //! copies and the genesis pages are looked at because a SlateFS volume whose selector sectors
 //! were destroyed reads blank in both v4 superblock blocks, and the v4 path would format it.
-//! Detection only reads. Nothing in this module ever formats.
+//! Detection only reads. Nothing in this module ever formats (`slatefs_probe_disk` does, for the
+//! test lanes, on the host).
 //!
 //! **Mount** ([`SlateService::start`]). Every check that can refuse (normal mount itself, the
 //! record features, the boot plan) runs on a read-only mount, which never writes; only then is
@@ -41,11 +42,9 @@
 //! such mutation. A number is in at most one of them, and a number bound in either to another
 //! holder is refused.
 //! Once the volume has failed closed (an inconsistent orphan state, found by cleanup or, for a
-//! record already there, when the coordinator opens), every client request, reads included,
-//! answers `Corrupt` (owner ruling 2026-12-08), from the first request on. The capability becomes the engine scope it reaches through [`CapabilityScopes`]; until
-//! alias records exist (#706) the service has [`NoAliases`], which resolves nothing, so every
-//! request with a kernel session answers `NotFound` (one without is `Invalid`). Nothing here
-//! names a fixed launch ID or maps one by name. Reads take no admission slot in the
+//! record already there, when the coordinator opens, or damaged alias records, found by either or
+//! by a request), every client request, reads included, answers `Corrupt` (owner ruling
+//! 2026-12-08), from the first request on. Reads take no admission slot in the
 //! coordinator and no writer slot: an authorised read binds its session in the reader table
 //! (one of [`MAX_READER_SESSIONS`]) until the session ends or makes a mutation, so readers can
 //! refuse a new reader (`NoSpace`) but never a writer: an admitted
@@ -55,6 +54,16 @@
 //! step; anything that fails before `commit` is `abandon`ed. `Denied` and out of scope answer
 //! `NotFound` with the same status, generation and length as absence; the time taken can
 //! differ (an out-of-scope object costs an ancestry walk).
+//!
+//! **Permissions** (#706). The capability becomes the engine scope it reaches through
+//! [`CapabilityScopes::resolve`], before the session is bound: [`AliasScopes`] reads the alias
+//! record of its fixed ID ([`NoAliases`] resolves nothing). Absent is `NotFound`: no session slot
+//! is taken, nothing is written and no outcome is recorded. Damaged, a read the device failed
+//! included, closes the volume to every client ([`Notice::AliasesDamaged`]) and is never answered
+//! as absent. The same capability's fixed ID in the header, as the object or as the folder a rename
+//! or link goes to, means that folder, with epoch 0 or the folder's own (else `Stale`); any other
+//! fixed ID is `NotFound`, whether or not it has an alias; an object ID goes to the scope check
+//! unchanged (`named_object`). Nothing here names a fixed launch ID or maps one by name.
 //!
 //! **Sequences and re-sends** (owner ruling 2026-12-08). Reads and `COMMIT` echo their
 //! sequence. A mutation's sequence is its session's mutation sequence (the latest recorded
@@ -150,7 +159,8 @@ use clean_slate_block::{
 };
 use clean_slate_native_abi::object::{FolderEntryKind, SYSCALL_NR_CAP_OBJECT};
 use clean_slate_native_abi::storage_report::{
-    StorageErrorCode, StorageReport, StorageReportCode, STORAGE_FEATURE_ENCRYPTED,
+    StorageErrorCode, StorageReport, StorageReportCode, STORAGE_CLOSED_BY_ALIASES,
+    STORAGE_FEATURE_ENCRYPTED,
 };
 use clean_slate_native_abi::storage_v2::{
     decode_v2_rename, validate_v2_cursor, validate_v2_name, V2Attestation, V2Completion, V2Header,
@@ -166,13 +176,14 @@ use clean_slate_service_fixtures::{
 use crate::slatefs::crypto::CryptoError;
 use crate::slatefs::BACKLOG_NOTICE_RECORDS;
 use crate::slatefs::{
-    Begun, Coordinator, CoordinatorOptions, Corruption, Disposition, Features, FormatRequest,
-    GeometryError, MountError, MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo,
-    ObjectKind, Outcome, Overwrite, RecoveryInspection, RequestTag, ResultObject, Scope,
-    SessionEndSpace, SessionId, SlateError, Volume, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES,
-    GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE,
-    RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH, SELECTOR_MAGIC, TEMPORARY_NAME,
+    AliasLookup, Begun, Coordinator, CoordinatorOptions, Corruption, Disposition, Features,
+    FormatRequest, GeometryError, MountError, MountOptions, Mutation, NameCheck, ObjectError,
+    ObjectInfo, ObjectKind, Outcome, Overwrite, RecoveryInspection, RequestTag, ResultObject,
+    Scope, SessionEndSpace, SessionId, SlateError, Volume, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES,
+    GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_FIXED_ALIASES,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES,
+    MAX_SESSIONS, OBJECT_ID_BASE, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH,
+    SELECTOR_MAGIC, TEMPORARY_NAME,
 };
 use crate::{superblock_format_version, SLATEFS_SERVICE_MAX_TEMPORARIES, SUPERBLOCK_SLOTS};
 
@@ -382,9 +393,10 @@ pub fn service_options() -> CoordinatorOptions {
 
 // --- Format -------------------------------------------------------------------------------
 
-/// The incompatible features a volume the service serves must have: outcome records (#544)
-/// and orphan records (#545).
-pub const SERVICE_INCOMPATIBLE: u64 = INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
+/// The incompatible features a volume the service serves must have: outcome records
+/// (#544), orphan records (#545) and fixed-ID aliases (#706).
+pub const SERVICE_INCOMPATIBLE: u64 =
+    INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS | INCOMPAT_FIXED_ALIASES;
 
 /// The format request for a volume this service will serve, for an explicit formatter (the
 /// lane's, on the host; later the authorised user interface). The service itself never
@@ -613,16 +625,97 @@ pub fn decode_v2_frame(frame: &ObjectServiceRequest) -> Option<V2Request> {
     })
 }
 
-/// Turns a kernel capability into the engine scope it reaches. The production one is the alias
-/// record's (#706); until then the service has [`NoAliases`].
-pub trait CapabilityScopes {
-    /// The scope capability `capability` (frame epoch `epoch`, rights `rights`) reaches for
-    /// `holder`, or `None`. All four are the kernel's.
-    fn scope(&mut self, capability: u64, epoch: u64, rights: u64, holder: u64) -> Option<Scope>;
+/// What a capability reaches on the volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeLookup {
+    /// This scope. Its anchor is the folder the capability names.
+    Found(Scope),
+    /// Nothing: the request is `NotFound`.
+    Absent,
+    /// It could not be established: the volume closes to every client.
+    Damaged,
 }
 
-/// Resolves no capability: until alias records exist (#706), no fixed launch ID or folder
-/// handle names a SlateFS folder, so every request is `NotFound`.
+/// Turns a kernel capability into the engine scope it reaches. The production one is
+/// [`AliasScopes`].
+pub trait CapabilityScopes {
+    /// The scope capability `capability` (frame epoch `epoch`, rights `rights`) reaches for
+    /// `holder`, or `None`, without the volume. All four are the kernel's.
+    fn scope(&mut self, capability: u64, epoch: u64, rights: u64, holder: u64) -> Option<Scope>;
+
+    /// The scope the attested capability reaches on the volume. `aliases` looks a fixed ID up in
+    /// its alias records; damage it finds closes the volume whatever is answered here. By default
+    /// [`CapabilityScopes::scope`] answers and the volume is not read.
+    fn resolve(
+        &mut self,
+        attested: &Attested,
+        _aliases: &mut dyn FnMut(u64) -> AliasLookup,
+    ) -> ScopeLookup {
+        match self.scope(
+            attested.capability,
+            attested.epoch,
+            attested.rights,
+            attested.holder,
+        ) {
+            Some(scope) => ScopeLookup::Found(scope),
+            None => ScopeLookup::Absent,
+        }
+    }
+}
+
+/// Resolves a capability on a fixed ID through the volume's alias record of that ID (#706), to the
+/// folder it names and everything below it. An alias carries no rights: the kernel has checked the
+/// capability's. A capability on anything else reaches nothing: an object ID (the service mints no
+/// folder handle yet) and a fixed ID aliased to a file (left to #554) included.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AliasScopes;
+
+impl CapabilityScopes for AliasScopes {
+    fn scope(&mut self, _: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
+        None
+    }
+
+    fn resolve(
+        &mut self,
+        attested: &Attested,
+        aliases: &mut dyn FnMut(u64) -> AliasLookup,
+    ) -> ScopeLookup {
+        match aliases(attested.capability) {
+            AliasLookup::Found(alias) if alias.kind == ObjectKind::Folder => {
+                ScopeLookup::Found(Scope::folder(alias.dataset, alias.object, alias.epoch))
+            }
+            AliasLookup::Found(_) | AliasLookup::Absent => ScopeLookup::Absent,
+            AliasLookup::Damaged => ScopeLookup::Damaged,
+        }
+    }
+}
+
+/// The object ID and epoch that `(id, epoch)` in a request's header means through `capability`,
+/// which reaches `scope` (#706). An object ID, and 0, which names nothing, are themselves. The
+/// capability's own fixed ID is the folder it names, with epoch 0 or the folder's own. Every other
+/// fixed ID is `NotFound` with nothing looked up, so the answer does not say whether it has an alias.
+fn named_object(
+    id: u64,
+    epoch: u64,
+    capability: u64,
+    scope: &Scope,
+) -> Result<(u64, u64), V2Status> {
+    if id == 0 || id >= OBJECT_ID_BASE {
+        return Ok((id, epoch));
+    }
+    match scope.anchor {
+        Some((folder, current)) if id == capability => {
+            if epoch == 0 || epoch == current {
+                Ok((folder, current))
+            } else {
+                Err(V2Status::Stale)
+            }
+        }
+        _ => Err(V2Status::NotFound),
+    }
+}
+
+/// Resolves no capability, whatever aliases the volume has, so every request is `NotFound`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct NoAliases;
 
@@ -686,6 +779,10 @@ pub enum Notice {
     DegradedRedundancy { restored: bool },
     /// The coordinator failed closed on an inconsistent orphan state.
     CleanupFailedClosed(ObjectError),
+    /// The coordinator failed closed on its alias records, damaged or not readable (#706). It has
+    /// the code, and so the kind, of [`Notice::CleanupFailedClosed`]: a volume closes for one of
+    /// the two, and the report's second value says which.
+    AliasesDamaged(ObjectError),
     /// Housekeeping suspended after repeated failures.
     HousekeepingSuspended(ObjectError),
     /// A commit's outcome was unknown; the volume was reopened and the coordinator resumed.
@@ -714,7 +811,9 @@ impl Notice {
             Self::SmallVolume { .. } => StorageReportCode::SmallVolume,
             Self::Serving { .. } => StorageReportCode::Serving,
             Self::DegradedRedundancy { .. } => StorageReportCode::DegradedRedundancy,
-            Self::CleanupFailedClosed(_) => StorageReportCode::CleanupFailedClosed,
+            Self::CleanupFailedClosed(_) | Self::AliasesDamaged(_) => {
+                StorageReportCode::CleanupFailedClosed
+            }
             Self::HousekeepingSuspended(_) => StorageReportCode::HousekeepingSuspended,
             Self::Reopened => StorageReportCode::Reopened,
             Self::Dropped { .. } => StorageReportCode::NoticesDropped,
@@ -741,6 +840,9 @@ impl Notice {
             Self::OpenFailed(error)
             | Self::CleanupFailedClosed(error)
             | Self::HousekeepingSuspended(error) => (object_error_code(error).as_u64(), 0),
+            Self::AliasesDamaged(error) => {
+                (object_error_code(error).as_u64(), STORAGE_CLOSED_BY_ALIASES)
+            }
             Self::OutcomeBacklog { records } => (records as u64, 0),
             Self::BelowSessionEndReserve(space) => (space.available, space.required),
             Self::SmallVolume { pages } => (pages, 0),
@@ -1100,6 +1202,13 @@ impl fmt::Display for Notice {
                  refuses every change. No repair tool exists: an administrator can inspect \
                  it but not repair it, and a restart stops again."
             ),
+            Self::AliasesDamaged(error) => write!(
+                f,
+                "storage: the records of which folder a program's permission names are damaged or \
+                 could not be read ({error:?}); every request is refused. No repair tool exists: \
+                 an administrator can inspect the volume but not repair it. A restart checks the \
+                 records again and serves only if all of them are sound."
+            ),
             Self::HousekeepingSuspended(error) => write!(
                 f,
                 "storage: housekeeping suspended after repeated failures ({error:?})"
@@ -1272,8 +1381,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 return service;
             }
         };
-        // A volume without both record features would be refused by `start_boot` (outcome
-        // records) or would refuse every temporary (orphan records): refused here, whole.
+        // A volume without the record features would be refused by `start_boot` (outcome
+        // records), would refuse every temporary (orphan records) or could hold no fixed folder
+        // (aliases, #706): refused here, whole.
         let missing = SERVICE_INCOMPATIBLE & !probe.selector().features.incompatible;
         if missing != 0 {
             service.notice(Notice::MissingFeatures { missing });
@@ -1813,10 +1923,15 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let cleanup = coordinator.cleanup_error();
         let failed = coordinator.housekeeping_failed();
         let poisoned = coordinator.is_poisoned();
+        let aliases = coordinator.aliases_damaged();
         if let Some(error) = cleanup {
             if !self.cleanup_reported {
                 self.cleanup_reported = true;
-                self.notice(Notice::CleanupFailedClosed(error));
+                self.notice(if aliases {
+                    Notice::AliasesDamaged(error)
+                } else {
+                    Notice::CleanupFailedClosed(error)
+                });
             }
             // Nothing can be ended any more.
             self.drop_pending_ends();
@@ -1895,6 +2010,32 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         }
     }
 
+    /// The scope the attested capability reaches (#706). Damage, found by the lookup or answered
+    /// by the resolver, closes the volume here, and is reported, before anything is answered.
+    fn resolve(&mut self, attested: &Attested) -> Result<Scope, Answer> {
+        let State::Serving(coordinator) = &mut self.state else {
+            return Err(Answer::status(V2Status::Corrupt));
+        };
+        // An error is the coordinator's own state, which `answer` has checked: were it one, what
+        // the ID means would not be known.
+        let found = self.scopes.resolve(attested, &mut |fixed| {
+            coordinator
+                .resolve_alias(fixed)
+                .unwrap_or(AliasLookup::Damaged)
+        });
+        if found == ScopeLookup::Damaged {
+            coordinator.close_on_damaged_aliases();
+        }
+        if coordinator.cleanup_error().is_some() {
+            self.check_health();
+            return Err(Answer::status(V2Status::Corrupt));
+        }
+        match found {
+            ScopeLookup::Found(scope) => Ok(scope),
+            _ => Err(Answer::status(V2Status::NotFound)),
+        }
+    }
+
     fn answer(
         &mut self,
         request: &V2Request,
@@ -1937,15 +2078,20 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         }
         // The scope is resolved before the session is bound (#725): a request whose capability
         // reaches nothing binds nothing and takes no slot in either table.
-        let scope = self
-            .scopes
-            .scope(
-                attested.capability,
-                attested.epoch,
-                attested.rights,
-                attested.holder,
-            )
-            .ok_or(Answer::status(V2Status::NotFound))?;
+        let scope = self.resolve(attested)?;
+        // What the header's fixed IDs mean through the capability (#706). The request's tag is of
+        // the header as the client sent it.
+        let sent = header;
+        let mut header = *sent;
+        let named = |id, epoch| {
+            named_object(id, epoch, attested.capability, &scope).map_err(Answer::status)
+        };
+        (header.object_id, header.epoch) = named(header.object_id, header.epoch)?;
+        // Of every other op `arg` is no object.
+        if matches!(header.op, V2Op::Rename | V2Op::Link) {
+            (header.arg, header.destination_epoch) = named(header.arg, header.destination_epoch)?;
+        }
+        let header = &header;
         // An authorised request of any kind (a read and a `COMMIT` included) binds its session
         // to its holder (#725, owner decision 2026-12-09). A mutation binds it in the writer
         // table, at most `MAX_SESSIONS`: a session's first mutation, whether the session is
@@ -2007,7 +2153,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             _ => {
                 self.stats.mutations = self.stats.mutations.saturating_add(1);
                 let latest = coordinator.admit(session).map_err(Answer::error)?;
-                let tag = request_tag(header, input, attested.capability);
+                let tag = request_tag(sent, input, attested.capability);
                 let result = mutate(
                     coordinator,
                     latest,
