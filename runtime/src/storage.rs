@@ -26,7 +26,11 @@
 //!
 //! **Unstable:** [`StorageV2`] (#537), the client of the v2 storage service protocol: one
 //! request at a time through a slice of a shared buffer, names up to 255 bytes. The storage
-//! service answers every v2 request `Unsupported` until it runs on SlateFS (#550).
+//! service answers every v2 request `Unsupported` until it runs on SlateFS (#550). A client made
+//! with [`StorageV2::with_write_counter`] numbers its writes from the process's one
+//! [`WriteCounter`], as the SlateFS service requires.
+
+use core::cell::Cell;
 
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::object::{
@@ -54,7 +58,8 @@ use clean_slate_native_abi::directory::{
     DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_TABLE_BYTES,
 };
 use clean_slate_native_abi::status::{
-    STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOTDIR,
+    Status, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO, STATUS_ENAMETOOLONG, STATUS_ENOENT,
+    STATUS_ENOTDIR,
 };
 
 use crate::{Error, Syscalls};
@@ -763,6 +768,152 @@ pub struct V2Reply<'r> {
     pub output: &'r [u8],
 }
 
+/// Bytes of output a refused write's completion may carry: the session's latest recorded
+/// sequence, u64 little-endian ([`V2Status::SequenceUsed`]).
+const LATEST_SEQUENCE_BYTES: usize = 8;
+
+/// The numbers of a process's v2 writes (#550), shared by every [`StorageV2`] made with it
+/// ([`StorageV2::with_write_counter`]).
+///
+/// The SlateFS service accepts a write only with its session's last recorded number plus one,
+/// and the kernel gives a process one session, so a process makes one counter and sends every
+/// write through clients that share it. A second counter starts at 1 again: a write on it that
+/// is identical to the recorded one is answered with the old outcome and does not run. Reads,
+/// `COMMIT` and `OPEN_FOLDER` take no number.
+///
+/// **What uses a number.** An answer with a non-zero generation was recorded: the next write
+/// takes the next number. An answer with generation 0 and a request refused before it was
+/// queued ([`Error::WouldBlock`] of a busy queue among them) were not: the next write, whatever
+/// it is, takes the same number. A `SequenceUsed` answer, and an `Invalid` one with the latest
+/// recorded number, did not run; the counter continues after the number they carry, and the
+/// caller sends the write again.
+///
+/// **An unknown outcome.** After an `UnknownOutcome` answer, and after any error once the
+/// request was queued, the write may or may not have been applied and [`Self::is_unsettled`] is
+/// true. Making the identical call again (same operation, target, arguments and bytes, through
+/// the same capability handle, by any sharing client) re-sends it with its own number, and the
+/// answer is its outcome: the recorded one, or that of running once now. Until then every other
+/// write by a sharing client fails with [`Status::Pending`] and is not sent. A re-send that is
+/// refused at submit, fails again, or is answered `UnknownOutcome` or `Corrupt` (the service may
+/// answer that without looking for the record) leaves it unsettled, so a process that can no
+/// longer make the identical call (its handle is gone) sends no further write.
+///
+/// After number `u64::MAX` is used, every write fails with [`Error::Gone`] and is not sent.
+///
+/// Not `Sync`: a native process has one thread.
+#[derive(Debug)]
+pub struct WriteCounter {
+    /// The number of the next write, or of the unsettled one; `None` once all are used.
+    next: Cell<Option<u64>>,
+    /// The write sent with `next` whose outcome is not known.
+    unsettled: Cell<Option<SentWrite>>,
+}
+
+/// What makes a write the one sent before: its capability handle, its header without the
+/// sequence and the slice's place, and a digest of its input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SentWrite {
+    handle: u64,
+    header: V2Header,
+    input: u64,
+}
+
+impl SentWrite {
+    fn new(handle: u64, header: &V2Header, input: &[u8]) -> Self {
+        // FNV-1a, as the service's own request tag, which has the final say on a re-send.
+        let digest = input.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        Self {
+            handle,
+            header: V2Header {
+                sequence: 0,
+                buffer_offset: 0,
+                ..*header
+            },
+            input: digest,
+        }
+    }
+}
+
+impl WriteCounter {
+    /// The counter of a process that has sent no write yet.
+    pub const fn new() -> Self {
+        Self {
+            next: Cell::new(Some(1)),
+            unsettled: Cell::new(None),
+        }
+    }
+
+    /// Whether the last write's outcome is unknown, so that only its re-send is accepted.
+    pub fn is_unsettled(&self) -> bool {
+        self.unsettled.get().is_some()
+    }
+
+    /// The number `write` goes out with, and whether it is a re-send. It is unsettled from here
+    /// until [`Self::not_sent`] or [`Self::answered`] says otherwise.
+    fn begin(&self, write: SentWrite) -> Result<(u64, bool), Error> {
+        let number = self.next.get().ok_or(Error::Gone)?;
+        match self.unsettled.get() {
+            Some(sent) if sent != write => Err(Error::Failed(Status::Pending.raw())),
+            Some(_) => Ok((number, true)),
+            None => {
+                self.unsettled.set(Some(write));
+                Ok((number, false))
+            }
+        }
+    }
+
+    /// The kernel refused to queue the write: nothing is known that was not known before.
+    fn not_sent(&self, resend: bool) {
+        if !resend {
+            self.unsettled.set(None);
+        }
+    }
+
+    /// The service answered the write sent with `number`.
+    fn answered(&self, number: u64, resend: bool, completion: &V2Completion, output: &[u8]) {
+        let latest = <[u8; LATEST_SEQUENCE_BYTES]>::try_from(output)
+            .ok()
+            .map(u64::from_le_bytes);
+        let next = match (completion.status, completion.generation, latest) {
+            // Contradictory with generation 0, except the unknown outcome: nothing is settled.
+            (V2Status::Ok | V2Status::UnknownOutcome | V2Status::SequenceUsed, 0, _) => return,
+            // A service that serves nothing answers this without looking for the record.
+            (V2Status::Corrupt, 0, _) if resend => return,
+            // A gap: the latest recorded number is another one.
+            (V2Status::Invalid, 0, Some(latest)) => latest.checked_add(1),
+            (_, 0, _) => Some(number),
+            (V2Status::SequenceUsed, _, Some(latest)) => latest.max(number).checked_add(1),
+            _ => number.checked_add(1),
+        };
+        self.next.set(next);
+        self.unsettled.set(None);
+    }
+}
+
+impl Default for WriteCounter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Whether the service records `op`'s outcome under its session's write number. `COMMIT` changes
+/// nothing (every write is durable when it completes) and an open makes a capability.
+const fn takes_write_number(op: V2Op) -> bool {
+    match op {
+        V2Op::CreateFile
+        | V2Op::CreateFolder
+        | V2Op::WriteAt
+        | V2Op::Truncate
+        | V2Op::Rename
+        | V2Op::Remove
+        | V2Op::CreateTemporary
+        | V2Op::Link => true,
+        V2Op::Lookup | V2Op::List | V2Op::ReadAt | V2Op::Commit | V2Op::OpenFolder => false,
+    }
+}
+
 /// A client of the v2 storage service protocol (#537, `clean_slate_native_abi::storage_v2`):
 /// requests through the object capability `handle`, each moving its input and answer through
 /// one slice of a shared buffer the process owns (`capacity` bytes from `offset`). It builds
@@ -776,6 +927,8 @@ pub struct StorageV2<'b> {
     offset: usize,
     capacity: usize,
     next_sequence: u64,
+    /// The process's write numbers; `None` counts writes in `next_sequence` with the reads.
+    writes: Option<&'b WriteCounter>,
 }
 
 impl<'b> StorageV2<'b> {
@@ -800,6 +953,28 @@ impl<'b> StorageV2<'b> {
             offset,
             capacity,
             next_sequence: 1,
+            writes: None,
+        })
+    }
+
+    /// [`Self::new`], with writes numbered by the process's `writes` (see [`WriteCounter`]).
+    /// Reads keep this client's own sequence, which the service only echoes. The slice needs
+    /// 8 bytes after the completion, where a refused write's answer has the latest recorded
+    /// number.
+    pub fn with_write_counter(
+        handle: u64,
+        buffer: &'b mut SharedBuffer,
+        offset: usize,
+        capacity: usize,
+        writes: &'b WriteCounter,
+    ) -> Result<Self, Error> {
+        if capacity < V2_COMPLETION_BYTES + LATEST_SEQUENCE_BYTES {
+            return Err(Error::Failed(STATUS_EINVAL));
+        }
+        let client = Self::new(handle, buffer, offset, capacity)?;
+        Ok(Self {
+            writes: Some(writes),
+            ..client
         })
     }
 
@@ -1018,7 +1193,8 @@ impl<'b> StorageV2<'b> {
     /// read's requested length stays in `header`). `EINVAL` for a request the protocol refuses
     /// (nothing is submitted), the kernel's status when it refuses or the request fails before
     /// a completion, and `EIO` for a completion that does not answer this request or does not
-    /// fit the slice.
+    /// fit the slice. A write of a client with a [`WriteCounter`] takes its number from there,
+    /// and is not sent while another write is unsettled.
     pub fn call<S: Syscalls>(
         &mut self,
         sys: &mut S,
@@ -1035,11 +1211,21 @@ impl<'b> StorageV2<'b> {
             .map_err(|_| Error::Failed(STATUS_EINVAL))?;
         check_slice(&header, self.capacity as u64, self.buffer.len() as u64)
             .map_err(|_| Error::Failed(STATUS_EINVAL))?;
-        self.next_sequence = self.next_sequence.wrapping_add(1);
+        let numbered = match self.writes {
+            Some(writes) if takes_write_number(header.op) => {
+                let (number, resend) = writes.begin(SentWrite::new(self.handle, &header, input))?;
+                header.sequence = number;
+                Some((writes, resend))
+            }
+            _ => {
+                self.next_sequence = self.next_sequence.wrapping_add(1);
+                None
+            }
+        };
         let start = self.offset;
         self.buffer.bytes()[start..start + input.len()].copy_from_slice(input);
         let encoded = header.encode();
-        let request_id = sys.call(
+        let submitted = sys.call(
             SYSCALL_NR_CAP_OBJECT,
             [
                 OBJECT_SUBOP_SUBMIT_V2,
@@ -1049,7 +1235,11 @@ impl<'b> StorageV2<'b> {
                 self.buffer.handle(),
                 self.capacity as u64,
             ],
-        )?;
+        );
+        if let (Err(_), Some((writes, resend))) = (submitted, numbered) {
+            writes.not_sent(resend);
+        }
+        let request_id = submitted?;
         let written = sys.call(
             SYSCALL_NR_CAP_OBJECT,
             [
@@ -1071,10 +1261,14 @@ impl<'b> StorageV2<'b> {
         completion
             .check(header.sequence, written as u64, self.capacity as u64)
             .map_err(|_| malformed)?;
+        let output = &slice[V2_COMPLETION_BYTES..];
+        if let Some((writes, resend)) = numbered {
+            writes.answered(header.sequence, resend, &completion, output);
+        }
         Ok(V2Reply {
             status: completion.status,
             generation: completion.generation,
-            output: &slice[V2_COMPLETION_BYTES..],
+            output,
         })
     }
 }
@@ -2062,5 +2256,289 @@ mod tests {
             client.commit(&mut sys, FOLDER).map(|r| r.status),
             Err(Error::Failed(STATUS_ENOSPC))
         );
+    }
+
+    /// A completion with generation `generation`.
+    fn answered(
+        header: &V2Header,
+        status: V2Status,
+        generation: u64,
+        output: &[u8],
+    ) -> std::vec::Vec<u8> {
+        let mut reply = V2Completion {
+            status,
+            sequence: header.sequence,
+            generation,
+            returned: output.len() as u64,
+        }
+        .encode()
+        .to_vec();
+        reply.extend_from_slice(output);
+        reply
+    }
+
+    fn recorded(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+        answered(header, V2Status::Ok, 5, &[])
+    }
+
+    fn unknown(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+        answered(header, V2Status::UnknownOutcome, 0, &[])
+    }
+
+    /// An answer for no request: the client cannot tell what became of its own.
+    fn lost(header: &V2Header, _: &[u8]) -> std::vec::Vec<u8> {
+        let other = V2Header {
+            sequence: header.sequence ^ 1,
+            ..*header
+        };
+        answered(&other, V2Status::Ok, 5, &[])
+    }
+
+    const FILE: V2Target = V2Target {
+        id: (1 << 63) + 9,
+        epoch: 9,
+    };
+    const PENDING: Result<V2Status, Error> = Err(Error::Failed(Status::Pending.raw()));
+
+    fn write(
+        sys: &mut V2Kernel,
+        buffer: &mut SharedBuffer,
+        writes: &WriteCounter,
+        data: &[u8],
+    ) -> Result<V2Status, Error> {
+        StorageV2::with_write_counter(0x48, buffer, 0, 4096, writes)
+            .unwrap()
+            .write_at(sys, FILE, 0, data, u64::MAX)
+            .map(|reply| reply.status)
+    }
+
+    fn sequences(sys: &V2Kernel) -> std::vec::Vec<u64> {
+        sys.seen.iter().map(|(header, _)| header.sequence).collect()
+    }
+
+    /// #550: only what the service records takes a write number; the rest keeps the client's own
+    /// sequence, and two clients share the write numbers but not that one.
+    #[test]
+    fn only_writes_take_a_write_number() {
+        let (mut sys, mut buffer) = v2_kernel(recorded);
+        let writes = WriteCounter::new();
+        let any = u64::MAX;
+        for (handle, first) in [(0x48, 1), (0x49, 9)] {
+            let mut client =
+                StorageV2::with_write_counter(handle, &mut buffer, 0, 4096, &writes).unwrap();
+            client.list(&mut sys, FOLDER, b"", 64, any).unwrap();
+            client.create_file(&mut sys, FOLDER, b"f", any).unwrap();
+            client.lookup(&mut sys, FOLDER, b"f").unwrap();
+            client.create_folder(&mut sys, FOLDER, b"d", any).unwrap();
+            client.read_at(&mut sys, FILE, 0, 10).unwrap();
+            client.write_at(&mut sys, FILE, 0, b"x", any).unwrap();
+            client.commit(&mut sys, FILE).unwrap();
+            client.truncate(&mut sys, FILE, 0, any).unwrap();
+            client.open_folder(&mut sys, FOLDER, Rights::READ).unwrap();
+            client
+                .rename(&mut sys, FOLDER, b"f", FOLDER, b"g", any)
+                .unwrap();
+            client.remove(&mut sys, FOLDER, b"g", any).unwrap();
+            client.create_temporary(&mut sys, FOLDER).unwrap();
+            client.link(&mut sys, FILE, FOLDER.id, b"s", any).unwrap();
+            let sent: std::vec::Vec<(V2Op, u64)> = sys
+                .seen
+                .drain(..)
+                .map(|(header, _)| (header.op, header.sequence))
+                .collect();
+            assert_eq!(
+                sent,
+                [
+                    (V2Op::List, 1),
+                    (V2Op::CreateFile, first),
+                    (V2Op::Lookup, 2),
+                    (V2Op::CreateFolder, first + 1),
+                    (V2Op::ReadAt, 3),
+                    (V2Op::WriteAt, first + 2),
+                    (V2Op::Commit, 4),
+                    (V2Op::Truncate, first + 3),
+                    (V2Op::OpenFolder, 5),
+                    (V2Op::Rename, first + 4),
+                    (V2Op::Remove, first + 5),
+                    (V2Op::CreateTemporary, first + 6),
+                    (V2Op::Link, first + 7),
+                ]
+            );
+        }
+    }
+
+    /// #550: a number is used exactly when the answer has a generation, and a refusal that
+    /// carries the latest recorded number moves the counter after it.
+    #[test]
+    fn an_answer_uses_its_number_only_when_it_was_recorded() {
+        type Answer = fn(&V2Header, &[u8]) -> std::vec::Vec<u8>;
+        // Each answer, and the number of the write after it. The answered write has number 2.
+        let answers: [(Answer, u64); 9] = [
+            (recorded, 3),
+            (|h, _| answered(h, V2Status::Conflict, 6, &[]), 3),
+            (|h, _| answered(h, V2Status::Invalid, 6, &[]), 3),
+            (|h, _| answered(h, V2Status::Invalid, 0, &[]), 2),
+            (|h, _| answered(h, V2Status::NotFound, 0, &[]), 2),
+            (|h, _| answered(h, V2Status::NoSpace, 0, &[]), 2),
+            (|h, _| answered(h, V2Status::Corrupt, 0, &[]), 2),
+            (
+                |h, _| answered(h, V2Status::SequenceUsed, 6, &7u64.to_le_bytes()),
+                8,
+            ),
+            (
+                |h, _| answered(h, V2Status::Invalid, 0, &0u64.to_le_bytes()),
+                1,
+            ),
+        ];
+        for (index, (answer, next)) in answers.into_iter().enumerate() {
+            let (mut sys, mut buffer) = v2_kernel(recorded);
+            let writes = WriteCounter::new();
+            write(&mut sys, &mut buffer, &writes, b"first").unwrap();
+            sys.answer = answer;
+            write(&mut sys, &mut buffer, &writes, b"second").unwrap();
+            assert!(!writes.is_unsettled(), "answer {index}");
+            sys.answer = recorded;
+            write(&mut sys, &mut buffer, &writes, b"third").unwrap();
+            assert_eq!(sequences(&sys), [1, 2, next], "answer {index}");
+        }
+        // Today's service records nothing: every write is number 1.
+        let (mut sys, mut buffer) = v2_kernel(|h, _| answered(h, V2Status::Unsupported, 0, &[]));
+        let writes = WriteCounter::new();
+        for data in [b"a", b"b"] {
+            assert_eq!(
+                write(&mut sys, &mut buffer, &writes, data),
+                Ok(V2Status::Unsupported)
+            );
+        }
+        assert_eq!(sequences(&sys), [1, 1]);
+    }
+
+    /// #550: a write the kernel or the client refuses to send takes no number.
+    #[test]
+    fn a_write_that_was_not_sent_takes_no_number() {
+        use clean_slate_native_abi::status::{STATUS_EACCES, STATUS_EAGAIN};
+        let (mut sys, mut buffer) = v2_kernel(recorded);
+        let writes = WriteCounter::new();
+        write(&mut sys, &mut buffer, &writes, b"first").unwrap();
+        for (status, error) in [
+            (STATUS_EAGAIN, Error::WouldBlock),
+            (STATUS_EACCES, Error::Failed(STATUS_EACCES)),
+        ] {
+            sys.refuse = Some(status);
+            assert_eq!(write(&mut sys, &mut buffer, &writes, b"no"), Err(error));
+            assert!(!writes.is_unsettled());
+        }
+        assert_eq!(
+            write(&mut sys, &mut buffer, &writes, &[0; 4097]),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        assert!(!writes.is_unsettled());
+        write(&mut sys, &mut buffer, &writes, b"second").unwrap();
+        assert_eq!(sequences(&sys), [1, 2]);
+    }
+
+    /// #550: after an unknown outcome only the identical write goes out, with its own number,
+    /// until an answer settles it.
+    #[test]
+    fn an_unsettled_write_lets_only_its_own_resend_out() {
+        use clean_slate_native_abi::status::STATUS_EAGAIN;
+        for (first, result) in [
+            (
+                unknown as fn(&V2Header, &[u8]) -> std::vec::Vec<u8>,
+                Ok(V2Status::UnknownOutcome),
+            ),
+            (lost, Err(Error::Failed(STATUS_EIO))),
+        ] {
+            let (mut sys, mut buffer) = v2_kernel(first);
+            let writes = WriteCounter::new();
+            assert_eq!(write(&mut sys, &mut buffer, &writes, b"data"), result);
+            assert!(writes.is_unsettled());
+            sys.answer = recorded;
+
+            // Other bytes, another operation, another target and another capability all wait.
+            assert_eq!(write(&mut sys, &mut buffer, &writes, b"Data"), PENDING);
+            let mut other =
+                StorageV2::with_write_counter(0x49, &mut buffer, 0, 4096, &writes).unwrap();
+            assert_eq!(
+                other
+                    .write_at(&mut sys, FILE, 0, b"data", u64::MAX)
+                    .map(|reply| reply.status),
+                PENDING
+            );
+            let mut same =
+                StorageV2::with_write_counter(0x48, &mut buffer, 4096, 4096, &writes).unwrap();
+            assert_eq!(
+                same.write_at(&mut sys, FOLDER, 0, b"data", u64::MAX)
+                    .map(|reply| reply.status),
+                PENDING
+            );
+            assert_eq!(
+                same.remove(&mut sys, FOLDER, b"data", u64::MAX)
+                    .map(|reply| reply.status),
+                PENDING
+            );
+            assert_eq!(sys.seen.len(), 1, "nothing was submitted");
+            // Reads do not wait.
+            same.read_at(&mut sys, FILE, 0, 4).unwrap();
+            sys.seen.truncate(1);
+
+            // A re-send that settles nothing leaves it so.
+            sys.refuse = Some(STATUS_EAGAIN);
+            assert_eq!(
+                write(&mut sys, &mut buffer, &writes, b"data"),
+                Err(Error::WouldBlock)
+            );
+            assert!(writes.is_unsettled());
+            for answer in [
+                unknown as fn(&V2Header, &[u8]) -> std::vec::Vec<u8>,
+                lost,
+                |h, _| answered(h, V2Status::Corrupt, 0, &[]),
+            ] {
+                sys.answer = answer;
+                let _ = write(&mut sys, &mut buffer, &writes, b"data");
+                assert!(writes.is_unsettled());
+                assert_eq!(write(&mut sys, &mut buffer, &writes, b"next"), PENDING);
+            }
+
+            // Another client on the same capability, with its own slice, may settle it.
+            sys.answer = recorded;
+            let mut same =
+                StorageV2::with_write_counter(0x48, &mut buffer, 4096, 4096, &writes).unwrap();
+            same.write_at(&mut sys, FILE, 0, b"data", u64::MAX).unwrap();
+            assert!(!writes.is_unsettled());
+            write(&mut sys, &mut buffer, &writes, b"next").unwrap();
+            assert_eq!(sequences(&sys), [1, 1, 1, 1, 1, 2]);
+        }
+    }
+
+    /// #550: the numbers end at `u64::MAX`; they never start again.
+    #[test]
+    fn write_numbers_never_wrap() {
+        let (mut sys, mut buffer) =
+            v2_kernel(|h, _| answered(h, V2Status::SequenceUsed, 6, &(u64::MAX - 1).to_le_bytes()));
+        let writes = WriteCounter::new();
+        write(&mut sys, &mut buffer, &writes, b"a").unwrap();
+        sys.answer = unknown;
+        write(&mut sys, &mut buffer, &writes, b"last").unwrap();
+        sys.answer = recorded;
+        write(&mut sys, &mut buffer, &writes, b"last").unwrap();
+        assert_eq!(sequences(&sys), [1, u64::MAX, u64::MAX]);
+        assert_eq!(
+            write(&mut sys, &mut buffer, &writes, b"b"),
+            Err(Error::Gone)
+        );
+        assert_eq!(sys.seen.len(), 3, "nothing was submitted");
+        assert!(!writes.is_unsettled());
+    }
+
+    /// #550: a slice with no room for the latest recorded number is refused with a counter only.
+    #[test]
+    fn a_counted_client_needs_room_for_the_latest_number() {
+        let (_sys, mut buffer) = v2_kernel(recorded);
+        let writes = WriteCounter::new();
+        assert!(StorageV2::new(0x48, &mut buffer, 0, 39).is_ok());
+        assert!(StorageV2::with_write_counter(0x48, &mut buffer, 0, 39, &writes).is_err());
+        assert!(StorageV2::with_write_counter(0x48, &mut buffer, 0, 40, &writes).is_ok());
+        assert!(StorageV2::with_write_counter(0x48, &mut buffer, 8160, 40, &writes).is_err());
     }
 }
