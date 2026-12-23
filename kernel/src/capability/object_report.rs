@@ -12,11 +12,19 @@
 //! ordinary report takes one of [`REPORT_BURST`] tokens; one comes back every
 //! [`REPORT_REFILL_NS`]. Restarting the service does not refill them. With none left the report
 //! is dropped and counted: the first dropped report says so at once, and the count is printed
-//! before the next report that is printed, or when the instance exits. The heap's figures
-//! ([`exempt_bit`]) take no token the first time an instance sends each, so they are never lost
-//! to a flood before them; sent again, they are ordinary reports. A printed report brings at most
-//! two lines with it (that reports are being dropped, and their count), so the console gets at
-//! most three lines a token, twelve an instance for its figures, and two at its exit.
+//! before the next report that is printed, or when the instance exits.
+//!
+//! Ten codes ([`exempt_bit`]) take no token the first time an instance sends each, so a flood
+//! before them, of this instance or an earlier one, cannot hide them: the six that say why
+//! nothing is served, and the heap's four figures. Sent again they are ordinary reports, also
+//! with another reason: it is printed or counted as the tokens allow, and the line with the
+//! first reason stands. The service sends each of the six at most once in its life. The
+//! exemption belongs to the first holder that uses it until that holder exits, so holders taking
+//! turns cannot renew it.
+//!
+//! A printed report brings at most two lines with it (that reports are being dropped, and their
+//! count), so the console gets at most three lines a token, thirty an instance for the ten codes,
+//! and two at its exit.
 
 use clean_slate_native_abi::storage_report::{
     StorageErrorCode, StorageReportCode, STORAGE_FEATURE_ENCRYPTED,
@@ -30,14 +38,32 @@ const REPORT_BURST: u32 = 16;
 /// One more report may be printed each second.
 const REPORT_REFILL_NS: u64 = 1_000_000_000;
 
-/// The figure's bit in [`ReportLimit::exempt`]; `None` for a code the rate limit covers.
+/// The code's bit in [`ReportLimit::exempt`]; `None` for a code always under the rate limit.
+/// Exhaustive: a new code does not compile until it is said which it is.
 const fn exempt_bit(code: Option<StorageReportCode>) -> Option<u32> {
     match code {
         Some(StorageReportCode::HeapAllocations) => Some(1),
         Some(StorageReportCode::HeapInUse) => Some(1 << 1),
         Some(StorageReportCode::HeapPeak) => Some(1 << 2),
         Some(StorageReportCode::HeapHighWater) => Some(1 << 3),
-        _ => None,
+        // Why nothing is served: at the start, after a reopen, or once cleanup failed closed.
+        Some(StorageReportCode::MountRefused) => Some(1 << 4),
+        Some(StorageReportCode::BootRefused) => Some(1 << 5),
+        Some(StorageReportCode::MissingFeatures) => Some(1 << 6),
+        Some(StorageReportCode::UnservableFeatures) => Some(1 << 7),
+        Some(StorageReportCode::OpenFailed) => Some(1 << 8),
+        Some(StorageReportCode::CleanupFailedClosed) => Some(1 << 9),
+        Some(
+            StorageReportCode::OutcomeBacklog
+            | StorageReportCode::BelowSessionEndReserve
+            | StorageReportCode::SmallVolume
+            | StorageReportCode::Serving
+            | StorageReportCode::DegradedRedundancy
+            | StorageReportCode::HousekeepingSuspended
+            | StorageReportCode::Reopened
+            | StorageReportCode::NoticesDropped,
+        )
+        | None => None,
     }
 }
 
@@ -56,8 +82,8 @@ struct ReportLimit {
     /// When the last token came back; `None` until a time is known.
     refilled_at: Option<u64>,
     dropped: u64,
-    /// The instance whose figures were printed past the limit, and which. Held until it exits,
-    /// so no other holder is exempt meanwhile and none can clear it by taking turns.
+    /// The instance whose reports were printed past the limit, and which codes. Held until it
+    /// exits, so no other holder is exempt meanwhile and none can clear it by taking turns.
     exempt: Option<(HolderId, u32)>,
 }
 
@@ -107,7 +133,7 @@ impl ReportLimit {
         self.refilled_at = Some(since.saturating_add(back.saturating_mul(REPORT_REFILL_NS)));
     }
 
-    /// Whether `code` is a figure `holder` has not sent before.
+    /// Whether `code` passes the limit: an exempt one that `holder` has not sent before.
     fn take_exemption(&mut self, holder: HolderId, code: Option<StorageReportCode>) -> bool {
         let Some(bit) = exempt_bit(code) else {
             return false;
@@ -120,7 +146,7 @@ impl ReportLimit {
         exempt
     }
 
-    /// `holder` is gone: the next instance has its own figures. Returns the reports dropped and
+    /// `holder` is gone: the next instance has its own exemption. Returns the reports dropped and
     /// not yet said, if `holder` is the storage service.
     fn holder_exit(&mut self, holder: HolderId, is_service: bool) -> u64 {
         if self.exempt.is_some_and(|(owner, _)| owner == holder) {
@@ -143,13 +169,14 @@ fn report_limit() -> &'static mut ReportLimit {
 /// `OBJECT_SUBOP_SERVICE_REPORT`: `rsi` = service role handle, `rdx` = the code, `r10` and
 /// `r8` = its values.
 pub(super) fn handle_service_report(frame: &mut SyscallContext) {
-    let holder = match current_holder() {
-        Ok(holder) => holder,
-        Err(_) => {
-            frame.rax = SYSCALL_EACCES;
-            return;
-        }
-    };
+    match current_holder() {
+        Ok(holder) => report_from(holder, frame),
+        Err(_) => frame.rax = SYSCALL_EACCES,
+    }
+}
+
+/// The call in `frame`, made by `holder` now.
+fn report_from(holder: HolderId, frame: &mut SyscallContext) {
     let now = tsc_hz().map(|_| monotonic_ns());
     frame.rax = service_report(holder, frame.rsi, frame.rdx, [frame.r10, frame.r8], now);
 }
@@ -423,12 +450,10 @@ mod tests {
         assert_eq!(report_limit().exempt, None);
     }
 
-    /// The sub-operation reaches its handler (a caller that is no process is refused there, not
-    /// answered `ENOSYS`).
-    #[test]
-    fn the_subop_reaches_its_handler() {
-        let args = StorageReport::new(StorageReportCode::Reopened, 0, 0).syscall_args(1);
-        let mut frame = SyscallContext {
+    /// The frame of the call the service makes for `report` under `role`.
+    fn frame(report: StorageReport, role: u64) -> SyscallContext {
+        let args = report.syscall_args(role);
+        SyscallContext {
             rax: SYSCALL_NR_CAP_OBJECT,
             rdx: args[2],
             rbx: 0,
@@ -445,10 +470,60 @@ mod tests {
             user_rip: 0x40_1002,
             user_rflags: 0x202,
             user_rsp: 0x7fff_0000,
-        };
+        }
+    }
+
+    /// The sub-operation reaches its handler (a caller that is no process is refused there, not
+    /// answered `ENOSYS`).
+    #[test]
+    fn the_subop_reaches_its_handler() {
+        let mut frame = frame(StorageReport::new(StorageReportCode::Reopened, 0, 0), 1);
         assert_eq!(frame.rdi, OBJECT_SUBOP_SERVICE_REPORT);
         handle_syscall(&mut frame);
         assert_eq!(frame.rax, SYSCALL_EACCES);
+    }
+
+    /// The handler takes the time from the calibrated clock: no token comes back before it is
+    /// calibrated or while it stands, and one does for each second it goes on.
+    #[test]
+    fn the_handler_gives_tokens_back_by_the_calibrated_clock() {
+        // So fast that the time the test itself takes is under a millisecond a second. The steps
+        // below end half a second past a whole one, so that time decides nothing.
+        const HZ: u64 = 10_000_000_000_000;
+        let service = role(SERVICE);
+        let report = StorageReport::new(StorageReportCode::BelowSessionEndReserve, 10, 90);
+        let printed = || {
+            (0..100)
+                .filter(|_| {
+                    let mut frame = frame(report, service);
+                    report_from(SERVICE, &mut frame);
+                    assert!([0, STATUS_EAGAIN].contains(&frame.rax));
+                    frame.rax == 0
+                })
+                .count()
+        };
+        let clock_reads = |ms: u64| {
+            let tsc = crate::time::calibration::read_tsc();
+            crate::time::set_test_monotonic_tsc(HZ, tsc.wrapping_sub(ms * (HZ / 1000)));
+        };
+        crate::time::set_test_monotonic_tsc(0, 0);
+        capture_test_log();
+        assert_eq!(printed(), REPORT_BURST as usize);
+        assert!(
+            take_test_log().starts_with(
+                "[STOR] service report 7: WARNING: the volume is too full, 10 pages available of \
+                 90 needed"
+            ),
+            "the values are the call's"
+        );
+        assert_eq!(printed(), 0, "not calibrated");
+        clock_reads(100_000);
+        assert_eq!(printed(), 0, "the clock starts");
+        clock_reads(103_500);
+        assert_eq!(printed(), 3);
+        clock_reads(1_000_500);
+        assert_eq!(printed(), REPORT_BURST as usize);
+        crate::time::set_test_monotonic_tsc(0, 0);
     }
 
     #[test]
@@ -591,6 +666,112 @@ mod tests {
         assert_eq!(limit.tokens, REPORT_BURST - 1);
     }
 
+    /// The codes that say why nothing is served.
+    const TERMINAL: [StorageReportCode; 6] = [
+        StorageReportCode::MountRefused,
+        StorageReportCode::BootRefused,
+        StorageReportCode::MissingFeatures,
+        StorageReportCode::UnservableFeatures,
+        StorageReportCode::OpenFailed,
+        StorageReportCode::CleanupFailedClosed,
+    ];
+
+    /// The exempt codes are the ten, each with a bit of its own, and no text that says requests
+    /// are not served belongs to another code.
+    #[test]
+    fn the_exempt_codes_are_the_figures_and_every_reason_nothing_is_served() {
+        let mut bits = 0;
+        for code in StorageReportCode::ALL {
+            let expected = FIGURES.contains(code) || TERMINAL.contains(code);
+            let bit = exempt_bit(Some(*code));
+            assert_eq!(bit.is_some(), expected, "{code:?}");
+            assert_eq!(bits & bit.unwrap_or(0), 0, "{code:?}");
+            bits |= bit.unwrap_or(0);
+            let text = text(*code, 1, 0);
+            let refuses = text.contains("nothing is served") || text.contains("request is refused");
+            assert_eq!(refuses, TERMINAL.contains(code), "{code:?}: {text}");
+        }
+        assert_eq!(bits.count_ones(), 10);
+        assert_eq!(exempt_bit(None), None);
+    }
+
+    /// #550 review: a disk that fails under a writing client reopens the volume often enough to
+    /// use up the tokens; the reopen that is refused is still printed, with its reason, once.
+    #[test]
+    fn a_refusal_after_a_flood_is_printed_once_with_its_reason() {
+        let service = role(SERVICE);
+        let refused = |reason: StorageErrorCode| {
+            let code = StorageReportCode::MountRefused.as_u64();
+            service_report(SERVICE, service, code, [reason.as_u64(), 0], Some(SECOND))
+        };
+        capture_test_log();
+        for _ in 0..REPORT_BURST + 4 {
+            send(SERVICE, service, StorageReportCode::Reopened, Some(SECOND));
+        }
+        take_test_log();
+        assert_eq!(refused(StorageErrorCode::LatestStateNotEstablished), 0);
+        assert_eq!(
+            take_test_log(),
+            "[STOR] service reports dropped: 4\n\
+             [STOR] service report 1: SlateFS volume refused, \
+             reason=volume:LatestStateNotEstablished detail=0x0; nothing is served and no older \
+             state is mounted\n"
+        );
+        // Again, with the same reason or another: an ordinary report, dropped and counted.
+        for _ in 0..500 {
+            assert_eq!(
+                refused(StorageErrorCode::LatestStateNotEstablished),
+                STATUS_EAGAIN
+            );
+            assert_eq!(refused(StorageErrorCode::DeviceFault), STATUS_EAGAIN);
+        }
+        assert_eq!(
+            take_test_log(),
+            "[STOR] service reports come too fast: dropping and counting them\n"
+        );
+        // With a token, a second reason is printed too.
+        let code = StorageReportCode::MountRefused.as_u64();
+        let fault = StorageErrorCode::DeviceFault.as_u64();
+        let later = Some(2 * SECOND);
+        assert_eq!(service_report(SERVICE, service, code, [fault, 0], later), 0);
+        let log = take_test_log();
+        assert!(
+            log.starts_with("[STOR] service reports dropped: 1000\n"),
+            "{log}"
+        );
+        assert!(log.contains("reason=disk:DeviceFault"), "{log}");
+    }
+
+    /// Every terminal code passes the limit once an instance, a restarted instance's too, and
+    /// however an instance orders and repeats its reports its lines are bounded.
+    #[test]
+    fn each_reason_nothing_is_served_passes_the_limit_once_an_instance() {
+        let mut limit = ReportLimit::new();
+        while limit.tokens > 0 {
+            limit.decide(CLIENT, None, None);
+        }
+        for holder in [SERVICE, RESTARTED] {
+            let mut printed = std::vec::Vec::new();
+            let mut lines = 0;
+            for _ in 0..50 {
+                for code in StorageReportCode::ALL {
+                    match limit.decide(holder, Some(*code), None) {
+                        Decision::Print { dropped } => {
+                            printed.push(*code);
+                            lines += 1 + u32::from(dropped > 0);
+                        }
+                        Decision::Drop { first } => lines += u32::from(first),
+                    }
+                }
+            }
+            assert!(printed.starts_with(&TERMINAL[..5]), "{printed:?}");
+            assert!(printed.contains(&StorageReportCode::CleanupFailedClosed));
+            assert_eq!(printed.len(), TERMINAL.len() + FIGURES.len());
+            assert!(lines <= 30, "{lines}");
+            assert!(limit.holder_exit(holder, true) > 0);
+        }
+    }
+
     /// The exemption is one instance's until it exits; the tokens are the boot's.
     #[test]
     fn a_restarted_instance_has_its_own_figures_but_no_new_burst() {
@@ -603,13 +784,32 @@ mod tests {
             limit.decide(SERVICE, peak, None),
             Decision::Print { dropped: 0 }
         );
-        // Another holder is not exempt while the first lives, and does not clear its use.
+        // Another holder is not exempt while the first lives, not even for codes the first has
+        // not sent, and neither clears its use nor takes them from it.
+        let in_use = Some(StorageReportCode::HeapInUse);
+        let refused = Some(StorageReportCode::MountRefused);
         assert_eq!(
-            limit.decide(RESTARTED, peak, None),
+            limit.decide(RESTARTED, in_use, None),
             Decision::Drop { first: true }
         );
         assert_eq!(
+            limit.decide(RESTARTED, refused, None),
+            Decision::Drop { first: false }
+        );
+        assert_eq!(
+            limit.decide(SERVICE, in_use, None),
+            Decision::Print { dropped: 2 }
+        );
+        assert_eq!(
+            limit.decide(SERVICE, refused, None),
+            Decision::Print { dropped: 0 }
+        );
+        assert_eq!(
             limit.decide(SERVICE, peak, None),
+            Decision::Drop { first: true }
+        );
+        assert_eq!(
+            limit.decide(RESTARTED, peak, None),
             Decision::Drop { first: false }
         );
         // A client's exit changes nothing.
@@ -675,6 +875,61 @@ mod tests {
             text(StorageReportCode::NoticesDropped, 13, 5),
             "5 repeats of report 13 dropped by the service"
         );
+    }
+
+    /// Which value is printed where, for every text with two.
+    #[test]
+    fn each_value_is_printed_in_its_place() {
+        use StorageReportCode as Code;
+        for (code, first, second, expected) in [
+            (
+                Code::MountRefused,
+                StorageErrorCode::UnsupportedVersion.as_u64(),
+                9,
+                "SlateFS volume refused, reason=damaged:UnsupportedVersion detail=0x9; nothing \
+                 is served and no older state is mounted",
+            ),
+            (
+                Code::BootRefused,
+                5,
+                7,
+                "SlateFS volume not opened, this boot's epoch is 5 but the volume's is 7; \
+                 nothing is served",
+            ),
+            (
+                Code::BelowSessionEndReserve,
+                10,
+                90,
+                "WARNING: the volume is too full, 10 pages available of 90 needed to end \
+                 sessions reliably; delete files to free space",
+            ),
+            (
+                Code::Serving,
+                6,
+                1,
+                "SlateFS volume serving, boot epoch=6 resumed=1",
+            ),
+            (
+                Code::NoticesDropped,
+                13,
+                5,
+                "5 repeats of report 13 dropped by the service",
+            ),
+        ] {
+            assert_eq!(text(code, first, second), expected, "{code:?}");
+        }
+        // The other texts have no second value.
+        for code in Code::ALL {
+            let two = matches!(
+                code,
+                Code::MountRefused
+                    | Code::BootRefused
+                    | Code::BelowSessionEndReserve
+                    | Code::Serving
+                    | Code::NoticesDropped
+            );
+            assert_eq!(text(*code, 3, 11) != text(*code, 3, 12), two, "{code:?}");
+        }
     }
 
     #[test]

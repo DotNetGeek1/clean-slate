@@ -11,10 +11,11 @@
 /// The storage service reports something the person must be told. `rsi` = service role handle,
 /// `rdx` = the code ([`StorageReportCode`]), `r10` and `r8` = its two values (0 where a code has
 /// none). The kernel prints one `[STOR] service report` line and returns 0; a code it does not
-/// know is printed too, with its number. `EAGAIN` when the line was over the rate limit: it is
-/// not printed but counted, and the kernel prints the count, so the service does not send it
-/// again. `EACCES` (or another capability status) without the role. The role check is audited
-/// as every role use is; the report itself goes to the console only.
+/// know is printed too, with its number. The codes that say why nothing is served and the heap's
+/// figures pass the rate limit the first time an instance sends each. `EAGAIN` when the line was
+/// over the limit: it is not printed but counted, and the kernel prints the count, so the service
+/// does not send it again. `EACCES` (or another capability status) without the role. The role check
+/// is audited as every role use is; the report itself goes to the console only.
 pub const OBJECT_SUBOP_SERVICE_REPORT: u64 = 19;
 
 /// Bit 0 of the feature bits of [`StorageReportCode::UnservableFeatures`]: encrypted extents.
