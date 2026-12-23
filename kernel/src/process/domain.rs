@@ -20,6 +20,7 @@ use crate::ipc::endpoint_table_mut;
 use crate::ipc::IpcProcessResources;
 use crate::mm::address_space::activate_address_space_root;
 use crate::mm::address_space::destroy_process_address_space;
+use crate::mm::address_space::ProcessAddressSpace;
 use crate::mm::frame_allocator::PageAllocator;
 use crate::mm::paging::current_root_frame_address;
 use crate::sched::dispatch::prepare_current_scheduler_thread_dispatch;
@@ -535,6 +536,15 @@ fn release_address_space(
     }
     if current_root_frame_address() == ctx.address_space_root {
         return Err("teardown would free the active address-space root");
+    }
+    // Every way a registered process ends comes through here. A clean stop's own exit line has
+    // taken the reading already.
+    if let Some(stack) = process_record
+        .resource_domain
+        .address_space_mut()
+        .and_then(ProcessAddressSpace::take_stack_use)
+    {
+        crate::service::storage_refusal::log_ended_service_stack(ctx.process_id, stack);
     }
     let destroyed = match process_record.resource_domain.take_address_space() {
         Some(address_space) => destroy_process_address_space(&address_space, ctx.allocator),

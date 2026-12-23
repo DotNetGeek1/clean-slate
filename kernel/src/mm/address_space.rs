@@ -24,6 +24,7 @@ use crate::mm::paging::offset_page_table_for_root;
 use crate::mm::paging::page_table_mut;
 use crate::mm::paging::page_table_ref;
 use crate::mm::paging::zero_page;
+use crate::mm::phys_to_virt;
 use crate::mm::user_mapping::unmap_userspace_page;
 use crate::mm::PAGE_SIZE;
 use core::sync::atomic::AtomicU64;
@@ -90,6 +91,40 @@ impl OwnedUserMapping {
 pub(crate) struct AddressSpaceResourceCounts {
     pub(crate) user_pages: usize,
     pub(crate) page_table_frames: usize,
+}
+
+/// A user stack whose use the kernel reports when its process ends, with an unmapped guard page
+/// below `base`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GuardedStack {
+    base: u64,
+    pages: u64,
+}
+
+/// How deep a user stack was used: the distance from its top to its lowest non-zero word. A
+/// lower bound: use deeper than `at_least` that left only zeroes does not show.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StackUse {
+    pub(crate) at_least: u64,
+    pub(crate) bytes: u64,
+}
+
+impl core::fmt::Display for StackUse {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "stack>={}/{}", self.at_least, self.bytes)
+    }
+}
+
+/// Byte offset of the lowest non-zero word of the page at `frame_address`, read through the
+/// kernel's own mapping of it.
+///
+/// # Safety
+/// `frame_address` must be the page-aligned address of allocated memory nothing is writing.
+unsafe fn lowest_nonzero_word(frame_address: u64) -> Option<u64> {
+    let words = phys_to_virt(frame_address) as *const u64;
+    (0..PAGE_SIZE / 8)
+        .find(|&word| unsafe { words.add(word as usize).read_volatile() } != 0)
+        .map(|word| word * 8)
 }
 
 type SmallUserMappingTable = [OwnedUserMapping; SMALL_ADDRESS_SPACE_USER_MAPPINGS];
@@ -251,6 +286,7 @@ pub(crate) struct ProcessAddressSpace {
     page_table_frame_count: usize,
     user_mappings: UserMappingTableSlot,
     user_mapping_count: usize,
+    guarded_stack: Option<GuardedStack>,
 }
 
 #[allow(dead_code)]
@@ -269,6 +305,7 @@ impl ProcessAddressSpace {
             page_table_frame_count: 0,
             user_mappings: UserMappingTableSlot::claim()?,
             user_mapping_count: 0,
+            guarded_stack: None,
         };
         address_space.record_page_table_frame(root_frame)?;
         Ok(address_space)
@@ -336,6 +373,41 @@ impl ProcessAddressSpace {
             return None;
         }
         Some(self.user_mappings.table()[index])
+    }
+
+    /// Records the `pages`-page user stack at `base`: from here on [`map_process_page`] refuses
+    /// the page below it, and its use is reported when the process ends.
+    pub(crate) fn guard_user_stack(&mut self, base: u64, pages: u64) {
+        self.guarded_stack = Some(GuardedStack { base, pages });
+    }
+
+    /// Whether `[start, end)` touches the guard page of the recorded stack.
+    fn overlaps_stack_guard(&self, start: u64, end: u64) -> bool {
+        self.guarded_stack
+            .is_some_and(|stack| start < stack.base && end > stack.base - PAGE_SIZE)
+    }
+
+    /// How deep the recorded stack was used, given once: it takes the record with it, so only an
+    /// ending process, which no longer runs, is read. Reads only the frames this address space
+    /// tracks as that stack's pages, through the kernel's mapping of them, so it needs neither
+    /// the process's root to be active nor any user address to be valid.
+    pub(crate) fn take_stack_use(&mut self) -> Option<StackUse> {
+        let stack = self.guarded_stack.take()?;
+        let bytes = stack.pages * PAGE_SIZE;
+        let top = stack.base + bytes;
+        let lowest = self
+            .user_mappings()
+            .iter()
+            .filter(|mapping| (stack.base..top).contains(&mapping.virtual_address))
+            .filter_map(|mapping| {
+                unsafe { lowest_nonzero_word(mapping.frame_address) }
+                    .map(|offset| mapping.virtual_address + offset)
+            })
+            .min();
+        Some(StackUse {
+            at_least: lowest.map_or(0, |address| top - address),
+            bytes,
+        })
     }
 
     fn user_mappings(&self) -> &[OwnedUserMapping] {
@@ -612,6 +684,9 @@ pub(crate) fn map_process_page(
     if crate::mm::shared_buffer::overlaps_shared_window(virtual_address, page_end) {
         return Err("user mapping overlaps the shared-buffer window");
     }
+    if address_space.overlaps_stack_guard(virtual_address, page_end) {
+        return Err("user mapping would fill a stack guard page");
+    }
     if pd_entry_points_at_shared_carve_out_pt(address_space.root_frame, virtual_address) {
         return Err("user mapping targets shared carve-out page table");
     }
@@ -876,6 +951,106 @@ mod tests {
             space.user_mapping_capacity(),
             MAX_ADDRESS_SPACE_USER_MAPPINGS
         );
+    }
+
+    #[repr(align(4096))]
+    struct TestPage([u64; PAGE_SIZE as usize / 8]);
+
+    /// The stack reading on a synthetic stack of three pages whose neighbours are not zero: the
+    /// lowest non-zero word counts, wherever it is, and nothing outside the stack does.
+    #[test]
+    fn the_stack_reading_is_the_lowest_nonzero_word_of_the_stack_pages_only() {
+        const BASE: u64 = 0x10_2000;
+        const PAGES: u64 = 3;
+        const BYTES: u64 = PAGES * PAGE_SIZE;
+        // (page, word) pairs written, and the depth they read as.
+        type Case = (&'static [(usize, usize)], u64);
+        const CASES: [Case; 6] = [
+            (&[], 0),
+            (&[(2, 511)], 8),
+            (&[(2, 0)], PAGE_SIZE),
+            (&[(1, 1), (2, 5)], 2 * PAGE_SIZE - 8),
+            (&[(0, 511), (1, 0), (2, 0)], 2 * PAGE_SIZE + 8),
+            (&[(0, 0)], BYTES),
+        ];
+        let _pool = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (written, at_least) in CASES {
+            let below = std::boxed::Box::new(TestPage([!0; 512]));
+            let above = std::boxed::Box::new(TestPage([!0; 512]));
+            let mut stack: std::vec::Vec<_> = (0..PAGES)
+                .map(|_| std::boxed::Box::new(TestPage([0; 512])))
+                .collect();
+            for &(page, word) in written {
+                stack[page].0[word] = 1;
+            }
+            let frame = |page: &TestPage| core::ptr::from_ref(page) as u64;
+            let mut space = ProcessAddressSpace::new(0x1000).expect("space");
+            space.guard_user_stack(BASE, PAGES);
+            // Newest first, as the order of the tracked mappings must not matter.
+            space
+                .record_user_mapping(BASE + BYTES, frame(&above))
+                .expect("above");
+            for page in (0..PAGES).rev() {
+                space
+                    .record_user_mapping(BASE + page * PAGE_SIZE, frame(&stack[page as usize]))
+                    .expect("stack page");
+            }
+            space
+                .record_user_mapping(BASE - 2 * PAGE_SIZE, frame(&below))
+                .expect("below");
+            assert_eq!(
+                space.take_stack_use(),
+                Some(StackUse {
+                    at_least,
+                    bytes: BYTES
+                }),
+                "{written:?}"
+            );
+            assert_eq!(space.take_stack_use(), None, "reported once");
+        }
+        assert_eq!(
+            std::format!(
+                "{}",
+                StackUse {
+                    at_least: 32_632,
+                    bytes: 65_536
+                }
+            ),
+            "stack>=32632/65536"
+        );
+    }
+
+    /// Nothing can be mapped in the page below a recorded stack; its neighbours are free.
+    #[test]
+    fn the_page_below_a_guarded_stack_cannot_be_mapped() {
+        use crate::boot::uefi::normalize_memory_map_boxed;
+        use uefi::mem::memory_map::{MemoryAttribute, MemoryDescriptor, MemoryType};
+        const BASE: u64 = 0x0000_4000_0010_2000;
+        let descriptors = [MemoryDescriptor {
+            ty: MemoryType::CONVENTIONAL,
+            phys_start: 0x10_0000,
+            virt_start: 0,
+            page_count: 1,
+            att: MemoryAttribute::empty(),
+        }];
+        let map = normalize_memory_map_boxed(descriptors.iter(), &[]).expect("normalize map");
+        let mut allocator = PageAllocator::new(&map).expect("allocator");
+        let _pool = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut space = ProcessAddressSpace::new(0x1000).expect("space");
+        space.guard_user_stack(BASE, 16);
+        assert_eq!(
+            map_process_page(
+                &mut space,
+                BASE - PAGE_SIZE,
+                0x20_0000,
+                PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE,
+                &mut allocator,
+            ),
+            Err("user mapping would fill a stack guard page")
+        );
+        assert_eq!(space.user_mapping_count(), 0);
+        assert!(!space.overlaps_stack_guard(BASE - 2 * PAGE_SIZE, BASE - PAGE_SIZE));
+        assert!(!space.overlaps_stack_guard(BASE, BASE + PAGE_SIZE));
     }
 
     #[test]

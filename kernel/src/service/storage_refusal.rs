@@ -1,13 +1,19 @@
 //! The storage service has no console, so when it refuses a data disk it records the reason in
 //! its bootstrap page and exits; the kernel prints that reason while the exiting service's
 //! address space is still active. The line is the service's own claim about the disk.
+//!
+//! How much of its stack an instance used is the kernel's own reading, a lower bound
+//! ([`StackUse`]): on the exit line of a clean stop, and on a line of its own when the instance
+//! ends any other way (a fault, a kill, a refused disk, a self-test phase's trap).
 
 use clean_slate_service_fixtures::{
     DiskRefusal, StorageServiceBootstrap, STORAGE_SERVICE_BOOTSTRAP_ADDRESS, STORAGE_SERVICE_ID,
 };
 
 use crate::diagnostics::log::kernel_log_fmt;
+use crate::mm::address_space::StackUse;
 use crate::mm::user_access::read_user;
+use crate::process::process_registry_mut;
 use crate::service::control::with_service_lifecycle_controller;
 
 /// Logs the refusal recorded in `report`, if any.
@@ -50,19 +56,41 @@ pub(crate) fn log_storage_service_exit(pid: u64) {
     if with_service_lifecycle_controller(|controller| controller.live_pid(STORAGE_SERVICE_ID))
         == Some(pid)
     {
-        log_exiting_service_refusal();
+        log_exiting_service_refusal(pid);
     }
 }
 
-/// Logs the refusal recorded by the current process, which must be the exiting storage service.
-fn log_exiting_service_refusal() {
+/// Logs the stack use of the storage service instance `pid`, called by its teardown when no exit
+/// line has reported it.
+pub(crate) fn log_ended_service_stack(pid: u64, stack: StackUse) {
+    kernel_log_fmt(format_args!(
+        "[STOR] storage service ended pid={pid} {stack}\n"
+    ));
+}
+
+/// The stack use of the exiting instance `pid`, taken so its teardown does not report it again.
+fn take_stack_use(pid: u64) -> StackUse {
+    unsafe { process_registry_mut() }
+        .get_mut(pid)
+        .and_then(|process| process.resource_domain.address_space_mut())
+        .and_then(|address_space| address_space.take_stack_use())
+        .unwrap_or_default()
+}
+
+/// Logs the refusal recorded by `pid`, which must be the current process and the exiting storage
+/// service.
+fn log_exiting_service_refusal(pid: u64) {
     match read_user::<StorageServiceBootstrap>(STORAGE_SERVICE_BOOTSTRAP_ADDRESS) {
         Ok(report) => {
             log_refusal(&report);
             if report.refusal == 0 {
                 kernel_log_fmt(format_args!(
-                    "[STOR] storage service exited result={} aux={:#x} heap={:#x}+{:#x}\n",
-                    report.result_code, report.aux_status, report.heap_address, report.heap_bytes
+                    "[STOR] storage service exited result={} aux={:#x} heap={:#x}+{:#x} {}\n",
+                    report.result_code,
+                    report.aux_status,
+                    report.heap_address,
+                    report.heap_bytes,
+                    take_stack_use(pid)
                 ));
             }
         }
