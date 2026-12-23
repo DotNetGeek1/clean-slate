@@ -31,8 +31,9 @@
 //!
 //! - Report the boot epoch right after `start_boot` succeeds and before its first
 //!   `OBJECT_SUBOP_SERVICE_NEXT`; `resume` the epoch its bootstrap hands it, never report then.
-//! - An instance that serves SlateFS sessions MUST pass `r9` = [`OBJECT_SERVICE_NEXT_SESSION_ENDS`]
-//!   from its first `OBJECT_SUBOP_SERVICE_NEXT`: passing 0 escapes the epoch gate.
+//! - An instance that serves SlateFS sessions MUST pass the mode
+//!   [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] in `r9` ([`ServiceNextArgs`]) from its first
+//!   `OBJECT_SUBOP_SERVICE_NEXT`: mode 0 escapes the epoch gate, with or without a deadline.
 //! - Acknowledge a session end ([`OBJECT_SUBOP_SESSION_END_DONE`]) only after its effects are
 //!   durable (the session's abandonment and the retirement of its outcome record), and as soon
 //!   as they are; never rely on receiving a request to make progress on ends.

@@ -1752,7 +1752,7 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
 }
 
-/// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
+/// #688, self-tests only: queues a read of no object for `holder`, a holder id
 /// no process has, straight into the queue with no capability check, so that its slot stays
 /// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
 /// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`. The clock
