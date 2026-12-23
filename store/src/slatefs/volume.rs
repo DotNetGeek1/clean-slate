@@ -146,13 +146,15 @@ use core::ops::Bound;
 
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError};
 
+use super::aliases::{check_alias_commit, SECURITY_ALIAS_TAG};
 use super::banks::{establish, CopyFinding, Established, SelectorCopy, SelectorReport};
 #[cfg(feature = "test-hooks")]
 use super::cache::CacheFault;
 use super::cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 use super::codec::{
-    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, KNOWN_COMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE,
+    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_FIXED_ALIASES,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_COMPATIBLE,
+    KNOWN_READ_ONLY_COMPATIBLE,
 };
 /// Security-tree tag of an orphan record (`orphans.rs`, #545); only its range is probed here.
 const ORPHAN_TAG: u8 = 0x08;
@@ -561,12 +563,26 @@ pub struct VolumeFaults {
     /// A page-cache budget other than [`DEFAULT_CACHE_BYTES`] (0 turns the cache off), so
     /// the crash matrix runs with the cache and without it. Not a fault.
     pub cache_bytes: Option<usize>,
+    /// Commit does not compare the alias records with the base generation's (#706), so a test can
+    /// plant damaged ones.
+    pub skip_alias_check: bool,
 }
 
 /// Without `test-hooks` no fault can be armed, and the fault paths compile away (#660).
 #[cfg(not(feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct VolumeFaults;
+
+impl VolumeFaults {
+    #[cfg(feature = "test-hooks")]
+    const fn aliases_unchecked(&self) -> bool {
+        self.skip_alias_check
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    const fn aliases_unchecked(&self) -> bool {
+        false
+    }
+}
 
 // The same call for both shapes of `VolumeFaults`.
 #[cfg_attr(
@@ -1290,6 +1306,24 @@ impl<D: BlockDevice> Volume<D> {
                 return Err(SlateError::UnsupportedFeatures(INCOMPAT_ENCRYPTED_EXTENTS));
             }
         }
+        // No fixed-ID alias record (security tag 0x06, #706) on a volume whose selector does not
+        // announce them; with the bit, the base generation's stay as they are and only whole new
+        // pairs join them. However the tree was written.
+        if base.features.incompatible & INCOMPAT_FIXED_ALIASES == 0 {
+            let start = [SECURITY_ALIAS_TAG];
+            let end = [SECURITY_ALIAS_TAG + 1];
+            let mut cursor = security.range(
+                &mut store,
+                Bound::Included(&start[..]),
+                Bound::Excluded(&end[..]),
+            )?;
+            if cursor.next(&mut store)?.is_some() {
+                return Err(SlateError::UnsupportedFeatures(INCOMPAT_FIXED_ALIASES));
+            }
+        } else if !self.faults.aliases_unchecked() {
+            let before = BTree::open(security_identity()?, base.security_root)?;
+            check_alias_commit(&mut store, &before, &security, generation)?;
+        }
         // Grant records (tag 0x09) are reserved for #487 and have no feature bit: only the
         // store's own tests write synthetic ones (#546), so any other build refuses a
         // transaction holding one, however it was written.
@@ -1699,16 +1733,17 @@ impl<D: BlockDevice> RecoveryInspection<D> {
 /// state and the volume record.
 /// Refuses a mount (#546) whose security tree holds a record of a gated tag the selector's
 /// feature words do not announce: a key record (0x03) without bit 0, an outcome record (0x05)
-/// without bit 1, an orphan record (0x08) without bit 2. Such a tree was written outside the
-/// engine (`Volume::commit` refuses all three), for example by clearing a bit in both selector
-/// copies, after which the engine would serve ciphertext as file bytes. One range probe per
-/// tag, nothing decoded.
+/// without bit 1, an orphan record (0x08) without bit 2, an alias record (0x06) without bit 3. Such
+/// a tree was written outside the engine (`Volume::commit` refuses them all), for
+/// example by clearing a bit in both selector copies, after which the engine would serve
+/// ciphertext as file bytes. One range probe per tag, nothing decoded.
 fn check_gated_tags(store: &mut dyn PageStore, selector: &Selector) -> Result<(), SlateError> {
     let security = BTree::open(security_identity()?, selector.security_root)?;
     for (tag, bit) in [
         (SECURITY_KEY_TAG, INCOMPAT_ENCRYPTED_EXTENTS),
         (OUTCOME_TAG, INCOMPAT_OUTCOME_RECORDS),
         (ORPHAN_TAG, INCOMPAT_ORPHAN_RECORDS),
+        (SECURITY_ALIAS_TAG, INCOMPAT_FIXED_ALIASES),
     ] {
         if selector.features.incompatible & bit != 0 {
             continue;

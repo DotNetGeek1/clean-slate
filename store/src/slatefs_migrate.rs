@@ -52,9 +52,9 @@
 //! it is served, with the service's notice when it is below the session-end reserve itself (one
 //! short of the pages for deletes alone gets no notice).
 //!
-//! **Activation.** The engine has no security alias (tag 0x06) and no grant record (tag
-//! 0x09) yet, and this migration writes neither. Every [`Blocker`] is data;
-//! [`Activation::Ready`] carries a [`Verified`] token that only [`migrate`] and a successful
+//! **Activation.** This migration writes neither the engine's security aliases (tag 0x06, #706;
+//! writing them is #554's) nor grant records (tag 0x09), which have no production API. Every
+//! [`Blocker`] is data; [`Activation::Ready`] carries a [`Verified`] token that only [`migrate`] and a successful
 //! [`verify`] can make. **The verdict is advisory**: nothing durable on the target records
 //! it, so a caller can ignore it and mount the target anyway, refused, partial or never
 //! verified. Until a durable verified-cutover marker exists (#554), the cutover must refuse
@@ -329,7 +329,7 @@ pub fn target_space<T: BlockDevice>(target: &Volume<T>) -> SessionEndSpace {
 /// Why a migrated target may not become the active store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Blocker {
-    /// Fixed IDs need security aliases (tag 0x06), which the engine does not implement.
+    /// Fixed IDs need security aliases (tag 0x06, #706), which this migration does not write yet.
     AliasesUnsupported { aliases: usize },
     /// App state needs folder grants (tag 0x09, reserved), which have no production API.
     FolderGrantsUnsupported { apps: Vec<u32> },
@@ -449,7 +449,7 @@ pub struct ManifestEntry {
     pub dropped_tail: u64,
 }
 
-/// A fixed ID and what it resolves to on the target. Recorded here only: the engine has no
+/// A fixed ID and what it resolves to on the target. Recorded here only: the migration writes no
 /// alias record yet ([`Blocker::AliasesUnsupported`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Alias {

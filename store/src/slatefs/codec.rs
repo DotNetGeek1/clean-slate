@@ -147,10 +147,17 @@ pub const INCOMPAT_OUTCOME_RECORDS: u64 = 1 << 1;
 /// records, and so creates temporaries and unlinks files too large for one transaction, only
 /// on a volume that carries this bit.
 pub const INCOMPAT_ORPHAN_RECORDS: u64 = 1 << 2;
+/// Incompatible feature bit 3: the security tree may hold fixed-ID alias records (tag 0x06,
+/// #706). An engine that does not know them would let an alias's target be removed, or resolve a
+/// fixed ID some other way, so it must refuse the mount (section 4). Set only at format: without
+/// it no alias is ever written.
+pub const INCOMPAT_FIXED_ALIASES: u64 = 1 << 3;
 /// Every incompatible feature whose on-disk meaning this reader knows. A selector with any
 /// other incompatible bit is refused at decode.
-pub const KNOWN_INCOMPATIBLE: u64 =
-    INCOMPAT_ENCRYPTED_EXTENTS | INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS;
+pub const KNOWN_INCOMPATIBLE: u64 = INCOMPAT_ENCRYPTED_EXTENTS
+    | INCOMPAT_OUTCOME_RECORDS
+    | INCOMPAT_ORPHAN_RECORDS
+    | INCOMPAT_FIXED_ALIASES;
 /// Known incompatible features the engine cannot mount yet. Empty since #546 implemented
 /// encrypted extents (bit 0): every known incompatible feature mounts. A feature the format
 /// defines before the engine implements it goes here, so [`Features::mount_mode`] refuses it

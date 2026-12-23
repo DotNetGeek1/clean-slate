@@ -163,6 +163,13 @@
 //! loss can still take away), so on a read-only coordinator every inquiry is
 //! `UnknownOutcome`, never a recorded success.
 //!
+//! **Fixed-ID aliases (#706).** [`Coordinator::create_aliased_dataset`] makes a dataset and the
+//! alias that names it in one commit of its own, for the service itself: no session, no outcome
+//! record, never shared with requests, held to the space client commits are held to.
+//! [`Coordinator::resolve_alias`] looks a fixed ID up. Damaged alias state fails the coordinator
+//! closed whenever it is found: by the pass over every alias record when it opens, by a lookup,
+//! or by a request that would remove or replace an object ([`Coordinator::cleanup_error`]).
+//!
 //! **Read-only.** [`Coordinator::read_only`] never writes: it does not advance the boot epoch
 //! and admits no session ([`ObjectError::Unsupported`]); reads work, inquiries answer
 //! `UnknownOutcome`.
@@ -175,6 +182,7 @@ use core::ops::Bound;
 
 use clean_slate_block::BlockDevice;
 
+use super::aliases::{check_alias_state, Alias, AliasLookup};
 use super::codec::{MountMode, INCOMPAT_OUTCOME_RECORDS};
 use super::extents::MAX_IO_BYTES;
 #[cfg(feature = "test-hooks")]
@@ -1294,6 +1302,8 @@ enum Attempt {
     Refused(ObjectError),
     /// The object layer refused to open the transaction: every member is refused.
     NotOpened(ObjectError),
+    /// A member found the alias state damaged (#706), before anything was written.
+    AliasDamage,
     /// The writes started and failed: the outcome is unknown.
     Poisoned,
 }
@@ -1352,8 +1362,8 @@ pub struct Coordinator<D, N> {
     /// and not yet answered.
     held_payload: usize,
 
-    /// Set when cleanup or a session end found the orphan state inconsistent (#545): the
-    /// coordinator then fails closed for mutations.
+    /// Set when cleanup or a session end found the orphan state inconsistent (#545), or
+    /// anything the alias state damaged (#706): the coordinator then fails closed.
     cleanup_error: Option<ObjectError>,
     /// Answers of the operations a fail-closed coordinator refused, returned by the next
     /// `run` or `run_once`.
@@ -1412,10 +1422,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if let Err(error) = check_writer(&volume, &options) {
             return Err(OpenError::new(error, volume));
         }
-        // The orphan state is checked before anything is written (#550): an inconsistent one
-        // opens the coordinator failed closed at the volume's current boot epoch, with no
-        // epoch commit.
-        let inconsistent = match check_orphan_state(&mut volume, &names) {
+        // The orphan and alias states are checked before anything is written (#550, #706): an
+        // inconsistent one opens the coordinator failed closed at the volume's current boot
+        // epoch, with no epoch commit.
+        let inconsistent = match check_open_state(&mut volume, &names) {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
@@ -1517,7 +1527,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if record.boot_epoch != boot_epoch || boot_epoch == 0 {
             return Err(OpenError::new(ObjectError::Stale, volume));
         }
-        let inconsistent = match check_orphan_state(&mut volume, &names) {
+        let inconsistent = match check_open_state(&mut volume, &names) {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
@@ -1559,7 +1569,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         faults: CoordinatorFaults,
     ) -> Result<Self, OpenError<D>> {
         let boot_epoch = volume.volume_record().boot_epoch;
-        let inconsistent = match check_orphan_state(&mut volume, &names) {
+        let inconsistent = match check_open_state(&mut volume, &names) {
             Ok(found) => found,
             Err(error) => return Err(OpenError::new(error, volume)),
         };
@@ -1579,9 +1589,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         )
     }
 
-    /// Opens on a volume whose orphan state `check_orphan_state` judged (`inconsistent` opens
-    /// it failed closed, [`Coordinator::cleanup_error`], before anyone is admitted) and whose
-    /// outcome records `scan_for_open` passed, for `boot_epoch`, with the session sets it
+    /// Opens on a volume whose orphan and alias states `check_open_state` judged (`inconsistent`
+    /// opens it failed closed, [`Coordinator::cleanup_error`], before anyone is admitted) and
+    /// whose outcome records `scan_for_open` passed, for `boot_epoch`, with the session sets it
     /// reserved and filled before anything was written: only this boot's recorded sessions
     /// are held (#718), at most `MAX_SESSIONS` (the pass refused more).
     #[allow(clippy::too_many_arguments)]
@@ -1772,7 +1782,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if !self.writable {
             return Err(ObjectError::Unsupported);
         }
-        // The orphan state is inconsistent (#545): fail closed for every mutation.
+        // The orphan state is inconsistent (#545), or the alias state damaged (#706): fail closed
+        // for every mutation.
         if self.cleanup_error.is_some() {
             return Err(ObjectError::Corrupt);
         }
@@ -1782,8 +1793,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// Why the coordinator failed closed, if it found the orphan state inconsistent (#545): an
     /// orphan record that does not decode or disagrees with the namespace, a hidden object
     /// without its fence, an extent left below a cleanup cursor, a record or tree node that
-    /// fails its checks, a page release the allocator refuses: all set it at once. Nothing
-    /// else does: a device error (or anything unclassified) before writing suspends
+    /// fails its checks, a page release the allocator refuses: all set it at once. So does damaged
+    /// alias state (#706), for which a failed read of an alias counts as damage. Nothing else
+    /// does: a device error (or anything unclassified) before writing suspends
     /// housekeeping after [`HOUSEKEEPING_FAILURE_BOUND`] failing idle calls in a row
     /// ([`Coordinator::housekeeping_failed`], clients unaffected); a device error once writes
     /// started poisons the writer; a refusal for space or budget waits
@@ -2077,7 +2089,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
     }
 
-    /// Fails the coordinator closed on an inconsistent orphan state (#545): keeps the error,
+    /// Fails the coordinator closed on an inconsistent orphan state (#545) or a damaged alias
+    /// state (#706): keeps the error,
     /// and answers every queued and begun operation `Refused(Corrupt)` (nothing of them was
     /// written), releasing what they held; the answers come from the next `run` or
     /// `run_once`. Every later mutation is refused.
@@ -2298,7 +2311,93 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
     ) -> Result<T, ObjectError> {
         self.check_readable()?;
-        read_objects(&mut self.volume, &self.names, read)
+        self.read_watching(read)
+    }
+
+    /// Runs `read`; if an alias lookup in it found damage (#706), the coordinator fails closed
+    /// and the answer is [`ObjectError::Corrupt`], whatever `read` made of it.
+    fn read_watching<T>(
+        &mut self,
+        read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
+    ) -> Result<T, ObjectError> {
+        let mut damaged = false;
+        let result = read_objects(&mut self.volume, &self.names, |reader| {
+            let result = read(reader);
+            damaged = reader.alias_damaged;
+            result
+        });
+        if damaged {
+            self.fail_closed(ObjectError::Corrupt);
+            return Err(ObjectError::Corrupt);
+        }
+        result
+    }
+
+    /// What the fixed ID `fixed` resolves to now (#706). An alias grants nothing: the caller
+    /// passes only an ID the kernel attested, and builds an ordinary [`Scope`] from the answer.
+    /// [`AliasLookup::Damaged`], a failed read included, has already failed the coordinator
+    /// closed. An error is the coordinator's own state: [`ObjectError::Corrupt`] once it has
+    /// failed closed, [`ObjectError::UnknownOutcome`] while poisoned.
+    pub fn resolve_alias(&mut self, fixed: u64) -> Result<AliasLookup, ObjectError> {
+        self.check_readable()?;
+        match self.read_watching(|reader| Ok(reader.resolve_alias(fixed))) {
+            Ok(found) => Ok(found),
+            Err(_) => {
+                self.fail_closed(ObjectError::Corrupt);
+                Ok(AliasLookup::Damaged)
+            }
+        }
+    }
+
+    /// Creates a dataset of `class`, owned by `owner`, and binds the fixed ID `fixed` to its root
+    /// folder (#706), in one commit: a crash leaves both or neither. For the service itself, not
+    /// for a client: it has no session, writes no outcome record and shares the commit with no
+    /// request (queued ones stay queued). It is held to [`client_reserve`], like a client's.
+    /// The alias is returned once durable.
+    ///
+    /// Refused with nothing written: as [`ObjectWriter::create_alias`] refuses it
+    /// ([`ObjectError::Conflict`] when `fixed` has an alias: a second call never makes a second
+    /// dataset), [`ObjectError::NoSpace`] on a full volume, and as every mutation on a coordinator
+    /// that is read-only, poisoned or failed closed. An I/O error once the writes started poisons
+    /// the coordinator ([`ObjectError::UnknownOutcome`]).
+    pub fn create_aliased_dataset(
+        &mut self,
+        fixed: u64,
+        class: DatasetClass,
+        owner: u64,
+    ) -> Result<Alias, ObjectError> {
+        self.check_live()?;
+        let names: &dyn NameCheck = &self.names;
+        let reserve = client_reserve(
+            self.volume.allocator().page_count(),
+            self.options.max_temporaries,
+        );
+        let mut damaged = false;
+        let mut built = Err(ObjectError::Corrupt);
+        let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
+            tx.parts().space.keep_reserve(reserve);
+            built = ObjectWriter::new(tx.parts(), names).and_then(|mut writer| {
+                let alias = writer
+                    .create_dataset(class, owner)
+                    .and_then(|root| writer.create_alias(fixed, root.dataset, root.id, root.epoch));
+                damaged = writer.alias_damaged;
+                alias
+            });
+            // An error aborts the transaction: nothing has been written.
+            built.map(|_| ()).map_err(|_| SlateError::Unsupported)
+        });
+        if damaged {
+            self.fail_closed(ObjectError::Corrupt);
+        }
+        let alias = built?;
+        match committed {
+            Ok(_) => Ok(alias),
+            Err(_) if self.volume.is_poisoned() => {
+                self.poisoned = true;
+                Err(ObjectError::UnknownOutcome)
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// A read for administrative inspection only, never for a client: it answers on a
@@ -2351,7 +2450,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         {
             return Err(ObjectError::NotFound);
         }
-        read_objects(&mut self.volume, &self.names, |reader| {
+        self.read_watching(|reader| {
             reader.set_session(Some(session));
             read(reader)
         })
@@ -2521,6 +2620,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                     return Ok(completions);
                 }
+                Attempt::AliasDamage => {
+                    // What is queued or begun is answered by the next `run` or `run_once`.
+                    self.fail_closed(ObjectError::Corrupt);
+                    for member in &members {
+                        self.finish(member);
+                        completions.push(completion(
+                            member,
+                            Disposition::Refused(ObjectError::Corrupt),
+                        ));
+                    }
+                    return Ok(completions);
+                }
                 Attempt::Poisoned => {
                     self.poisoned = true;
                     let queued: Vec<Pending> = self.queue.drain(..).collect();
@@ -2639,6 +2750,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 // `is_poisoned`, and every later call fails as poisoned.
                 Attempt::Poisoned => {
                     self.poisoned = true;
+                    return Housework::Done;
+                }
+                // Retirement runs no object operation, so it looks at no alias.
+                Attempt::AliasDamage => {
+                    self.fail_closed(ObjectError::Corrupt);
                     return Housework::Done;
                 }
                 _ if size > 1 => size /= 4,
@@ -2791,6 +2907,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let mut results: Vec<Result<Vec<u8>, ObjectError>> = Vec::new();
         let mut rebuild = None;
         let mut not_opened = None;
+        let mut alias_damage = false;
         let mut orphaned = false;
         let mut generation = 0;
         // Client groups keep the abandonment reserve (#717); retirement (no members) does not.
@@ -2848,6 +2965,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     };
                     match ran {
                         Ok(result) => results.push(Ok(result)),
+                        Err(_) if writer.alias_damaged => {
+                            alias_damage = true;
+                            return Err(SlateError::Unsupported);
+                        }
                         Err((at, error)) => {
                             let poisoned = writer.poisoned().is_some();
                             let wrote = poisoned || (at > 0 && !faults.skips_rebuild());
@@ -2912,6 +3033,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             }
             Ok(())
         });
+        if alias_damage {
+            return Attempt::AliasDamage;
+        }
         if let Some((index, error, defer)) = rebuild {
             return Attempt::Rebuild {
                 index,
@@ -2939,6 +3063,19 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Err(error) => Attempt::Refused(error.into()),
         }
     }
+}
+
+/// The open-time passes over the security state a coordinator serves by, before it admits anyone
+/// or writes anything: the orphan records (#550), then the alias records (#706). `Ok(Some(_))` is
+/// a state it opens failed closed on.
+fn check_open_state<D: BlockDevice>(
+    volume: &mut Volume<D>,
+    names: &dyn NameCheck,
+) -> Result<Option<ObjectError>, ObjectError> {
+    Ok(match check_orphan_state(volume, names)? {
+        Some(error) => Some(error),
+        None => check_alias_state(volume, names),
+    })
 }
 
 /// The volume must be writable, mounted read-write and carry [`INCOMPAT_OUTCOME_RECORDS`];

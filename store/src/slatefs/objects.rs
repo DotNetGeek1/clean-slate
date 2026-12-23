@@ -55,9 +55,10 @@ use core::ops::Bound;
 
 use clean_slate_block::BlockDevice;
 
+use super::aliases::{decode_alias_record, Alias, AliasRecord, SECURITY_ALIAS_TAG};
 use super::codec::{
     read_array, read_u16, read_u64, read_u8, PageRef, INCOMPAT_ENCRYPTED_EXTENTS,
-    INCOMPAT_ORPHAN_RECORDS, PAGE_REF_BYTES,
+    INCOMPAT_FIXED_ALIASES, INCOMPAT_ORPHAN_RECORDS, PAGE_REF_BYTES,
 };
 use super::coordinator::SessionId;
 use super::extents::{check_extents, decode_extent, pages_for, Extent};
@@ -231,7 +232,7 @@ impl ObjectKind {
         }
     }
 
-    fn decode(code: u8) -> Result<Self, ObjectError> {
+    pub(super) fn decode(code: u8) -> Result<Self, ObjectError> {
         match code {
             1 => Ok(Self::File),
             2 => Ok(Self::Folder),
@@ -401,6 +402,8 @@ pub struct ObjectFaults {
     /// A cleanup batch abandons earlier boots' temporaries before it frees anything already
     /// fenced, the order before #747.
     pub abandon_before_freeing: bool,
+    /// An alias's target may be removed, replaced and fenced (#706).
+    pub alias_unpinned: bool,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -422,6 +425,9 @@ impl ObjectFaults {
     }
     pub(super) const fn abandons_first(self) -> bool {
         self.abandon_before_freeing
+    }
+    pub(super) const fn targets_unpinned(self) -> bool {
+        self.alias_unpinned
     }
     const fn tombstone_skipped(self) -> bool {
         self.skip_tombstone
@@ -475,6 +481,9 @@ impl ObjectFaults {
         false
     }
     pub(super) const fn abandons_first(self) -> bool {
+        false
+    }
+    pub(super) const fn targets_unpinned(self) -> bool {
         false
     }
 
@@ -787,6 +796,11 @@ pub struct ObjectReader<'r> {
     /// Whether the volume carries `INCOMPAT_ORPHAN_RECORDS`; an orphan record found without
     /// it is refused as incompatible.
     pub(super) orphan_records: bool,
+    /// Whether the volume carries `INCOMPAT_FIXED_ALIASES` (#706).
+    pub(super) fixed_aliases: bool,
+    /// Set when a lookup of this reader found the alias state damaged (#706): the coordinator
+    /// fails closed on it.
+    pub(super) alias_damaged: bool,
     /// How this volume's extents are opened (#546): plaintext, or ciphertext with key records
     /// and the attached provider.
     pub(super) sealing: Sealing<'r>,
@@ -833,6 +847,8 @@ impl<'r> ObjectReader<'r> {
             faults: no_faults(),
             session: None,
             orphan_records: incompatible & INCOMPAT_ORPHAN_RECORDS != 0,
+            fixed_aliases: incompatible & INCOMPAT_FIXED_ALIASES != 0,
+            alias_damaged: false,
             sealing,
         })
     }
@@ -1280,6 +1296,11 @@ pub struct ObjectWriter<'w> {
     /// Set when an orphan operation found the orphan state inconsistent (#545 review): the
     /// coordinator fails closed on it, and only on it (a device error is retried).
     pub(super) inconsistent: bool,
+    /// Whether the volume carries `INCOMPAT_FIXED_ALIASES` (#706).
+    pub(super) fixed_aliases: bool,
+    /// Set when an operation found the alias state damaged (#706): the coordinator fails closed
+    /// on it.
+    pub(super) alias_damaged: bool,
     /// Whether the volume carries `INCOMPAT_ENCRYPTED_EXTENTS` (#546).
     pub(super) encrypted: bool,
     /// The volume UUID, which every extent AAD binds (#546).
@@ -1350,6 +1371,8 @@ impl<'w> ObjectWriter<'w> {
             temporary_limit: MAX_TEMPORARIES,
             orphans_written: 0,
             inconsistent: false,
+            fixed_aliases: parts_features.incompatible & INCOMPAT_FIXED_ALIASES != 0,
+            alias_damaged: false,
             encrypted,
             volume_uuid,
             keys,
@@ -1436,6 +1459,8 @@ impl<'w> ObjectWriter<'w> {
             faults: self.faults,
             session: self.session,
             orphan_records: self.orphan_records,
+            fixed_aliases: self.fixed_aliases,
+            alias_damaged: false,
             sealing: Sealing {
                 encrypted: self.encrypted,
                 volume_uuid: self.volume_uuid,
@@ -1645,6 +1670,7 @@ impl<'w> ObjectWriter<'w> {
         if self.faults.tombstone_skipped() {
             return Ok(());
         }
+        self.fence_no_alias_target(info)?;
         let key = tombstone_key(info.dataset, info.id, info.epoch);
         let value = encode_tombstone(self.generation, last_parent, TOMBSTONE_DELETED);
         let mut security = *self.security;
@@ -2121,6 +2147,18 @@ pub enum NamespaceFinding {
         extent: u64,
         epoch: u32,
     },
+    /// An alias (#706) whose dataset is gone, or holds no object of that ID, epoch and kind.
+    AliasDangling { fixed: u64 },
+    /// An alias whose target, or a folder above it, is fenced (#706).
+    AliasFenced { fixed: u64 },
+    /// An alias whose target is not reached from its dataset's root through child entries, or has
+    /// an orphan record (#706).
+    AliasHidden { fixed: u64 },
+    /// A fixed ID whose forward and reverse alias records are not both there and in agreement
+    /// (#706).
+    AliasMismatch { fixed: u64 },
+    /// An alias created after the generation scrubbed (#706).
+    AliasAfterGeneration { fixed: u64 },
 }
 
 /// What [`check_volume_namespace`] found.
@@ -2182,15 +2220,24 @@ struct DatasetRecords {
 /// key epoch or the next one (a rotation in progress, [`NamespaceFinding::KeyEpochOutOfRange`]),
 /// and the tail check of a file's last page opens the page first, so it needs the attached keys
 /// (without them it is refused with [`ObjectError::Unsupported`]). On a volume without the bit
-/// a key record is refused as incompatible.
+/// a key record is refused as incompatible, and so is an alias record on one without feature
+/// bit 3 (#706).
 pub fn check_volume_namespace<D: BlockDevice>(
     volume: &mut Volume<D>,
 ) -> Result<NamespaceReport, ObjectError> {
     let directory = volume.directory()?;
     let security = volume.security()?;
     let generation = volume.generation();
+    let fixed_aliases = volume.selector().features.incompatible & INCOMPAT_FIXED_ALIASES != 0;
     let (mut pages, sealing) = volume.sealed_reader()?;
-    check_sealed_namespace(&mut pages, directory, security, generation, &sealing)
+    check_sealed_namespace(
+        &mut pages,
+        directory,
+        security,
+        generation,
+        fixed_aliases,
+        &sealing,
+    )
 }
 
 impl<D: BlockDevice> RecoveryInspection<D> {
@@ -2210,6 +2257,7 @@ fn check_sealed_namespace(
     directory: BTree,
     security: BTree,
     generation: u64,
+    fixed_aliases: bool,
     sealing: &Sealing<'_>,
 ) -> Result<NamespaceReport, ObjectError> {
     let mut report = NamespaceReport::default();
@@ -2274,6 +2322,9 @@ fn check_sealed_namespace(
     let mut orphans: BTreeMap<(u64, u64), Orphan> = BTreeMap::new();
     // (dataset, extent ID) -> the key epoch that wrapped it (#546).
     let mut keyed: BTreeMap<(u64, u64), u32> = BTreeMap::new();
+    let mut aliases = Vec::new();
+    // (dataset, object, epoch) -> the fixed ID its reverse alias record names (#706).
+    let mut reverse = BTreeMap::new();
     let mut cursor = security.range(store, Bound::Unbounded, Bound::Unbounded)?;
     while let Some(record) = cursor.next(store)? {
         match record.key.first().copied() {
@@ -2326,6 +2377,22 @@ fn check_sealed_namespace(
                     });
                 }
             }
+            Some(SECURITY_ALIAS_TAG) => {
+                if !fixed_aliases {
+                    return Err(ObjectError::Unsupported);
+                }
+                match decode_alias_record(&record.key, &record.value)? {
+                    AliasRecord::Forward(alias) => aliases.push(alias),
+                    AliasRecord::Reverse {
+                        dataset,
+                        object,
+                        epoch,
+                        fixed,
+                    } => {
+                        reverse.insert((dataset, object, epoch), fixed);
+                    }
+                }
+            }
             Some(tag) if tag != 0 && tag <= LAST_DEFINED_SECURITY_TAG => {}
             _ => return Err(ObjectError::Unsupported),
         }
@@ -2358,6 +2425,15 @@ fn check_sealed_namespace(
             });
         }
     }
+    check_aliases(
+        &aliases,
+        &reverse,
+        &datasets,
+        &fences,
+        &orphans,
+        generation,
+        &mut report.findings,
+    );
     // Extent ID -> its first (dataset, object, index): extent IDs are volume-wide (#543).
     let mut extent_owners = BTreeMap::new();
     // (dataset, extent ID) of key records already matched to an extent (#546).
@@ -2424,6 +2500,88 @@ fn check_sealed_namespace(
         });
     }
     Ok(report)
+}
+
+/// The scrub's checks of the alias records (#706): everything a lookup calls damage that decodes.
+fn check_aliases(
+    aliases: &[Alias],
+    reverse: &BTreeMap<(u64, u64, u64), u64>,
+    datasets: &BTreeMap<u64, DatasetRecords>,
+    fences: &BTreeSet<(u64, u64, u64)>,
+    orphans: &BTreeMap<(u64, u64), Orphan>,
+    generation: u64,
+    findings: &mut Vec<NamespaceFinding>,
+) {
+    let mut paired = BTreeSet::new();
+    let mut mismatched = BTreeSet::new();
+    for alias in aliases {
+        let fixed = alias.fixed;
+        let target = (alias.dataset, alias.object, alias.epoch);
+        if reverse.get(&target) == Some(&fixed) {
+            paired.insert(target);
+        } else {
+            mismatched.insert(fixed);
+        }
+        if alias.created > generation {
+            findings.push(NamespaceFinding::AliasAfterGeneration { fixed });
+        }
+        let found = datasets.get(&alias.dataset).and_then(|records| {
+            let info = records.objects.get(&alias.object)?;
+            (info.epoch == alias.epoch && info.kind == alias.kind).then_some((records, info))
+        });
+        let Some((records, info)) = found else {
+            findings.push(NamespaceFinding::AliasDangling { fixed });
+            continue;
+        };
+        let mut fenced = false;
+        let mut hidden = orphans
+            .get(&(alias.dataset, alias.object))
+            .is_some_and(|orphan| orphan.epoch == alias.epoch);
+        // The walk up to the root folder, as a lookup makes it.
+        let mut at = info;
+        let mut depth = 0;
+        loop {
+            fenced |= fences.contains(&(alias.dataset, at.id, at.epoch));
+            if at.parent == 0 {
+                hidden |= at.id != records.root_object;
+                break;
+            }
+            // The entries are in key order: by parent, then by name.
+            let named = records
+                .entries
+                .binary_search_by(|(parent, name, _, _)| {
+                    (*parent, name.as_slice()).cmp(&(at.parent, at.name.as_slice()))
+                })
+                .ok()
+                .and_then(|index| records.entries.get(index))
+                .is_some_and(|(_, _, child, epoch)| (*child, *epoch) == (at.id, at.epoch));
+            match records.objects.get(&at.parent) {
+                Some(up) if named && up.kind == ObjectKind::Folder && depth < MAX_FOLDER_DEPTH => {
+                    at = up;
+                    depth += 1;
+                }
+                _ => {
+                    hidden = true;
+                    break;
+                }
+            }
+        }
+        if fenced {
+            findings.push(NamespaceFinding::AliasFenced { fixed });
+        }
+        if hidden {
+            findings.push(NamespaceFinding::AliasHidden { fixed });
+        }
+    }
+    mismatched.extend(
+        reverse
+            .iter()
+            .filter(|(target, _)| !paired.contains(*target))
+            .map(|(_, fixed)| *fixed),
+    );
+    for fixed in mismatched {
+        findings.push(NamespaceFinding::AliasMismatch { fixed });
+    }
 }
 
 fn check_dataset(
