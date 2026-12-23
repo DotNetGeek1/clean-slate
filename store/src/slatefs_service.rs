@@ -145,8 +145,13 @@ use alloc::collections::{BTreeMap, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
-use clean_slate_block::{BlockDevice, BlockIoError};
-use clean_slate_native_abi::object::FolderEntryKind;
+use clean_slate_block::{
+    BlockDevice, BlockIoError, BlockRequestError, BlockTransportError, BlockUnsupportedError,
+};
+use clean_slate_native_abi::object::{FolderEntryKind, SYSCALL_NR_CAP_OBJECT};
+use clean_slate_native_abi::storage_report::{
+    StorageErrorCode, StorageReport, StorageReportCode, STORAGE_FEATURE_ENCRYPTED,
+};
 use clean_slate_native_abi::storage_v2::{
     decode_v2_rename, validate_v2_cursor, validate_v2_name, V2Attestation, V2Completion, V2Header,
     V2Op, V2Record, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_ATTESTATION_BYTES,
@@ -158,15 +163,16 @@ use clean_slate_service_fixtures::{
     STORAGE_SERVICE_HEAP_BYTES,
 };
 
+use crate::slatefs::crypto::CryptoError;
 use crate::slatefs::BACKLOG_NOTICE_RECORDS;
 use crate::slatefs::{
-    Begun, Coordinator, CoordinatorOptions, Disposition, Features, FormatRequest, MountError,
-    MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo, ObjectKind, Outcome, Overwrite,
-    RecoveryInspection, RequestTag, ResultObject, Scope, SessionEndSpace, SessionId, SlateError,
-    Volume, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES, GENESIS_RESERVED_PAGES,
-    INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES,
-    MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH,
-    SELECTOR_MAGIC, TEMPORARY_NAME,
+    Begun, Coordinator, CoordinatorOptions, Corruption, Disposition, Features, FormatRequest,
+    GeometryError, MountError, MountOptions, Mutation, NameCheck, ObjectError, ObjectInfo,
+    ObjectKind, Outcome, Overwrite, RecoveryInspection, RequestTag, ResultObject, Scope,
+    SessionEndSpace, SessionId, SlateError, Volume, DEFAULT_CACHE_BYTES, DIRTY_PLAN_BYTES,
+    GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
+    INCOMPAT_OUTCOME_RECORDS, MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE,
+    RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH, SELECTOR_MAGIC, TEMPORARY_NAME,
 };
 use crate::{superblock_format_version, SLATEFS_SERVICE_MAX_TEMPORARIES, SUPERBLOCK_SLOTS};
 
@@ -643,7 +649,9 @@ impl NameCheck for ServiceNames {
 
 // --- Notices ------------------------------------------------------------------------------
 
-/// What the service tells the person (on the console).
+/// What the service tells the person (on the console): the service sends [`Notice::report`]'s
+/// code and values, and the kernel prints its own text for them. `Display` is for host tools; it
+/// is kept out of the service's image, where text costs pages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notice {
     /// Normal mount refused the volume: nothing is served and no older state is mounted.
@@ -689,22 +697,316 @@ pub enum Notice {
 impl Notice {
     /// The notice's kind, as `Dropped` names it.
     pub const fn kind(&self) -> &'static str {
+        kind_name(self.code())
+    }
+
+    /// The code the kernel prints the notice by. Exhaustive: a new notice does not compile
+    /// without one.
+    pub const fn code(&self) -> StorageReportCode {
         match self {
-            Self::MountRefused(_) => "mount-refused",
-            Self::BootRefused(_) => "boot-refused",
-            Self::MissingFeatures { .. } => "missing-features",
-            Self::UnservableFeatures { .. } => "unservable-features",
-            Self::OpenFailed(_) => "open-failed",
-            Self::OutcomeBacklog { .. } => "outcome-backlog",
-            Self::BelowSessionEndReserve(_) => "below-session-end-reserve",
-            Self::SmallVolume { .. } => "small-volume",
-            Self::Serving { .. } => "serving",
-            Self::DegradedRedundancy { .. } => "degraded-redundancy",
-            Self::CleanupFailedClosed(_) => "cleanup-failed-closed",
-            Self::HousekeepingSuspended(_) => "housekeeping-suspended",
-            Self::Reopened => "reopened",
-            Self::Dropped { .. } => "dropped",
+            Self::MountRefused(_) => StorageReportCode::MountRefused,
+            Self::BootRefused(_) => StorageReportCode::BootRefused,
+            Self::MissingFeatures { .. } => StorageReportCode::MissingFeatures,
+            Self::UnservableFeatures { .. } => StorageReportCode::UnservableFeatures,
+            Self::OpenFailed(_) => StorageReportCode::OpenFailed,
+            Self::OutcomeBacklog { .. } => StorageReportCode::OutcomeBacklog,
+            Self::BelowSessionEndReserve(_) => StorageReportCode::BelowSessionEndReserve,
+            Self::SmallVolume { .. } => StorageReportCode::SmallVolume,
+            Self::Serving { .. } => StorageReportCode::Serving,
+            Self::DegradedRedundancy { .. } => StorageReportCode::DegradedRedundancy,
+            Self::CleanupFailedClosed(_) => StorageReportCode::CleanupFailedClosed,
+            Self::HousekeepingSuspended(_) => StorageReportCode::HousekeepingSuspended,
+            Self::Reopened => StorageReportCode::Reopened,
+            Self::Dropped { .. } => StorageReportCode::NoticesDropped,
         }
+    }
+
+    /// The notice as the kernel is told it: its code and at most two values. The values are
+    /// counts, page and block numbers, versions, epochs, feature bits, flags and codes; never a
+    /// name, contents or key material. The error of a refusal is named exactly
+    /// ([`slate_error_code`]).
+    pub fn report(&self) -> StorageReport {
+        let (first, second) = match *self {
+            Self::MountRefused(error) => {
+                let (code, detail) = slate_error_code(error);
+                (code.as_u64(), detail)
+            }
+            Self::BootRefused(BootRefusal::ZeroEpoch) => (0, 0),
+            Self::BootRefused(BootRefusal::EpochMismatch {
+                handed_over,
+                volume,
+            }) => (handed_over, volume),
+            Self::MissingFeatures { missing } => (missing, 0),
+            Self::UnservableFeatures { present } => (present, 0),
+            Self::OpenFailed(error)
+            | Self::CleanupFailedClosed(error)
+            | Self::HousekeepingSuspended(error) => (object_error_code(error).as_u64(), 0),
+            Self::OutcomeBacklog { records } => (records as u64, 0),
+            Self::BelowSessionEndReserve(space) => (space.available, space.required),
+            Self::SmallVolume { pages } => (pages, 0),
+            Self::Serving {
+                boot_epoch,
+                resumed,
+            } => (boot_epoch, u64::from(resumed)),
+            Self::DegradedRedundancy { restored } => (u64::from(restored), 0),
+            Self::Reopened => (0, 0),
+            Self::Dropped { kind, count } => {
+                let repeated = StorageReportCode::ALL
+                    .iter()
+                    .find(|code| kind_name(**code) == kind);
+                (repeated.map_or(0, |code| code.as_u64()), count)
+            }
+        };
+        StorageReport::new(self.code(), first, second)
+    }
+}
+
+/// The name of a report code, as [`Notice::kind`] gives it.
+const fn kind_name(code: StorageReportCode) -> &'static str {
+    match code {
+        StorageReportCode::MountRefused => "mount-refused",
+        StorageReportCode::BootRefused => "boot-refused",
+        StorageReportCode::MissingFeatures => "missing-features",
+        StorageReportCode::UnservableFeatures => "unservable-features",
+        StorageReportCode::OpenFailed => "open-failed",
+        StorageReportCode::OutcomeBacklog => "outcome-backlog",
+        StorageReportCode::BelowSessionEndReserve => "below-session-end-reserve",
+        StorageReportCode::SmallVolume => "small-volume",
+        StorageReportCode::Serving => "serving",
+        StorageReportCode::DegradedRedundancy => "degraded-redundancy",
+        StorageReportCode::CleanupFailedClosed => "cleanup-failed-closed",
+        StorageReportCode::HousekeepingSuspended => "housekeeping-suspended",
+        StorageReportCode::Reopened => "reopened",
+        StorageReportCode::NoticesDropped => "dropped",
+        // No notice has these: they are the heap's figures.
+        StorageReportCode::HeapAllocations
+        | StorageReportCode::HeapInUse
+        | StorageReportCode::HeapPeak
+        | StorageReportCode::HeapHighWater => "heap",
+    }
+}
+
+// The kernel names the encrypted extents by this bit.
+const _: () = assert!(STORAGE_FEATURE_ENCRYPTED == INCOMPAT_ENCRYPTED_EXTENTS);
+
+/// The code of an engine error and the one number that helps with it, 0 where there is none.
+/// Exhaustive at every level. Bytes read from the disk are not passed on, except a version, which
+/// is read only behind the right magic, and the feature bits of an intact selector.
+pub const fn slate_error_code(error: SlateError) -> (StorageErrorCode, u64) {
+    use StorageErrorCode as Code;
+    match error {
+        SlateError::Io(error) => block_error_code(error),
+        SlateError::Geometry(error) => geometry_error_code(error),
+        SlateError::Corrupt(error) => corruption_code(error),
+        SlateError::Crypto(error) => crypto_error_code(error),
+        SlateError::InvalidEncoding(error) => {
+            (Code::InvalidEncoding, corruption_code(error).0.as_u64())
+        }
+        SlateError::UnknownIncompatibleFeatures {
+            generation: _,
+            unknown,
+        } => (Code::UnknownIncompatibleFeatures, unknown),
+        SlateError::UnsupportedFeatures(bits) => (Code::UnsupportedFeatures, bits),
+        SlateError::InvalidKey { len } => (Code::InvalidKey, len as u64),
+        SlateError::InvalidValue { len } => (Code::InvalidValue, len as u64),
+        SlateError::HeightLimit => (Code::HeightLimit, 0),
+        SlateError::InvalidBuffer { len } => (Code::InvalidBuffer, len as u64),
+        SlateError::InvalidAllocation { page } => (Code::InvalidAllocation, page),
+        SlateError::NoSpace => (Code::NoSpace, 0),
+        SlateError::TransactionTooLarge => (Code::TransactionTooLarge, 0),
+        SlateError::InvalidRetirement { page } => (Code::InvalidRetirement, page),
+        SlateError::InternalInvariant => (Code::InternalInvariant, 0),
+        SlateError::NodeOverflow => (Code::NodeOverflow, 0),
+        SlateError::Unsupported => (Code::ReadOnly, 0),
+        SlateError::Poisoned => (Code::Poisoned, 0),
+        SlateError::NotBlank => (Code::NotBlank, 0),
+        SlateError::LatestStateNotEstablished => (Code::LatestStateNotEstablished, 0),
+        SlateError::PublicationIncomplete => (Code::PublicationIncomplete, 0),
+        SlateError::TransactionFailed => (Code::TransactionFailed, 0),
+        SlateError::HighWaterRewound => (Code::HighWaterRewound, 0),
+        SlateError::KeyEpochChange => (Code::KeyEpochChange, 0),
+    }
+}
+
+const fn block_error_code(error: BlockIoError) -> (StorageErrorCode, u64) {
+    use StorageErrorCode as Code;
+    match error {
+        BlockIoError::InvalidRequest(error) => match error {
+            BlockRequestError::ZeroBlocks => (Code::ZeroBlocks, 0),
+            BlockRequestError::TransferTooLarge {
+                requested_blocks,
+                max_blocks: _,
+            } => (Code::TransferTooLarge, requested_blocks as u64),
+            BlockRequestError::BufferLengthNotAligned {
+                buffer_len,
+                block_size: _,
+            } => (Code::BufferLengthNotAligned, buffer_len as u64),
+            BlockRequestError::BufferLengthMismatch {
+                buffer_len,
+                expected_len: _,
+            } => (Code::BufferLengthMismatch, buffer_len as u64),
+            BlockRequestError::RangeOutOfBounds {
+                lba,
+                blocks: _,
+                block_count: _,
+            } => (Code::RangeOutOfBounds, lba),
+            BlockRequestError::BufferLengthOverflow => (Code::BufferLengthOverflow, 0),
+        },
+        BlockIoError::Unsupported(error) => match error {
+            BlockUnsupportedError::WriteProtected => (Code::WriteProtected, 0),
+            BlockUnsupportedError::FlushUnsupported => (Code::FlushUnsupported, 0),
+        },
+        BlockIoError::Transport(error) => match error {
+            BlockTransportError::DeviceFault => (Code::DeviceFault, 0),
+            BlockTransportError::Timeout => (Code::DeviceTimeout, 0),
+            BlockTransportError::ResetRequired => (Code::DeviceResetRequired, 0),
+        },
+    }
+}
+
+const fn geometry_error_code(error: GeometryError) -> (StorageErrorCode, u64) {
+    use StorageErrorCode as Code;
+    match error {
+        GeometryError::UnsupportedSectorSize(bytes) => (Code::UnsupportedSectorSize, bytes as u64),
+        GeometryError::TooFewPages(pages) => (Code::TooFewPages, pages),
+        GeometryError::VolumeExceedsDevice => (Code::VolumeExceedsDevice, 0),
+        GeometryError::AddressOverflow => (Code::AddressOverflow, 0),
+        GeometryError::PageOutsideVolume(page) => (Code::PageOutsideVolume, page),
+        GeometryError::SelectorPage(page) => (Code::SelectorPage, page),
+        GeometryError::InvalidSlot(slot) => (Code::InvalidSlot, slot as u64),
+        GeometryError::InvalidCopy(copy) => (Code::InvalidCopy, copy as u64),
+        GeometryError::TargetMismatch => (Code::TargetMismatch, 0),
+    }
+}
+
+const fn corruption_code(error: Corruption) -> (StorageErrorCode, u64) {
+    use StorageErrorCode as Code;
+    let code = match error {
+        Corruption::UnsupportedVersion(version) => {
+            return (Code::UnsupportedVersion, version as u64)
+        }
+        Corruption::Truncated => Code::Truncated,
+        Corruption::BadMagic => Code::BadMagic,
+        Corruption::BadHeaderLength(_) => Code::BadHeaderLength,
+        Corruption::SectorSizeMismatch => Code::SectorSizeMismatch,
+        Corruption::PageCountMismatch => Code::PageCountMismatch,
+        Corruption::SelectorChecksum => Code::SelectorChecksum,
+        Corruption::SlotMismatch => Code::SlotMismatch,
+        Corruption::CopyMismatch => Code::CopyMismatch,
+        Corruption::ParentGeneration => Code::ParentGeneration,
+        Corruption::NonzeroReserved => Code::NonzeroReserved,
+        Corruption::NullPageRef => Code::NullPageRef,
+        Corruption::PageRefToSelector => Code::PageRefToSelector,
+        Corruption::PageRefOutsideVolume => Code::PageRefOutsideVolume,
+        Corruption::PageChecksum => Code::PageChecksum,
+        Corruption::ChildChecksum => Code::ChildChecksum,
+        Corruption::ChildGeneration => Code::ChildGeneration,
+        Corruption::WrongPageNumber => Code::WrongPageNumber,
+        Corruption::UnknownNodeType(_) => Code::UnknownNodeType,
+        Corruption::WrongNodeType => Code::WrongNodeType,
+        Corruption::UnknownTree(_) => Code::UnknownTree,
+        Corruption::WrongTree => Code::WrongTree,
+        Corruption::WrongOwner => Code::WrongOwner,
+        Corruption::WrongLevel => Code::WrongLevel,
+        Corruption::LevelTooHigh => Code::LevelTooHigh,
+        Corruption::BadSlotArrayEnd => Code::BadSlotArrayEnd,
+        Corruption::BadRecordStart => Code::BadRecordStart,
+        Corruption::BadSlotOffset => Code::BadSlotOffset,
+        Corruption::BadRecordLength => Code::BadRecordLength,
+        Corruption::BadKeyLength => Code::BadKeyLength,
+        Corruption::BadValueLength => Code::BadValueLength,
+        Corruption::KeysNotIncreasing => Code::KeysNotIncreasing,
+        Corruption::EmptyNode => Code::EmptyNode,
+        Corruption::SingletonRoot => Code::SingletonRoot,
+        Corruption::ContextViolation => Code::ContextViolation,
+        Corruption::BadFreeRange => Code::BadFreeRange,
+        Corruption::OverlappingFreeRanges => Code::OverlappingFreeRanges,
+        Corruption::DuplicatePage => Code::DuplicatePage,
+        Corruption::BadFreeRecord => Code::BadFreeRecord,
+        Corruption::UnmergedFreeRanges => Code::UnmergedFreeRanges,
+        Corruption::DeferredFreeCycle => Code::DeferredFreeCycle,
+        Corruption::StaleDeferredList => Code::StaleDeferredList,
+        Corruption::BadRecord => Code::BadRecord,
+        Corruption::SpaceAccounting => Code::SpaceAccounting,
+        Corruption::NoValidSelector => Code::NoValidSelector,
+        Corruption::EqualGenerations => Code::EqualGenerations,
+        Corruption::VolumeMismatch => Code::VolumeMismatch,
+        Corruption::MirrorMismatch => Code::MirrorMismatch,
+        Corruption::MissingVolumeRecord => Code::MissingVolumeRecord,
+    };
+    (code, 0)
+}
+
+const fn crypto_error_code(error: CryptoError) -> (StorageErrorCode, u64) {
+    use StorageErrorCode as Code;
+    match error {
+        CryptoError::EntropyUnavailable => (Code::EntropyUnavailable, 0),
+        CryptoError::UnknownEpoch(epoch) => (Code::UnknownKeyEpoch, epoch as u64),
+        CryptoError::EpochDestroyed(epoch) => (Code::KeyEpochDestroyed, epoch as u64),
+        CryptoError::EpochExists(epoch) => (Code::KeyEpochExists, epoch as u64),
+        CryptoError::ProviderUnavailable => (Code::KeyProviderUnavailable, 0),
+        CryptoError::AuthenticationFailed => (Code::AuthenticationFailed, 0),
+        CryptoError::EncryptionFailed => (Code::EncryptionFailed, 0),
+        CryptoError::KeyDerivation => (Code::KeyDerivation, 0),
+        CryptoError::RecordLength(len) => (Code::KeyRecordLength, len as u64),
+        // The two bytes are a key record's own: not passed on.
+        CryptoError::UnsupportedRecordVersion(_) => (Code::UnsupportedKeyRecordVersion, 0),
+        CryptoError::UnsupportedAlgorithm(_) => (Code::UnsupportedAlgorithm, 0),
+    }
+}
+
+/// The code of a coordinator's error.
+pub const fn object_error_code(error: ObjectError) -> StorageErrorCode {
+    match error {
+        ObjectError::NotFound => StorageErrorCode::ObjectNotFound,
+        ObjectError::Denied => StorageErrorCode::ObjectDenied,
+        ObjectError::Stale => StorageErrorCode::ObjectStale,
+        ObjectError::Conflict => StorageErrorCode::ObjectConflict,
+        ObjectError::InvalidName => StorageErrorCode::ObjectInvalidName,
+        ObjectError::NoSpace => StorageErrorCode::ObjectNoSpace,
+        ObjectError::TooLarge => StorageErrorCode::ObjectTooLarge,
+        ObjectError::Corrupt => StorageErrorCode::ObjectCorrupt,
+        ObjectError::Unsupported => StorageErrorCode::ObjectUnsupported,
+        ObjectError::UnknownOutcome => StorageErrorCode::ObjectUnknownOutcome,
+        ObjectError::NotEmpty => StorageErrorCode::ObjectNotEmpty,
+        ObjectError::StaleCursor => StorageErrorCode::ObjectStaleCursor,
+    }
+}
+
+/// The heap's figures over the instance's life, for the memory gate (#719).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapFigures {
+    /// Allocations made.
+    pub allocations: u64,
+    /// Bytes in use now.
+    pub in_use: u64,
+    /// The most bytes in use at once.
+    pub peak: u64,
+    /// The furthest byte of the heap ever used.
+    pub high_water: u64,
+}
+
+impl HeapFigures {
+    pub const fn reports(self) -> [StorageReport; 4] {
+        [
+            StorageReport::new(StorageReportCode::HeapAllocations, self.allocations, 0),
+            StorageReport::new(StorageReportCode::HeapInUse, self.in_use, 0),
+            StorageReport::new(StorageReportCode::HeapPeak, self.peak, 0),
+            StorageReport::new(StorageReportCode::HeapHighWater, self.high_water, 0),
+        ]
+    }
+}
+
+/// Sends `reports` to the kernel under the service role handle `role`, in order and each once,
+/// through `syscall` (number and arguments). The answers are not looked at: a report the kernel
+/// did not print is counted there, and none changes what the service does.
+pub fn send_reports(
+    role: u64,
+    reports: impl IntoIterator<Item = StorageReport>,
+    mut syscall: impl FnMut(u64, [u64; 6]) -> u64,
+) {
+    for report in reports {
+        syscall(SYSCALL_NR_CAP_OBJECT, report.syscall_args(role));
     }
 }
 
@@ -1099,6 +1401,15 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         } else {
             0
         }
+    }
+
+    /// Tells the kernel what the person must be told since the last call ([`send_reports`]).
+    pub fn report_notices(&mut self, role: u64, syscall: impl FnMut(u64, [u64; 6]) -> u64) {
+        send_reports(
+            role,
+            self.take_notices().iter().map(Notice::report),
+            syscall,
+        );
     }
 
     /// What the person must be told, in order, since the last call: the first notice of each
