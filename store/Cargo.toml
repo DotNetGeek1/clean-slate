@@ -56,6 +56,8 @@ clean-slate-store = { path = ".", features = ["test-fixtures", "test-hooks", "sl
 # names crate's (#535). The engine itself links neither. The migration tests (#548) also use its
 # runtime normaliser (`normalize`) as the migration's name normaliser.
 clean-slate-names = { path = "../names", default-features = false, features = ["normalize"] }
+# #550: the runtime's v2 client against the real service (tests/slatefs_service_client.rs).
+clean-slate-runtime = { path = "../runtime" }
 # The crypto tests check the RustCrypto crates directly (known-answer vectors); the same
 # pinned versions and features as clean-slate-store-crypto.
 chacha20poly1305 = { version = "=0.10.1", default-features = false }
