@@ -23,6 +23,7 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
+use clean_slate_native_abi::storage_report::OBJECT_SUBOP_SERVICE_REPORT;
 use clean_slate_native_abi::storage_session::{
     OBJECT_SUBOP_REPORT_BOOT_EPOCH, OBJECT_SUBOP_SESSION_END_DONE,
 };
@@ -65,6 +66,10 @@ mod v2;
 /// #709, #710: the boot epoch and the session ends the kernel keeps for the storage service.
 #[path = "object_session.rs"]
 pub(crate) mod session;
+
+/// #550: what the running storage service tells the person, printed by the kernel.
+#[path = "object_report.rs"]
+mod report;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
@@ -1890,6 +1895,7 @@ pub(crate) fn audit_service_holder() -> Option<HolderId> {
 /// Drops all object request slots owned by a client holder that is tearing down.
 pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
     submit_lines().holder_exit(holder);
+    report::on_holder_exit(holder);
     queue_mut().forget_audit_service(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
@@ -2400,6 +2406,7 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_SUBMIT_V2 => v2::handle_submit_v2(frame),
         OBJECT_SUBOP_REPORT_BOOT_EPOCH => session::handle_report_boot_epoch(frame),
         OBJECT_SUBOP_SESSION_END_DONE => session::handle_session_end_done(frame),
+        OBJECT_SUBOP_SERVICE_REPORT => report::handle_service_report(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
 }
