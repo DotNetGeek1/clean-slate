@@ -52,6 +52,12 @@ pub const OBJECT_REQUEST_STAGED: u64 = 1;
 
 pub const OBJECT_SERVICE_REQUEST_BYTES: usize = core::mem::size_of::<ObjectServiceRequest>();
 
+// The runtime's `SERVICE_NEXT` wrapper takes a frame of the size `native-abi` names.
+const _: () = assert!(
+    OBJECT_SERVICE_REQUEST_BYTES
+        == clean_slate_native_abi::storage_session::OBJECT_SERVICE_FRAME_BYTES
+);
+
 impl ObjectServiceRequest {
     pub const fn new(request_id: u64, op: u64, object_id: u64, len: u64) -> Self {
         Self {
