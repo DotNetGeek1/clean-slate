@@ -117,8 +117,9 @@ env:
   RUSTFLAGS: "-D warnings --cfg aes_force_soft --cfg chacha20_force_soft --cfg poly1305_force_soft --cfg polyval_force_soft"
   # Store test binaries (store/tests/NAME.rs) too slow for the check job's debug step: the
   # store-release job runs them optimised and the check job's store line leaves them out, both
-  # from this one list. Add a binary here, space-separated, and nowhere else.
-  RELEASE_STORE_TESTS: "slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_delete_only_pages slatefs_delete_only_pages_encrypted slatefs_service_full_volume slatefs_service_fair_maintenance slatefs_service_memory_stress slatefs_outcome_open_memory slatefs_outcome_open_crash slatefs_outcome_open_measure"
+  # from this one list. Add a binary here, space-separated, and nowhere else. They start in this
+  # order, so the longest comes first.
+  RELEASE_STORE_TESTS: "slatefs_service_memory_stress slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_delete_only_pages slatefs_delete_only_pages_encrypted slatefs_housekeeping_order slatefs_housekeeping_order_encrypted slatefs_service_full_volume slatefs_service_fair_maintenance slatefs_outcome_open_memory slatefs_outcome_open_crash slatefs_outcome_open_measure"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
@@ -483,7 +484,10 @@ jobs:
           CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS: "true"
         run: |
           test -n "$RELEASE_STORE_TESTS"
-          cargo test -p clean-slate-store --release $(for name in $RELEASE_STORE_TESTS; do echo "--test $name"; done)
+          cargo test -p clean-slate-store --release --no-run $(for name in $RELEASE_STORE_TESTS; do echo "--test $name"; done)
+          # Two binaries at a time: the memory stress test is one thread for about eight minutes.
+          # xargs runs them all and fails if any does; each one's output is printed when it ends.
+          printf '%s\n' $RELEASE_STORE_TESTS | xargs -P 2 -I{} bash -c 'cargo test -p clean-slate-store --release --test {} > "$RUNNER_TEMP/{}.log" 2>&1; status=$?; cat "$RUNNER_TEMP/{}.log"; [ "$status" -eq 0 ]'
 
   # The kernel UEFI clippy lines, split across three runners. The lines stay literal in this file:
   # `cargo test -p xtask` (ci_coverage) and `cargo xtask kernel-host-tests` read them from here.

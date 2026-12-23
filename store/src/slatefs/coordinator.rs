@@ -63,7 +63,8 @@
 //! failed (housekeeping suspended after a run of device or unclassified failures, #545) it
 //! tries again after a client request has committed or on a timer, never in a loop.
 //! [`Coordinator::retiring`] says how much waits.
-//! Orphan cleanup (#545) runs the same way, after retirement. A removal commit that
+//! Orphan cleanup (#545) runs the same way, in turn with retirement: while both have work,
+//! neither takes two housekeeping commits in a row (#742). A removal commit that
 //! poisons the writer is reported by [`Coordinator::is_poisoned`], never by turning
 //! completions already collected into an error. The boot epoch's own commit comes first, alone,
 //! so it is durable before any admission. Unfinished retirement is safe: the records waiting
@@ -219,7 +220,7 @@ pub const MAX_GROUP_OPERATIONS: usize = 64;
 /// The most outcome records one retirement commit removes.
 pub const RETIRE_BATCH: usize = 64;
 /// Records of boots older than the previous one above which the backlog is reported (#718):
-/// twice what one epoch may hold. Nothing is refused for it; retirement keeps its priority.
+/// twice what one epoch may hold. Nothing is refused for it.
 pub const BACKLOG_NOTICE_RECORDS: usize = 2 * MAX_SESSIONS;
 /// Epochs an [`OutcomeReport`] lists one by one (the highest it saw); the others are totals.
 pub const REPORT_EPOCHS: usize = 8;
@@ -768,9 +769,10 @@ pub const MAX_TEMPORARIES_LIMIT: usize = 64;
 /// 1. S >= 2 * floor + reserve when the end arrives. Client commits that lower S never take
 ///    it below that (one that does not lower S can still drain F(N): item 2), but the exempt
 ///    commits do, and nothing restores it until space is freed: a previous
-///    session end (its tombstones and fences are permanent); after a reboot, orphan
-///    cleanup's earlier-boot phase, which abandons the earlier boot's temporaries in batches
-///    of [`ORPHAN_BATCH`] before it frees anything (up to every session's limit of them);
+///    session end (its tombstones and fences are permanent); after a reboot, a cleanup batch
+///    that finds nothing fenced, which only abandons the earlier boot's temporaries (the first
+///    one; beside enough fenced files a batch frees as many as it abandons, or its limit of
+///    pages, #747: measured to cost a page or less in all, not proved);
 ///    retirement of outcome records; `start_boot`'s commit. A volume filled by an engine
 ///    before #717 can arrive below the reserve already; the storage service says so when it
 ///    starts ([`session_end_space`]), and the offline migration refuses such a target
@@ -928,6 +930,12 @@ pub struct CoordinatorFaults {
     /// Every orphan cleanup batch is refused for space before writing, as the planner's
     /// `NoSpace` refuses a batch on a full volume (#545).
     pub cleanup_refused_for_space: bool,
+    /// The same for every retirement batch (#742).
+    pub retirement_refused_for_space: bool,
+    /// Every orphan cleanup batch fails before writing, as a device read error makes it (#742).
+    pub cleanup_fails: bool,
+    /// The same for every retirement batch (#742).
+    pub retirement_fails: bool,
     /// Negative control (#717): client commits keep no abandonment reserve.
     pub no_abandonment_reserve: bool,
     /// Negative control (#723): client commits keep no pages for deletes, the rule before it.
@@ -948,6 +956,12 @@ pub struct CoordinatorFaults {
     /// The heap cannot give the session sets' room (#718): the open is refused `NoSpace`, as a
     /// failed reservation is.
     pub refuse_session_room: bool,
+    /// Negative control (#747): cleanup abandons every temporary of earlier boots before it
+    /// frees anything (`ObjectFaults::abandon_before_freeing`), the order before.
+    pub abandon_before_freeing: bool,
+    /// Negative control (#742): cleanup runs only when retirement has nothing to commit, the
+    /// order before.
+    pub retire_before_cleanup: bool,
 }
 
 #[cfg(not(feature = "test-hooks"))]
@@ -974,6 +988,15 @@ impl CoordinatorFaults {
     const fn cleanup_refused_for_space(self) -> bool {
         self.cleanup_refused_for_space
     }
+    const fn retirement_refused_for_space(self) -> bool {
+        self.retirement_refused_for_space
+    }
+    const fn cleanup_fails(self) -> bool {
+        self.cleanup_fails
+    }
+    const fn retirement_fails(self) -> bool {
+        self.retirement_fails
+    }
     const fn drops_abandonment_reserve(self) -> bool {
         self.no_abandonment_reserve
     }
@@ -994,6 +1017,9 @@ impl CoordinatorFaults {
     }
     const fn refuses_session_room(self) -> bool {
         self.refuse_session_room
+    }
+    const fn retires_first(self) -> bool {
+        self.retire_before_cleanup
     }
 }
 
@@ -1017,6 +1043,15 @@ impl CoordinatorFaults {
     const fn cleanup_refused_for_space(self) -> bool {
         false
     }
+    const fn retirement_refused_for_space(self) -> bool {
+        false
+    }
+    const fn cleanup_fails(self) -> bool {
+        false
+    }
+    const fn retirement_fails(self) -> bool {
+        false
+    }
     const fn drops_abandonment_reserve(self) -> bool {
         false
     }
@@ -1036,6 +1071,9 @@ impl CoordinatorFaults {
         false
     }
     const fn refuses_session_room(self) -> bool {
+        false
+    }
+    const fn retires_first(self) -> bool {
         false
     }
 }
@@ -1326,6 +1364,9 @@ pub struct Coordinator<D, N> {
     housekeeping_blocked: Option<ObjectError>,
     /// Why housekeeping is suspended, after a run of non-space failures.
     housekeeping_failed: Option<ObjectError>,
+    /// Whose turn it is when retirement and orphan cleanup both have work (#742): cleanup's, or
+    /// retirement's.
+    cleanup_next: bool,
 }
 
 impl<D, N> fmt::Debug for Coordinator<D, N> {
@@ -1596,6 +1637,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             housekeeping_failures: 0,
             housekeeping_blocked: None,
             housekeeping_failed: None,
+            cleanup_next: false,
         })
     }
 
@@ -1801,6 +1843,18 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// idle [`Coordinator::run_once`] calls.
     pub fn housekeeping_pending(&self) -> bool {
         self.retiring() > 0 || self.orphans_waiting
+    }
+
+    /// Whether orphan cleanup goes first in the next housekeeping step, should retirement and
+    /// cleanup both have work then (#742).
+    pub const fn cleanup_goes_next(&self) -> bool {
+        self.cleanup_next
+    }
+
+    /// Sets whose turn it is ([`Coordinator::cleanup_goes_next`]): a coordinator starts with
+    /// retirement's, so a caller that resumes one in place of another carries the turn over.
+    pub fn set_cleanup_goes_next(&mut self, cleanup: bool) {
+        self.cleanup_next = cleanup;
     }
 
     /// Admits `session` for mutating requests and returns its latest recorded sequence (0 if
@@ -2373,7 +2427,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 
     /// One commit: a group commit of as many queued operations as fit, in queue order; or,
     /// when nothing is queued, one housekeeping commit: a batch of record removals (at most
-    /// [`RETIRE_BATCH`]), or, when there is none to make, one orphan cleanup batch (#545).
+    /// [`RETIRE_BATCH`]) or one orphan cleanup batch (#545), in turn when both have work (#742).
     /// Housekeeping never shares a commit with requests, so it can never make a request
     /// fail; a batch the volume refuses before writing is retried smaller, then left for
     /// later.
@@ -2490,11 +2544,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         Ok(completions)
     }
 
-    /// One idle housekeeping step: a retirement batch, or, when there is none to commit, an
-    /// orphan cleanup batch. A step that commits, or finds nothing to do, clears the count, the
-    /// blocked reason and the failure. A refusal for space or the transaction budget before
-    /// writing (even at the smallest size) only waits, as #544's retention always did: it is
-    /// reported by [`Coordinator::housekeeping_blocked`] and never counts. Any other step that
+    /// One idle housekeeping step: a retirement batch or an orphan cleanup batch. With both
+    /// waiting, the side that did not commit the last one goes first (#742), so neither takes two
+    /// steps in a row; one that is refused or fails hands the same step to the other, and one
+    /// that waits alone takes every step. A step that commits, or finds nothing to do, clears the
+    /// count, the blocked reason and the failure. A refusal for space or the transaction budget
+    /// before writing (even at the smallest size) only waits, as #544's retention always did: it
+    /// is reported by [`Coordinator::housekeeping_blocked`] and never counts. Any other step that
     /// leaves housekeeping pending without committing (a device error before writing, anything
     /// unclassified) counts as a failure; after [`HOUSEKEEPING_FAILURE_BOUND`] in a row
     /// housekeeping is suspended and the error reported by [`Coordinator::housekeeping_failed`]:
@@ -2510,18 +2566,16 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
         let mut failure = None;
         let mut blocked = None;
-        match self.retire_batch() {
-            Housework::Done => {
-                self.housekeeping_succeeded();
-                return;
-            }
-            Housework::Failed(error) => failure = Some(error),
-            Housework::Blocked(error) => blocked = Some(error),
-            Housework::Idle => {}
-        }
-        if self.orphans_waiting {
-            match self.cleanup_batch() {
+        let first = self.cleanup_next && !self.faults.retires_first();
+        for cleanup in [first, !first] {
+            let work = match (cleanup, self.orphans_waiting) {
+                (false, _) => self.retire_batch(),
+                (true, true) => self.cleanup_batch(),
+                (true, false) => Housework::Idle,
+            };
+            match work {
                 Housework::Done => {
+                    self.cleanup_next = !cleanup;
                     self.housekeeping_succeeded();
                     return;
                 }
@@ -2560,6 +2614,12 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             Ok(found) => found,
             Err(error) => return Housework::Failed(error),
         };
+        if !batch.is_empty() && self.faults.retirement_refused_for_space() {
+            return Housework::Blocked(ObjectError::NoSpace);
+        }
+        if !batch.is_empty() && self.faults.retirement_fails() {
+            return Housework::Failed(ObjectError::Corrupt);
+        }
         let mut size = RETIRE_BATCH;
         while !batch.is_empty() {
             let batch = &batch[..size.min(batch.len())];
@@ -2649,6 +2709,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         let limit = self.options.max_temporaries;
         let mut last = ObjectError::Corrupt;
         let refused_for_space = self.faults.cleanup_refused_for_space();
+        let fails = self.faults.cleanup_fails();
         for (orphans, pages) in [(ORPHAN_BATCH, MAX_PAYLOAD_PAGES), (4, 16), (1, 1)] {
             let names: &dyn NameCheck = &self.names;
             let mut batch = None;
@@ -2657,6 +2718,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
                 if refused_for_space {
                     return Err(SlateError::NoSpace);
+                }
+                if fails {
+                    failure = Some(ObjectError::Corrupt);
+                    return Err(SlateError::Unsupported);
                 }
 
                 let mut writer = match ObjectWriter::new(tx.parts(), names) {
@@ -2667,6 +2732,11 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                 };
                 writer.set_temporary_limit(limit);
+                #[cfg(feature = "test-hooks")]
+                writer.inject_faults(ObjectFaults {
+                    abandon_before_freeing: self.faults.abandon_before_freeing,
+                    ..ObjectFaults::default()
+                });
                 match writer.reclaim_orphans(boot_epoch, orphans, pages) {
                     Ok(done) => {
                         batch = Some(done);

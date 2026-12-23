@@ -857,12 +857,18 @@ impl ObjectWriter<'_> {
 
     /// One cleanup batch (#545), in this transaction: at most `max_orphans` orphans and
     /// `max_pages` freed payload pages (and never past the transaction's payload budget).
-    /// First every temporary of a session whose boot epoch is below `abandon_before` is
-    /// abandoned (fenced and made kind 1, nothing freed); then kind 1 records in key order have
+    /// Temporaries of sessions whose boot epoch is below `abandon_before` are abandoned (fenced
+    /// and made kind 1, nothing freed); kind 1 records of earlier commits, in key order, have
     /// extents freed from their cursors and the cursors advanced, or, once none is left (and a
     /// probe from page 0 finds none either), the hidden object record and the orphan record
-    /// removed, never the tombstone. Every record taken is checked first (fail closed:
-    /// [`ObjectError::Corrupt`], nothing written). Writes nothing when no orphan is eligible.
+    /// removed, never the tombstone. While each has more than half of `max_orphans` waiting each
+    /// gets half (a batch of one takes a kind 1 record), so abandoning, which takes space, is
+    /// paid for by freeing beside it, and neither holds the other back (#747). With nothing
+    /// fenced a batch only abandons, and needs the space for it. A temporary waiting to be
+    /// abandoned is reachable by no one: only its own session reaches it, and a session of an
+    /// earlier boot is never admitted. Every record taken is checked first (fail closed:
+    /// [`ObjectError::Corrupt`], nothing written), so one that cannot be read holds back the
+    /// abandoning beside it too. Writes nothing when no orphan is eligible.
     pub fn reclaim_orphans(
         &mut self,
         abandon_before: u64,
@@ -907,12 +913,19 @@ impl ObjectWriter<'_> {
             self.inconsistent = true;
         }
         let (temporaries, unlinked) = scanned?;
-        let mut abandoned: Vec<Orphan> = temporaries.into_iter().take(probe).collect();
+        let mut abandoned: Vec<Orphan> = temporaries;
         let mut work: Vec<Orphan> = unlinked;
         if abandoned.len() + work.len() > max_orphans {
             batch.more = true;
-            abandoned.truncate(max_orphans);
-            work.truncate(max_orphans - abandoned.len());
+            // Half each, the odd one (a batch of one) for what is fenced already, and each
+            // takes what the other leaves (#747).
+            let half = if self.faults.abandons_first() {
+                0
+            } else {
+                max_orphans.div_ceil(2)
+            };
+            work.truncate(half.max(max_orphans.saturating_sub(abandoned.len())));
+            abandoned.truncate(max_orphans - work.len());
         }
         // Fail closed: every record taken is checked before anything is written.
         for orphan in &work {

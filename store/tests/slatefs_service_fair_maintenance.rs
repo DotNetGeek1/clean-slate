@@ -1214,9 +1214,9 @@ fn queued_ends_are_dropped_in_the_call_that_finds_the_volume_failed_closed() {
 /// first four eligible ends, one refused goes behind the others and a new one is queued behind
 /// them, so nothing gets in front of an end. An end taken on delivery needs none. From then on it
 /// is one of at most 48 ended sessions with a record, and housekeeping retires the backlog, then
-/// those, 64 records a step before it does anything else: ceil((backlog + 48) / 64) steps of
-/// housekeeping. By the alternation at most one step of the other side goes before each step
-/// that is needed, hence the factor of two.
+/// those, 64 records a step: ceil((backlog + 48) / 64) steps of housekeeping, if orphan cleanup
+/// has no work to take turns with ([`bound_beside_cleanup`]). By the alternation at most one step
+/// of the other side goes before each step that is needed, hence the factor of two.
 fn bound(backlog: usize, refused_first: bool) -> u64 {
     let taken = if refused_first {
         KERNEL_SLOTS.div_ceil(ENDS_PER_STEP)
@@ -1384,7 +1384,7 @@ fn forty_eight_ends_at_once_are_acknowledgeable_within_the_bound() {
             } else {
                 load.rig.refuse_abandonments(true);
             }
-            let bound = bound(records, refused_first);
+            let bound = bound_beside_cleanup(records, refused_first);
             while !load.waiting.is_empty() {
                 assert!(load.served <= bound * HOUSEKEEPING_EVERY, "{label}");
                 if stuck > 0 {
@@ -1443,7 +1443,7 @@ fn forty_eight_slots_kept_occupied_acknowledge_every_end_within_the_bound() {
         assert!(load.acknowledged > KERNEL_SLOTS, "{}", load.acknowledged);
         load.report(
             &format!("48 slots kept occupied, backlog {records} at the start"),
-            bound(records, false),
+            bound_beside_cleanup(records, false),
         );
     }
 }
@@ -1539,7 +1539,7 @@ fn forty_eight_ends_are_acknowledged_after_a_device_failure_suspended_housekeepi
             rig,
             measured,
             arming,
-            bound(records, false),
+            bound_beside_cleanup(records, false),
             &format!("after a device failure, {held} stuck ends, backlog {records}"),
         );
         let coordinator = rig.service.coordinator().unwrap();
@@ -1581,10 +1581,177 @@ fn forty_eight_ends_are_acknowledged_after_housekeeping_was_blocked_for_space() 
             rig,
             &sessions,
             arming,
-            bound(0, refused_first),
+            bound_beside_cleanup(0, refused_first),
             &format!("after cleanup was blocked, refused first: {refused_first}"),
         );
         let coordinator = rig.service.coordinator().unwrap();
         assert_eq!(coordinator.housekeeping_blocked(), None);
     }
+}
+
+// --- Retirement and cleanup in turn (#742) --------------------------------------------------
+
+/// [`bound`] while orphan cleanup has work too: inside housekeeping it takes turns with
+/// retirement (#742), so at most one of its steps goes before each of the retirement steps that
+/// are needed. The ends' own steps are as before.
+fn bound_beside_cleanup(backlog: usize, refused_first: bool) -> u64 {
+    2 * bound(backlog, refused_first) - bound_of_the_ends(refused_first)
+}
+
+/// The part of [`bound`] for the ends that have to be taken first.
+fn bound_of_the_ends(refused_first: bool) -> u64 {
+    if refused_first {
+        2 * KERNEL_SLOTS.div_ceil(ENDS_PER_STEP) as u64
+    } else {
+        0
+    }
+}
+
+/// Which kind of batch a housekeeping step committed, from what waits before and after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Batch {
+    Retirement,
+    Cleanup,
+}
+
+/// The batch of the next housekeeping step, the ends' steps before it taken.
+fn next_batch(rig: &mut Rig) -> Batch {
+    let records = rig.service.coordinator().unwrap().retiring();
+    while rig.step(Via::Requests).0 != Some(Housekeeping) {}
+    if rig.service.coordinator().unwrap().retiring() < records {
+        Batch::Retirement
+    } else {
+        Batch::Cleanup
+    }
+}
+
+/// All 48 slots in use, each session with 16 temporaries and a record, so that cleanup has work
+/// until the last end is acknowledged, and it is cleanup's turn when they come: every end is
+/// acknowledged within the bound for that. Behind a backlog it takes up to twice the
+/// housekeeping steps it did, which the old bound does not cover.
+#[test]
+fn forty_eight_ends_are_acknowledged_within_twice_the_housekeeping_steps_beside_cleanup() {
+    for backlog in [false, true] {
+        for (label, stuck, refused_first) in [
+            ("taken on delivery", 0, false),
+            ("beside four stuck ends", ENDS_PER_STEP, false),
+            ("refused for space first", 0, true),
+        ] {
+            let mut rig = Rig::new(PAGES, backlog);
+            let sessions = full_sessions(&mut rig, KERNEL_SLOTS);
+            // A large deleted file, and a record to retire in this step.
+            rig.big_file();
+            let home = rig.home();
+            rig.mutate(WRITER, V2Op::Remove, home, 0, b"big");
+            if !backlog {
+                rig.create(201, "recorded");
+                rig.end(201);
+            }
+            assert_eq!(next_batch(&mut rig), Batch::Retirement);
+            let coordinator = rig.service.coordinator().unwrap();
+            assert!(coordinator.cleanup_goes_next() && coordinator.orphans_waiting());
+            let records = coordinator.retiring();
+            rig.service.take_acknowledgeable();
+
+            let (held, measured) = sessions.split_at(stuck);
+            rig.refuse_abandonments(true);
+            held.iter().for_each(|session| rig.end(*session));
+            rig.refuse_abandonments(refused_first);
+            measured.iter().for_each(|session| rig.end(*session));
+            rig.refuse_abandonments(!refused_first);
+            let limit = bound_beside_cleanup(records, refused_first);
+            let label = format!("{label}, beside cleanup, backlog {records}");
+            let mut load = Load::new(rig);
+            measured.iter().for_each(|session| load.start(*session));
+            while !load.waiting.is_empty() {
+                assert!(load.served <= limit * HOUSEKEEPING_EVERY, "{label}");
+                if stuck > 0 || load.served == 0 {
+                    load.rig.service.timer_tick();
+                }
+                load.rig.lookup();
+                load.completed();
+            }
+            load.report(&label, limit);
+            if backlog && stuck > 0 {
+                let old = bound(records, false);
+                assert!(load.worst.1 > old, "{} steps, {old}", load.worst.1);
+            }
+            assert!(load.rig.service.coordinator().unwrap().orphans_waiting());
+        }
+    }
+}
+
+/// The turn between retirement and cleanup survives a reopen, whichever commit it was that
+/// failed: a housekeeping batch of unknown outcome was its side's step, and a client's commit
+/// changes nothing.
+#[test]
+fn a_reopen_keeps_the_turn_of_retirement_and_cleanup() {
+    let mut rig = Rig::new(PAGES, true);
+    for session in full_sessions(&mut rig, 8) {
+        rig.end(session);
+    }
+    assert_eq!(next_batch(&mut rig), Batch::Retirement);
+    reopen(&mut rig);
+    assert_eq!(next_batch(&mut rig), Batch::Cleanup);
+    reopen(&mut rig);
+    assert_eq!(next_batch(&mut rig), Batch::Retirement);
+    // Cleanup's batch fails: retirement's turn.
+    rig.faults.flushes.set(1);
+    next_batch(&mut rig);
+    assert!(rig.service.take_notices().contains(&Notice::Reopened));
+    assert_eq!(next_batch(&mut rig), Batch::Retirement);
+    // Retirement's fails: cleanup's.
+    assert_eq!(next_batch(&mut rig), Batch::Cleanup);
+    rig.faults.flushes.set(1);
+    next_batch(&mut rig);
+    assert!(rig.service.take_notices().contains(&Notice::Reopened));
+    assert_eq!(next_batch(&mut rig), Batch::Cleanup);
+}
+
+/// Both have work, device reads fail, which retirement meets, and cleanup is refused for space:
+/// housekeeping is suspended after three steps, a tick is one try, and no step commits. Once
+/// both can go on, the first try after a tick clears the state, the two take turns as before,
+/// and both finish.
+#[test]
+fn suspended_housekeeping_with_both_kinds_of_work_goes_on_in_turn() {
+    let mut rig = Rig::new(PAGES, true);
+    for session in full_sessions(&mut rig, KERNEL_SLOTS) {
+        rig.end(session);
+    }
+    rig.refuse(false, true);
+    rig.faults.reads.set(true);
+    let (runs, generation) = (rig.service.stats().housekeeping_runs, rig.generation());
+    for _ in 0..8 * HOUSEKEEPING_EVERY {
+        rig.request();
+        rig.service.after_completion();
+    }
+    let coordinator = rig.service.coordinator().unwrap();
+    assert!(coordinator.housekeeping_failed().is_some());
+    assert_eq!(rig.service.stats().housekeeping_runs - runs, 3);
+    for _ in 0..3 {
+        let runs = rig.service.stats().housekeeping_runs;
+        rig.service.timer_tick();
+        while rig.service.idle() {}
+        assert_eq!(rig.service.stats().housekeeping_runs - runs, 1);
+    }
+    assert_eq!(rig.generation(), generation, "nothing could commit");
+
+    rig.faults.reads.set(false);
+    rig.refuse(false, false);
+    assert_eq!(rig.step(Via::Requests).0, None, "nothing armed a try");
+    rig.service.timer_tick();
+    let mut last = next_batch(&mut rig);
+    let coordinator = rig.service.coordinator().unwrap();
+    assert_eq!(coordinator.housekeeping_failed(), None);
+    for _ in 0..12 {
+        let coordinator = rig.service.coordinator().unwrap();
+        assert!(coordinator.retiring() > 0 && coordinator.orphans_waiting());
+        let batch = next_batch(&mut rig);
+        assert_ne!(batch, last);
+        last = batch;
+    }
+    rig.drain();
+    let coordinator = rig.service.coordinator().unwrap();
+    assert!(!coordinator.housekeeping_pending());
+    assert_eq!(rig.service.take_acknowledgeable().len(), KERNEL_SLOTS);
 }

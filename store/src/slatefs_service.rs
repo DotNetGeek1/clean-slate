@@ -1539,14 +1539,15 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// durable). The resumed coordinator has forgotten which sessions ended, so every ended
     /// session still waiting for retirement is presented again, and every end still queued is
     /// eligible at once (#729: what it was refused for was the old coordinator's state); the
-    /// turn stays as it was. Holder bindings stay, in both
-    /// the writer and the reader table (kernel session numbers do not change when the
-    /// coordinator reopens).
+    /// turn stays as it was, and so does the one between retirement and cleanup inside
+    /// housekeeping (#742). Holder bindings stay, in both the writer and the reader table (kernel
+    /// session numbers do not change when the coordinator reopens).
     fn reopen(&mut self) {
         let State::Serving(coordinator) = core::mem::replace(&mut self.state, State::Lost) else {
             return;
         };
         self.reopened = true;
+        let cleanup_next = coordinator.cleanup_goes_next();
         let (volume, names) = coordinator.into_parts();
         let volume = match volume.reopen() {
             Ok(volume) => volume,
@@ -1558,7 +1559,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             }
         };
         match Coordinator::resume(volume, names, service_options(), self.boot_epoch) {
-            Ok(coordinator) => {
+            Ok(mut coordinator) => {
+                coordinator.set_cleanup_goes_next(cleanup_next);
                 self.notice(Notice::Reopened);
                 // Copied, not taken: the sessions stay refused until their ends complete again.
                 self.refusals.clear();

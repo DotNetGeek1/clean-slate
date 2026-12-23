@@ -1801,12 +1801,11 @@ fn abandonment_consumption_is_measured_per_fill_shape() {
     }
 }
 
-/// Item 4 of the review: after a reboot, cleanup's earlier-boot phase abandons the earlier
-/// boot's temporaries in batches of 16 before it frees anything. With 48 sessions' worth of
-/// empty temporaries left on a full 16 MiB volume (MEASURED): how far that phase lowers S,
-/// and whether a session end arriving during it commits.
+/// Item 4 of the review: after a reboot, cleanup abandons the earlier boot's temporaries in
+/// batches. With 48 sessions' worth of empty temporaries left on a full 16 MiB volume
+/// (MEASURED): how far cleanup lowers S, and whether a session end arriving during it commits.
 #[test]
-fn after_a_reboot_cleanup_abandons_before_it_frees_and_an_end_during_it_is_measured() {
+fn after_a_reboot_an_end_during_cleanup_is_measured() {
     let mut full = full(&MID, CoordinatorFaults::default(), 48, 0);
     // Room for the new boot's session to make its temporaries.
     let filler_session = full.harness.session(2);
