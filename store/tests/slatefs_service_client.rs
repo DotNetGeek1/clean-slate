@@ -11,7 +11,7 @@ use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_native_abi::object::{OBJECT_SUBOP_POLL, SYSCALL_NR_CAP_OBJECT};
 use clean_slate_native_abi::status::{Status, STATUS_EAGAIN, STATUS_EINVAL, STATUS_EIO};
 use clean_slate_native_abi::storage_v2::{
-    V2Header, V2Op, V2Record, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_HEADER_BYTES,
+    V2Completion, V2Header, V2Op, V2Record, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_HEADER_BYTES,
     V2_NO_REVISION_CHECK,
 };
 use clean_slate_native_abi::{
@@ -54,46 +54,77 @@ enum Fate {
     Busy,
     /// The service serves it, and the answer never reaches the client.
     AnswerLost,
+    /// The service serves it and exits before completing it; the kernel gives it to the next
+    /// instance, which serves nothing.
+    RequeuedToNonServing,
+    /// The same, and the next instance serves but no longer finds what the capability reaches.
+    RequeuedWithoutScope,
+    /// The client's poll fails while the request is still on its way: [`Kernel::deliver_late`]
+    /// gives it to the service.
+    Late,
+}
+
+/// One request as the kernel hands it to the service.
+#[derive(Clone)]
+struct Sent {
+    handle: u64,
+    header: V2Header,
+    input: Vec<u8>,
+    capacity: usize,
 }
 
 /// The kernel's side of one client process (one session) with the real service behind it.
 struct Kernel {
     device: FaultDevice,
     service: SlateService<FaultDevice, Scopes>,
+    /// The boot epoch the kernel hands the next instance.
+    epoch: u64,
     scopes: Scopes,
     /// The process's shared buffers; a buffer's handle is its index plus 1.
     buffers: Vec<Vec<u8>>,
     /// The answer the poll returns: the bytes written, or a status.
     done: Option<u64>,
     fate: Option<Fate>,
+    late: Option<Sent>,
     /// Each request the service was given.
     served: Vec<(V2Op, u64)>,
 }
 
 impl Kernel {
-    fn serve(&mut self, handle: u64, header: V2Header, buffer: u64, capacity: usize) -> u64 {
-        let start = header.buffer_offset as usize;
-        let slice = &mut self.buffers[buffer as usize - 1][start..start + capacity];
-        let input = slice[..header.copy_in_len() as usize].to_vec();
+    /// The service's answer to one request.
+    fn serve(&mut self, sent: &Sent) -> Vec<u8> {
         let attested = Attested {
             holder: 40,
             session: 7,
-            capability: handle,
+            capability: sent.handle,
             rights: 0,
-            capacity: capacity as u64,
+            capacity: sent.capacity as u64,
             epoch: 0,
         };
+        let header = sent.header;
         self.served.push((header.op, header.sequence));
-        self.service
-            .serve(&V2Request { header, attested }, &input, slice) as u64
+        let mut out = vec![0; sent.capacity];
+        let request = V2Request { header, attested };
+        let written = self.service.serve(&request, &sent.input, &mut out);
+        out.truncate(written);
+        out
+    }
+
+    /// Gives the service the request whose poll failed; nobody waits for its answer.
+    fn deliver_late(&mut self) -> V2Status {
+        let sent = self.late.take().unwrap();
+        V2Completion::decode(&self.serve(&sent)).unwrap().status
     }
 
     /// The service restarts in the same boot.
     fn restart(&mut self) {
-        let epoch = self.service.boot_epoch();
-        self.service = SlateService::start(self.device.clone(), Some(epoch), self.scopes.clone());
+        self.start_with(self.epoch);
         let notices = self.service.take_notices();
         assert!(self.service.is_serving(), "{notices:?}");
+    }
+
+    fn start_with(&mut self, epoch: u64) {
+        self.service = SlateService::start(self.device.clone(), Some(epoch), self.scopes.clone());
     }
 
     fn generation(&self) -> u64 {
@@ -146,10 +177,39 @@ impl Syscalls for Kernel {
                 let Ok(header) = V2Header::decode(bytes) else {
                     return STATUS_EINVAL;
                 };
-                let written = self.serve(args[1], header, args[4], args[5] as usize);
+                let (start, capacity) = (header.buffer_offset as usize, args[5] as usize);
+                let buffer = args[4] as usize - 1;
+                let sent = Sent {
+                    handle: args[1],
+                    header,
+                    input: self.buffers[buffer][start..start + header.copy_in_len() as usize]
+                        .to_vec(),
+                    capacity,
+                };
+                if fate == Some(Fate::Late) {
+                    self.late = Some(sent);
+                    self.done = Some(STATUS_EIO);
+                    return 1;
+                }
+                let mut answer = self.serve(&sent);
+                match fate {
+                    Some(Fate::RequeuedToNonServing) => {
+                        // An epoch the volume does not hold: the instance refuses to serve.
+                        self.start_with(self.epoch + 1);
+                        assert!(!self.service.is_serving());
+                        answer = self.serve(&sent);
+                    }
+                    Some(Fate::RequeuedWithoutScope) => {
+                        self.scopes.0.borrow_mut().remove(&sent.handle);
+                        self.restart();
+                        answer = self.serve(&sent);
+                    }
+                    _ => {}
+                }
+                self.buffers[buffer][start..start + answer.len()].copy_from_slice(&answer);
                 self.done = Some(match fate {
                     Some(Fate::AnswerLost) => STATUS_EIO,
-                    _ => written,
+                    _ => answer.len() as u64,
                 });
                 1
             }
@@ -183,11 +243,13 @@ fn start() -> (Kernel, V2Target, V2Target) {
     assert!(service.is_serving(), "{notices:?}");
     let kernel = Kernel {
         device,
+        epoch: service.boot_epoch(),
         service,
         scopes,
         buffers: Vec::new(),
         done: None,
         fate: None,
+        late: None,
         served: Vec::new(),
     };
     let target = |folder: &ObjectInfo| V2Target {
@@ -452,30 +514,224 @@ fn refusals_neither_burn_nor_skip_a_number() {
     assert_eq!(sys.writes(), [1, 2, 2, 2, 2, 3]);
 }
 
-/// A capability that stops reaching its folder answers `NotFound` before the service looks for
-/// a record, so a re-send can be told its number is free when it was recorded. The next write is
-/// then refused `SequenceUsed` and does not run; the same call after that is the next number.
+/// A capability that stops reaching its folder answers `NotFound` before the service looks for a
+/// record, so that answer to a re-send settles nothing: no other write goes out, and the write
+/// made again once the capability works gets its recorded outcome.
 #[test]
-fn a_number_wrongly_thought_free_never_runs_a_second_write() {
+fn a_resend_refused_before_the_record_is_looked_for_stays_unsettled() {
     let (mut sys, home, work) = start();
     let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
     let writes = WriteCounter::new();
     let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
     let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &writes).unwrap();
+    let file = made(a.create_file(&mut sys, home, b"f", ANY));
     sys.fate = Some(Fate::AnswerLost);
-    assert!(a.create_file(&mut sys, home, b"f", ANY).is_err());
+    assert!(a.write_at(&mut sys, file, 0, b"data", ANY).is_err());
     let generation = sys.generation();
-    sys.scopes.0.borrow_mut().remove(&HOME);
+    let scope = sys.scopes.0.borrow_mut().remove(&HOME).unwrap();
     assert_eq!(
-        status(a.create_file(&mut sys, home, b"f", ANY)),
+        status(a.write_at(&mut sys, file, 0, b"data", ANY)),
         Ok(V2Status::NotFound)
     );
+    assert!(writes.is_unsettled());
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), PENDING);
+
+    sys.scopes.0.borrow_mut().insert(HOME, scope);
+    assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+    assert_eq!(sys.generation(), generation, "nothing ran again");
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+    assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
+}
+
+/// A truncate is applied by an instance that exits before it completes it, and the next instance,
+/// which serves nothing, answers the requeued request `Corrupt`. The client sent it once, but the
+/// answer settles nothing: made again when an instance serves, it gets its recorded outcome.
+#[test]
+fn a_requeued_write_answered_corrupt_stays_unsettled() {
+    let (mut sys, home, _) = start();
+    let mut slice = buffer(&mut sys);
+    let writes = WriteCounter::new();
+    let mut client = StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+    let file = made(client.create_file(&mut sys, home, b"f", ANY));
+    let before = sys.generation();
+    sys.fate = Some(Fate::RequeuedToNonServing);
+    assert_eq!(
+        status(client.truncate(&mut sys, file, 9, ANY)),
+        Ok(V2Status::Corrupt)
+    );
+    assert!(writes.is_unsettled());
+    sys.restart();
+    assert_eq!(sys.generation(), before + 1, "it was applied");
+    assert_eq!(
+        status(client.create_file(&mut sys, home, b"g", ANY)),
+        PENDING
+    );
+    assert_eq!(status(client.truncate(&mut sys, file, 9, ANY)), OK);
+    assert_eq!(sys.generation(), before + 1, "nothing ran again");
+    assert_eq!(status(client.create_file(&mut sys, home, b"g", ANY)), OK);
+    assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
+}
+
+/// The known gap of `WriteCounter`: the instance that takes over a request already applied no
+/// longer finds what its capability reaches, and its `NotFound` is taken for a first send that
+/// did not run. No other write runs under the number, but the same call made again after one has
+/// moved the counter is applied a second time.
+#[test]
+fn a_requeued_write_answered_not_found_is_the_known_gap() {
+    let (mut sys, home, work) = start();
+    let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+    let writes = WriteCounter::new();
+    let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+    let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &writes).unwrap();
+    let file = made(a.create_file(&mut sys, home, b"f", ANY));
+    let before = sys.generation();
+    let scope = sys.scopes.0.borrow()[&HOME];
+    sys.fate = Some(Fate::RequeuedWithoutScope);
+    assert_eq!(
+        status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+        Ok(V2Status::NotFound)
+    );
+    assert_eq!(sys.generation(), before + 1, "it was applied");
     assert!(!writes.is_unsettled());
     assert_eq!(
         status(b.create_file(&mut sys, work, b"g", ANY)),
         Ok(V2Status::SequenceUsed)
     );
+    assert_eq!(sys.generation(), before + 1, "nothing ran");
+    sys.scopes.0.borrow_mut().insert(HOME, scope);
+    assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+    assert_eq!(sys.generation(), before + 2, "it ran a second time");
+    assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
+}
+
+/// Giving up a write whose re-send cannot be settled lets the next one out with its number,
+/// whether the abandoned one was recorded or not. A different write is refused if it was, and
+/// sent again runs under the next number; the abandoned call made again then is a new write.
+#[test]
+fn an_abandoned_write_leaves_its_number_to_the_next_one() {
+    for recorded in [true, false] {
+        let (mut sys, home, work) = start();
+        let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+        let writes = WriteCounter::new();
+        let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+        let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &writes).unwrap();
+        let file = made(a.create_file(&mut sys, home, b"f", ANY));
+        let before = sys.generation();
+        sys.fail_next_commit(recorded);
+        assert_eq!(
+            status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+            Ok(V2Status::UnknownOutcome)
+        );
+        let applied = before + u64::from(recorded);
+        assert_eq!(sys.generation(), applied);
+        let scope = sys.scopes.0.borrow_mut().remove(&HOME).unwrap();
+        assert_eq!(
+            status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+            Ok(V2Status::NotFound)
+        );
+        assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), PENDING);
+
+        writes.abandon_unsettled();
+        assert!(!writes.is_unsettled());
+        if recorded {
+            assert_eq!(
+                status(b.create_file(&mut sys, work, b"g", ANY)),
+                Ok(V2Status::SequenceUsed)
+            );
+            assert_eq!(sys.generation(), applied, "nothing ran");
+        }
+        assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+        assert_eq!(sys.generation(), applied + 1);
+
+        sys.scopes.0.borrow_mut().insert(HOME, scope);
+        assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+        assert_eq!(sys.generation(), applied + 2, "a new write");
+        let numbers: &[u64] = if recorded {
+            &[1, 2, 2, 2, 3, 4]
+        } else {
+            &[1, 2, 2, 2, 3]
+        };
+        assert_eq!(sys.writes(), numbers);
+    }
+}
+
+/// The abandoned call made again as the very next write gets the recorded outcome.
+#[test]
+fn an_abandoned_write_made_again_at_once_gets_its_recorded_outcome() {
+    let (mut sys, home, _) = start();
+    let mut slice = buffer(&mut sys);
+    let writes = WriteCounter::new();
+    let mut client = StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+    sys.fate = Some(Fate::AnswerLost);
+    assert!(client.create_file(&mut sys, home, b"f", ANY).is_err());
+    let generation = sys.generation();
+    writes.abandon_unsettled();
+    made(client.create_file(&mut sys, home, b"f", ANY));
     assert_eq!(sys.generation(), generation, "nothing ran");
-    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+    assert_eq!(status(client.remove(&mut sys, home, b"f", ANY)), OK);
+    assert_eq!(sys.writes(), [1, 1, 2]);
+}
+
+/// An abandoned request still on its way when the next write is sent: whichever the service
+/// takes first, one of the two runs under the number. (The kernel keeps a process to one queued
+/// request, so its queue never holds both; here the service is given them in either order.)
+#[test]
+fn an_abandoned_request_still_on_its_way_never_shares_its_number() {
+    for abandoned_first in [true, false] {
+        let (mut sys, home, _) = start();
+        let mut slice = buffer(&mut sys);
+        let writes = WriteCounter::new();
+        let mut client =
+            StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+        let before = sys.generation();
+        sys.fate = Some(Fate::Late);
+        assert!(client.create_file(&mut sys, home, b"old", ANY).is_err());
+        writes.abandon_unsettled();
+        if abandoned_first {
+            assert_eq!(sys.deliver_late(), V2Status::Ok);
+        }
+        let next = status(client.create_file(&mut sys, home, b"new", ANY));
+        if abandoned_first {
+            assert_eq!(next, Ok(V2Status::SequenceUsed));
+        } else {
+            assert_eq!(next, OK);
+            assert_eq!(sys.deliver_late(), V2Status::SequenceUsed);
+        }
+        assert_eq!(sys.generation(), before + 1, "one of them ran");
+        let ran: [&[u8]; 2] = if abandoned_first {
+            [b"old", b"new"]
+        } else {
+            [b"new", b"old"]
+        };
+        assert_eq!(status(client.lookup(&mut sys, home, ran[0])), OK);
+        assert_eq!(
+            status(client.lookup(&mut sys, home, ran[1])),
+            Ok(V2Status::NotFound)
+        );
+        // The counter goes on after the number either way.
+        assert_eq!(status(client.create_file(&mut sys, home, b"z", ANY)), OK);
+        assert_eq!(sys.writes(), [1, 1, 2]);
+    }
+
+    // The next write is refused unrecorded, and the abandoned one then runs under the number.
+    let (mut sys, home, work) = start();
+    let mut slice = buffer(&mut sys);
+    let writes = WriteCounter::new();
+    let mut client = StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+    let before = sys.generation();
+    sys.fate = Some(Fate::Late);
+    assert!(client.create_file(&mut sys, home, b"old", ANY).is_err());
+    writes.abandon_unsettled();
+    assert_eq!(
+        status(client.create_file(&mut sys, work, b"new", ANY)),
+        Ok(V2Status::NotFound)
+    );
+    assert_eq!(sys.deliver_late(), V2Status::Ok);
+    assert_eq!(
+        status(client.create_file(&mut sys, home, b"new", ANY)),
+        Ok(V2Status::SequenceUsed)
+    );
+    assert_eq!(sys.generation(), before + 1);
+    assert_eq!(status(client.create_file(&mut sys, home, b"new", ANY)), OK);
     assert_eq!(sys.writes(), [1, 1, 1, 2]);
 }

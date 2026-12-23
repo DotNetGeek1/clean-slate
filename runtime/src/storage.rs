@@ -782,21 +782,35 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 /// `COMMIT` and `OPEN_FOLDER` take no number.
 ///
 /// **What uses a number.** An answer with a non-zero generation was recorded: the next write
-/// takes the next number. An answer with generation 0 and a request refused before it was
-/// queued ([`Error::WouldBlock`] of a busy queue among them) were not: the next write, whatever
-/// it is, takes the same number. A `SequenceUsed` answer, and an `Invalid` one with the latest
-/// recorded number, did not run; the counter continues after the number they carry, and the
-/// caller sends the write again.
+/// takes the next number. A request refused before it was queued ([`Error::WouldBlock`] of a
+/// busy queue among them) uses none: the next write, whatever it is, takes the same number. So
+/// does a first send answered with generation 0, except those below. A `SequenceUsed` answer,
+/// and an `Invalid` one with the latest recorded number, did not run; the counter continues
+/// after the number they carry, and the caller sends the write again.
 ///
-/// **An unknown outcome.** After an `UnknownOutcome` answer, and after any error once the
-/// request was queued, the write may or may not have been applied and [`Self::is_unsettled`] is
-/// true. Making the identical call again (same operation, target, arguments and bytes, through
-/// the same capability handle, by any sharing client) re-sends it with its own number, and the
-/// answer is its outcome: the recorded one, or that of running once now. Until then every other
-/// write by a sharing client fails with [`Status::Pending`] and is not sent. A re-send that is
-/// refused at submit, fails again, or is answered `UnknownOutcome` or `Corrupt` (the service may
-/// answer that without looking for the record) leaves it unsettled, so a process that can no
-/// longer make the identical call (its handle is gone) sends no further write.
+/// **An unknown outcome.** The write may or may not have been applied, and
+/// [`Self::is_unsettled`] is true, after an `UnknownOutcome` answer, after a `Corrupt` one with
+/// generation 0 (a service that serves nothing gives it without looking for the record, also to a
+/// request the kernel queued again after an earlier instance had applied it), and after any
+/// error once the request was queued. Making the identical call again (same operation, target,
+/// arguments and bytes, through the same capability handle, by any sharing client) re-sends it
+/// with its own number. Until it is settled every other write by a sharing client fails with
+/// [`Status::Pending`] and is not sent.
+///
+/// **What settles it**: an answer to the re-send that proves the outcome. That is a recorded one
+/// (non-zero generation: the write's own outcome, or that of running once now), or a refusal
+/// that carries the latest recorded number. Every other answer with generation 0 leaves it
+/// unsettled, whatever its status: `NotFound`, `NoSpace` and `Invalid` can be given without
+/// looking for the record. So does a re-send refused at submit. A write whose re-send is never
+/// answered so, or can no longer be made (its handle is gone), stops every other write until
+/// the program calls [`Self::abandon_unsettled`]. Nothing gives up by itself.
+///
+/// **Known gap.** A first send answered `NotFound` or `NoSpace` with generation 0 is taken for a
+/// write that did not run. That is wrong if the storage service recorded it and exited before
+/// it completed the request, and the next instance, given the request again, no longer finds
+/// what the capability reaches (`NotFound`) or has no room for one more writing session
+/// (`NoSpace`): both are answered before the record is looked for. Making the call again after
+/// another write has moved the counter then applies it a second time.
 ///
 /// After number `u64::MAX` is used, every write fails with [`Error::Gone`] and is not sent.
 ///
@@ -850,6 +864,22 @@ impl WriteCounter {
         self.unsettled.get().is_some()
     }
 
+    /// Gives up the unsettled write: the program accepts not knowing whether it was applied, and
+    /// other writes may go out again. With nothing unsettled it does nothing.
+    ///
+    /// The write's number is taken neither for used nor for free: the next write goes out with
+    /// it. If the service recorded the abandoned write, a different write is answered
+    /// `SequenceUsed` and does not run, the counter moves on, and the caller sends it again; the
+    /// identical write gets the recorded outcome. If it recorded nothing, the next write runs
+    /// under the number. The service runs at most one write under a number, in whichever order
+    /// it meets the two.
+    ///
+    /// **Once another write has moved the counter, making the abandoned call again is a new
+    /// write and can apply it a second time.** Look at what is stored first.
+    pub fn abandon_unsettled(&self) {
+        self.unsettled.set(None);
+    }
+
     /// The number `write` goes out with, and whether it is a re-send. It is unsettled from here
     /// until [`Self::not_sent`] or [`Self::answered`] says otherwise.
     fn begin(&self, write: SentWrite) -> Result<(u64, bool), Error> {
@@ -877,12 +907,20 @@ impl WriteCounter {
             .ok()
             .map(u64::from_le_bytes);
         let next = match (completion.status, completion.generation, latest) {
-            // Contradictory with generation 0, except the unknown outcome: nothing is settled.
-            (V2Status::Ok | V2Status::UnknownOutcome | V2Status::SequenceUsed, 0, _) => return,
-            // A service that serves nothing answers this without looking for the record.
-            (V2Status::Corrupt, 0, _) if resend => return,
+            // Unknown (`Corrupt` is given without looking for the record), or contradictory
+            // with generation 0: nothing is settled.
+            (
+                V2Status::Ok
+                | V2Status::Corrupt
+                | V2Status::UnknownOutcome
+                | V2Status::SequenceUsed,
+                0,
+                _,
+            ) => return,
             // A gap: the latest recorded number is another one.
             (V2Status::Invalid, 0, Some(latest)) => latest.checked_add(1),
+            // A refusal does not say what became of an earlier send.
+            (_, 0, _) if resend => return,
             (_, 0, _) => Some(number),
             (V2Status::SequenceUsed, _, Some(latest)) => latest.max(number).checked_add(1),
             _ => number.checked_add(1),
@@ -2380,7 +2418,7 @@ mod tests {
             (|h, _| answered(h, V2Status::Invalid, 0, &[]), 2),
             (|h, _| answered(h, V2Status::NotFound, 0, &[]), 2),
             (|h, _| answered(h, V2Status::NoSpace, 0, &[]), 2),
-            (|h, _| answered(h, V2Status::Corrupt, 0, &[]), 2),
+            (|h, _| answered(h, V2Status::Corrupt, 6, &[]), 3),
             (
                 |h, _| answered(h, V2Status::SequenceUsed, 6, &7u64.to_le_bytes()),
                 8,
@@ -2448,6 +2486,10 @@ mod tests {
                 Ok(V2Status::UnknownOutcome),
             ),
             (lost, Err(Error::Failed(STATUS_EIO))),
+            (
+                |h, _| answered(h, V2Status::Corrupt, 0, &[]),
+                Ok(V2Status::Corrupt),
+            ),
         ] {
             let (mut sys, mut buffer) = v2_kernel(first);
             let writes = WriteCounter::new();
@@ -2489,11 +2531,17 @@ mod tests {
                 Err(Error::WouldBlock)
             );
             assert!(writes.is_unsettled());
-            for answer in [
+            let answers = [
                 unknown as fn(&V2Header, &[u8]) -> std::vec::Vec<u8>,
                 lost,
                 |h, _| answered(h, V2Status::Corrupt, 0, &[]),
-            ] {
+                |h, _| answered(h, V2Status::NotFound, 0, &[]),
+                |h, _| answered(h, V2Status::Stale, 0, &[]),
+                |h, _| answered(h, V2Status::NoSpace, 0, &[]),
+                |h, _| answered(h, V2Status::Invalid, 0, &[]),
+                |h, _| answered(h, V2Status::Unsupported, 0, &[]),
+            ];
+            for answer in answers {
                 sys.answer = answer;
                 let _ = write(&mut sys, &mut buffer, &writes, b"data");
                 assert!(writes.is_unsettled());
@@ -2507,8 +2555,64 @@ mod tests {
             same.write_at(&mut sys, FILE, 0, b"data", u64::MAX).unwrap();
             assert!(!writes.is_unsettled());
             write(&mut sys, &mut buffer, &writes, b"next").unwrap();
-            assert_eq!(sequences(&sys), [1, 1, 1, 1, 1, 2]);
+            let mut sent = std::vec![1; 2 + answers.len()];
+            sent.push(2);
+            assert_eq!(sequences(&sys), sent);
         }
+    }
+
+    /// #550: a refusal that carries the latest recorded number, and a recorded failure, settle a
+    /// re-send.
+    #[test]
+    fn a_resend_is_settled_by_an_answer_that_proves_its_outcome() {
+        type Answer = fn(&V2Header, &[u8]) -> std::vec::Vec<u8>;
+        // Each answer, and the number of the write after it. The re-sent write has number 1.
+        let answers: [(Answer, u64); 4] = [
+            (|h, _| answered(h, V2Status::NotFound, 6, &[]), 2),
+            (|h, _| answered(h, V2Status::Corrupt, 6, &[]), 2),
+            (
+                |h, _| answered(h, V2Status::SequenceUsed, 6, &7u64.to_le_bytes()),
+                8,
+            ),
+            (
+                |h, _| answered(h, V2Status::Invalid, 0, &4u64.to_le_bytes()),
+                5,
+            ),
+        ];
+        for (index, (answer, next)) in answers.into_iter().enumerate() {
+            let (mut sys, mut buffer) = v2_kernel(unknown);
+            let writes = WriteCounter::new();
+            write(&mut sys, &mut buffer, &writes, b"data").unwrap();
+            sys.answer = answer;
+            write(&mut sys, &mut buffer, &writes, b"data").unwrap();
+            assert!(!writes.is_unsettled(), "answer {index}");
+            sys.answer = recorded;
+            write(&mut sys, &mut buffer, &writes, b"next").unwrap();
+            assert_eq!(sequences(&sys), [1, 1, next], "answer {index}");
+        }
+    }
+
+    /// #550: giving up lets another write out with the unsettled one's number, and changes
+    /// nothing when nothing is unsettled.
+    #[test]
+    fn abandoning_keeps_the_number_for_the_next_write() {
+        let (mut sys, mut buffer) = v2_kernel(recorded);
+        let writes = WriteCounter::new();
+        writes.abandon_unsettled();
+        write(&mut sys, &mut buffer, &writes, b"a").unwrap();
+        writes.abandon_unsettled();
+        sys.answer = lost;
+        assert!(write(&mut sys, &mut buffer, &writes, b"b").is_err());
+        sys.answer = recorded;
+        assert_eq!(write(&mut sys, &mut buffer, &writes, b"c"), PENDING);
+        writes.abandon_unsettled();
+        assert!(!writes.is_unsettled());
+        // The abandoned write was recorded: this one did not run.
+        sys.answer = |h, _| answered(h, V2Status::SequenceUsed, 6, &2u64.to_le_bytes());
+        write(&mut sys, &mut buffer, &writes, b"c").unwrap();
+        sys.answer = recorded;
+        write(&mut sys, &mut buffer, &writes, b"c").unwrap();
+        assert_eq!(sequences(&sys), [1, 2, 2, 3]);
     }
 
     /// #550: the numbers end at `u64::MAX`; they never start again.
