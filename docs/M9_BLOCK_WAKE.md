@@ -35,8 +35,8 @@ Each thread’s `kernel_stack_top` is published to `SYSCALL_KERNEL_STACK_TOP` on
 `block_current_thread_with_resume` takes a `BlockedResume` that decides how the blocked syscall completes:
 
 - `NativeOutcome`: `RAX` is the encoded #145 outcome (`WOKEN` / `TIMEOUT` / `CANCEL`). `NET_SUBOP_WAIT_WORK` uses it.
-- `RestartSyscall { nr, timeout_rax }`: a wake or cancel re-executes the syscall, and a timeout returns `timeout_rax`. Used, for example, by `NET_SUBOP_POLL` and by the storage service's `OBJECT_SUBOP_SERVICE_NEXT`, which blocks on the object-service work key (`0x47 << 56`) with no deadline while the queue is empty.
-- `RetrySyscall { nr }`: every outcome, the timeout included, re-executes the syscall, so the handler owns its deadline. The virtio-blk completion wait uses it: the block request syscall blocks on `0x48 << 56` with a 5 s `MonotonicNs` deadline, and the re-executed syscall either harvests the completion or fails the in-flight request closed (see [ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering)).
+- `RestartSyscall { nr, timeout_rax }`: a wake or cancel re-executes the syscall, and a timeout returns `timeout_rax`. Used, for example, by `NET_SUBOP_POLL` and by the storage service's `OBJECT_SUBOP_SERVICE_NEXT`, which blocks on the object-service work key (`0x47 << 56`) while the queue is empty, when its caller gave no deadline.
+- `RetrySyscall { nr }`: every outcome, the timeout included, re-executes the syscall, so the handler owns its deadline. The virtio-blk completion wait uses it: the block request syscall blocks on `0x48 << 56` with a 5 s `MonotonicNs` deadline, and the re-executed syscall either harvests the completion or fails the in-flight request closed (see [ARCHITECTURE.md](ARCHITECTURE.md#m5-storage-layering)). `OBJECT_SUBOP_SERVICE_NEXT` with a deadline (#550) uses it too, so work that comes between the expiry and the service's next run is answered before the timeout.
 
 ## Capacity
 
