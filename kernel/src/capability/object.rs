@@ -1755,8 +1755,9 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
 /// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
 /// no process has, straight into the queue with no capability check, so that its slot stays
 /// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
-/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`.
-#[cfg(feature = "m9-userspace-self-test")]
+/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`. The clock
+/// lane (#550) queues the storage service's work this way.
+#[cfg(any(feature = "m9-userspace-self-test", feature = "m10-clock-self-test"))]
 pub(crate) fn hold_client_slot_for_self_test(holder: HolderId) -> Result<u64, SyscallQueueError> {
     queue_mut().submit(holder, OBJECT_OP_READ, 0, 0, &[])
 }

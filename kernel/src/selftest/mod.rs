@@ -25,6 +25,8 @@ pub(crate) mod m2_kernel_guards;
 pub(crate) mod boot_wait;
 #[cfg(feature = "m10-clock-self-test")]
 pub(crate) mod m10_clock;
+#[cfg(feature = "m10-clock-self-test")]
+mod m10_clock_service_next;
 #[cfg(feature = "m10-framebuffer-self-test")]
 pub(crate) mod m10_framebuffer;
 #[cfg(feature = "m10-input-self-test")]
