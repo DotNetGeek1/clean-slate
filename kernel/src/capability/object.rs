@@ -929,7 +929,9 @@ impl ObjectRequestQueue {
         self.next_request(false, HolderId(0))
     }
 
-    /// The next pending request, now in service with `server`. `takes_session_ends` (#710):
+    /// The oldest pending request, now in service with `server`. Ids only rise and a request
+    /// that goes back to pending keeps its own, so the oldest has the smallest, whatever its
+    /// slot: a free slot is taken again by whoever submits next. `takes_session_ends` (#710):
     /// the storage service asking takes session ends, so a v2 request's session is one whose
     /// end it is told ([`session::SessionEnds::served`]).
     fn next_request(
@@ -940,7 +942,10 @@ impl ObjectRequestQueue {
         let index = self
             .slots
             .iter()
-            .position(|slot| slot.state == SlotState::Pending)?;
+            .enumerate()
+            .filter(|(_, slot)| slot.state == SlotState::Pending)
+            .min_by_key(|(_, slot)| slot.request_id)?
+            .0;
         self.slots[index].state = SlotState::InService;
         self.slots[index].server = server;
         let slot = &self.slots[index];
@@ -6978,6 +6983,78 @@ mod tests {
         // A client's slot freed: the next client gets it.
         queue.reclaim_for_holder(clients[0]);
         queue.submit(clients[2], OBJECT_OP_READ, 1, 0, &[]).unwrap();
+    }
+
+    /// #550: requests are handed out oldest first, whatever slot each is in. Two clients that
+    /// submit again as soon as they are answered, each while the service works for the other,
+    /// always take back the two lowest slots; the audit service's and the package loader's
+    /// requests, admitted meanwhile into the slots above, are still served before every request
+    /// submitted after them.
+    #[test]
+    fn clients_that_submit_again_do_not_overtake_older_requests() {
+        let mut queue = ObjectRequestQueue::new();
+        let (audit_service, caller) = (HolderId(70), HolderId(75));
+        queue.set_audit_service(audit_service);
+        let clients = [HolderId(71), HolderId(72)];
+        let submit = |queue: &mut ObjectRequestQueue, client| {
+            queue.submit(client, OBJECT_OP_READ, 1, 0, &[]).unwrap()
+        };
+        let first = [
+            submit(&mut queue, clients[0]),
+            submit(&mut queue, clients[1]),
+        ];
+        let persisted = queue
+            .submit_native_at(audit_service, OBJECT_OP_WRITE_AT, 7, 0, 0, b"record")
+            .unwrap();
+        let load = queue
+            .submit_kernel_load_at(caller, OBJECT_OP_READ_AT, 3, 0, 0, &[0; 4])
+            .unwrap();
+
+        // The client answered last, which polls and submits again during the next request.
+        let mut answered = None;
+        let mut served = std::vec::Vec::new();
+        for _ in 0..8 {
+            let request_id = queue.service_next().expect("a pending request").request_id;
+            if let Some((client, done)) = answered.take() {
+                assert_eq!(queue.poll(client, done, &mut []), Ok(0));
+                submit(&mut queue, client);
+            }
+            let slot = queue
+                .slots
+                .iter()
+                .find(|slot| slot.request_id == request_id)
+                .unwrap();
+            if clients.contains(&slot.client) {
+                answered = Some((slot.client, request_id));
+            }
+            queue.service_complete(request_id, 0, &[]).unwrap();
+            served.push(request_id);
+        }
+        assert_eq!(served[..4], [first[0], first[1], persisted, load]);
+        assert!(served.is_sorted(), "{served:?}");
+    }
+
+    /// #550: a request that goes back to pending keeps its id, so it is handed out again before
+    /// one submitted while it was in service, even one in a lower slot: after the service exits
+    /// with it, and after a frame that could not be written.
+    #[test]
+    fn a_request_that_goes_back_to_pending_is_handed_out_before_a_newer_one() {
+        let mut queue = ObjectRequestQueue::new();
+        let (first, second) = (HolderId(71), HolderId(72));
+        let done = queue.submit(first, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        let older = queue.submit(second, OBJECT_OP_READ, 2, 0, &[]).unwrap();
+        assert_eq!(queue.service_next().unwrap().request_id, done);
+        queue.service_complete(done, 0, &[]).unwrap();
+        assert_eq!(queue.service_next().unwrap().request_id, older);
+        assert_eq!(queue.poll(first, done, &mut []), Ok(0));
+        let newer = queue.submit(first, OBJECT_OP_READ, 1, 0, &[]).unwrap();
+        assert_eq!(queue.slots[0].request_id, newer, "in the lower slot");
+
+        assert_eq!(queue.requeue_in_service(), 1);
+        assert_eq!(queue.service_next().unwrap().request_id, older);
+        queue.return_to_pending(older);
+        assert_eq!(queue.service_next().unwrap().request_id, older);
+        assert_eq!(queue.service_next().unwrap().request_id, newer);
     }
 
     /// #665: the loader and the audit service each keep their slot from each other. With a
