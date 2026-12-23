@@ -1631,7 +1631,11 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             return 0;
         }
         let body = &mut out[V2_COMPLETION_BYTES..capacity];
-        let (status, generation, returned) = match self.answer(request, input, body) {
+        let answer = self.answer(request, input, body);
+        // Here and not in `answer`, so that none of its early returns leaves a closed or poisoned
+        // coordinator unseen: every later request would stop before anything looked again.
+        self.check_health();
+        let (status, generation, returned) = match answer {
             Ok((generation, returned)) => (V2Status::Ok, generation, returned),
             Err(Answer {
                 status,
@@ -1913,8 +1917,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         self.refusals.clear();
     }
 
-    /// Reports a fail-closed cleanup or suspended housekeeping once, and reopens after a
-    /// poisoned commit.
+    /// Reports a coordinator that failed closed, or suspended housekeeping, once, and reopens
+    /// after a poisoned commit. Whatever may have closed or poisoned the coordinator is followed
+    /// by this: a request, a session end, a scheduled step, a start and a reopen.
     fn check_health(&mut self) {
         let State::Serving(coordinator) = &mut self.state else {
             return;
@@ -2001,6 +2006,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 }
                 self.state = State::Serving(Box::new(coordinator));
                 self.check_backlog();
+                // The resumed coordinator may have found the volume damaged and be closed. It is
+                // not poisoned, so this does not come back here.
+                self.check_health();
             }
             Err(error) => {
                 self.notice(Notice::OpenFailed(error.error));
@@ -2011,7 +2019,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     }
 
     /// The scope the attested capability reaches (#706). Damage, found by the lookup or answered
-    /// by the resolver, closes the volume here, and is reported, before anything is answered.
+    /// by the resolver, closes the volume here, before anything is answered.
     fn resolve(&mut self, attested: &Attested) -> Result<Scope, Answer> {
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
@@ -2027,7 +2035,6 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             coordinator.close_on_damaged_aliases();
         }
         if coordinator.cleanup_error().is_some() {
-            self.check_health();
             return Err(Answer::status(V2Status::Corrupt));
         }
         match found {
@@ -2131,7 +2138,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let session = SessionId::new(coordinator.boot_epoch(), attested.session);
         let revision =
             (header.expected_revision != V2_NO_REVISION_CHECK).then_some(header.expected_revision);
-        let result = match header.op {
+        match header.op {
             // Every mutation is durable when it completes: nothing is pending.
             V2Op::Commit => Ok((coordinator.volume().generation(), 0)),
             V2Op::Lookup | V2Op::List | V2Op::ReadAt => {
@@ -2174,9 +2181,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                 }
                 result
             }
-        };
-        self.check_health();
-        result
+        }
     }
 }
 

@@ -11,7 +11,7 @@ mod slatefs_testkit;
 use std::cell::Cell;
 use std::rc::Rc;
 
-use clean_slate_block::fault_device::{FaultConfig, FaultDevice};
+use clean_slate_block::fault_device::{FailedFlush, FaultConfig, FaultDevice};
 use clean_slate_block::{BlockDevice, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_native_abi::directory::{
     DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
@@ -22,9 +22,10 @@ use clean_slate_native_abi::storage_v2::{
 };
 use clean_slate_store::slatefs::{
     alias_forward_key, check_outcome_records, check_volume_namespace, commit_objects, format,
-    Alias, AliasLookup, DatasetClass, Features, MountOptions, ObjectError, ObjectInfo, ObjectKind,
-    ObjectWriter, Scope, Volume, INCOMPAT_FIXED_ALIASES, MAX_SESSIONS, OBJECT_ID_BASE, PAGE_SIZE,
-    RECORD_VERSION, SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
+    outcome_key, Alias, AliasLookup, DatasetClass, Features, MountOptions, ObjectError, ObjectInfo,
+    ObjectKind, ObjectWriter, Orphan, OrphanKind, Scope, SessionId, Volume, INCOMPAT_FIXED_ALIASES,
+    MAX_SESSIONS, OBJECT_ID_BASE, PAGE_SIZE, RECORD_VERSION, SECURITY_ALIAS_TAG,
+    SECURITY_TOMBSTONE_TAG, TOMBSTONE_DELETED,
 };
 use clean_slate_store::slatefs_probe_disk::{format_probe_disk, ProbeDisk, OTHER_FILE_BYTES};
 use clean_slate_store::slatefs_service::{
@@ -682,19 +683,27 @@ fn a_volume_without_the_alias_feature_is_refused_and_not_written() {
 /// The volume is closed to every client, said once, with the alias records as the reason; the ends
 /// that waited (`dropped` so far) are the kernel's to deliver again, and nothing is written.
 fn assert_closed<R: CapabilityScopes>(service: &mut Service<R>, dropped: u64, what: &str) {
+    let told = [Notice::AliasesDamaged(ObjectError::Corrupt)];
+    assert_closed_telling(service, &told, dropped, what);
+}
+
+/// [`assert_closed`], with everything the person is told: the last of `told` is the reason.
+fn assert_closed_telling<R: CapabilityScopes>(
+    service: &mut Service<R>,
+    told: &[Notice],
+    dropped: u64,
+    what: &str,
+) {
     let coordinator = service.coordinator().unwrap();
     assert_eq!(
         coordinator.cleanup_error(),
         Some(ObjectError::Corrupt),
         "{what}"
     );
-    assert!(coordinator.aliases_damaged(), "{what}");
+    let aliases = matches!(told.last(), Some(Notice::AliasesDamaged(_)));
+    assert_eq!(coordinator.aliases_damaged(), aliases, "{what}");
     let before = traces(service);
-    assert_eq!(
-        service.take_notices(),
-        vec![Notice::AliasesDamaged(ObjectError::Corrupt)],
-        "{what}"
-    );
+    assert_eq!(service.take_notices(), told, "{what}");
     // Those that asked before and those that never did, through every capability.
     for capability in [PROBE, HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID] {
         for session in [7, 8, 70] {
@@ -704,7 +713,7 @@ fn assert_closed<R: CapabilityScopes>(service: &mut Service<R>, dropped: u64, wh
             }
         }
     }
-    assert_eq!(service.ended_sessions(), (0, 0), "{what}");
+    assert_eq!(service.ended_sessions().1, 0, "{what}");
     assert_eq!(service.stats().ends_dropped, dropped, "{what}");
     service.session_ended(47, 7);
     assert_eq!(service.stats().ends_dropped, dropped + 1, "{what}");
@@ -890,12 +899,110 @@ fn damage_met_by_a_session_end_or_a_step_is_reported_as_the_alias_records() {
     }
 }
 
+/// Damage that is on the volume, but not yet met, when a client's commit through another folder's
+/// capability has an unknown outcome: the volume opened again after it is closed, which the person
+/// is told with the reason, and the ends that waited are dropped, one the old coordinator had
+/// taken included.
+#[test]
+fn damage_met_by_the_reopen_after_an_unknown_outcome_is_reported_too() {
+    for orphan in [false, true] {
+        let what = format!("orphan {orphan}");
+        let (device, made) = probe_disk();
+        let (mut service, _) = busy(&device);
+        let home = |session| through(HOME_DIRECTORY_ID, session);
+        let create = |sequence| on(V2Op::CreateFile, sequence, (HOME_DIRECTORY_ID, 0));
+        for session in [10, 11] {
+            let name = format!("of{session}");
+            let reply = send(&mut service, home(session), create(1), name.as_bytes());
+            assert_eq!(reply.status(), V2Status::Ok);
+        }
+        service.session_ended(50, 10);
+        assert_eq!(service.ended_sessions(), (1, 1));
+        let reason = if orphan {
+            plant_orphan(&mut service, &made.other_file);
+            Notice::CleanupFailedClosed(ObjectError::Corrupt)
+        } else {
+            plant_fence(&mut service, &made.probe);
+            Notice::AliasesDamaged(ObjectError::Corrupt)
+        };
+        let flush = device.inner.flush_count();
+        device.inner.configure(|config| {
+            config.failed_flushes = vec![FailedFlush {
+                flush,
+                error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+            }];
+        });
+        let reply = send(&mut service, home(11), create(2), b"a");
+        refused(&reply, V2Status::UnknownOutcome, &what);
+        assert_closed_telling(&mut service, &[Notice::Reopened, reason], 2, &what);
+        assert_eq!(service.ended_sessions(), (1, 0), "{what}");
+    }
+}
+
+/// Damage a request meets after its capability resolved, where a session's first mutation looks for
+/// the session's outcome record: that record's leaf holds the first alias records as well, and the
+/// probe's own are in another.
+#[test]
+fn damage_met_by_an_admission_closes_the_volume_and_is_reported() {
+    let (device, made) = probe_disk();
+    let mut volume = Volume::mount(device.clone(), MountOptions::default()).unwrap();
+    let other = Scope::dataset(made.other.dataset);
+    for batch in 0..10 {
+        commit_objects(&mut volume, &ServiceNames, |w| {
+            for n in batch * 20..(batch + 1) * 20 {
+                let name = format!("f{n:03}");
+                let file = w.create(
+                    &other,
+                    made.other.object,
+                    name.as_bytes(),
+                    ObjectKind::File,
+                    None,
+                )?;
+                w.create_alias(0x10_0000 + n, other.dataset, file.id, file.epoch)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    drop(volume);
+    let (mut service, _) = busy(&device);
+    // Fences of nothing, between the records that resolving reads and the outcome records.
+    let fences: Vec<_> = (0..100).map(|n| [u64::MAX, n, 1]).collect();
+    plant_fences(&mut service, &fences);
+    let coordinator = service.coordinator_mut().unwrap();
+    let session = SessionId::new(coordinator.boot_epoch(), 5000);
+    let volume = coordinator.volume_mut();
+    let security = volume.security().unwrap();
+    let mut leaf = |key: &[u8]| {
+        let path = security.path(&mut volume.reader().unwrap(), key);
+        *path.unwrap().last().unwrap()
+    };
+    let shared = leaf(&outcome_key(&session));
+    assert_eq!(shared, leaf(&alias_forward_key(0x10_0000)));
+    assert_eq!(shared, leaf(&[SECURITY_ALIAS_TAG]));
+    empty_cache(&mut service, &device);
+    device.flip(shared);
+    let coordinator = service.coordinator_mut().unwrap();
+    assert_eq!(
+        coordinator.resolve_alias(PROBE),
+        Ok(AliasLookup::Found(made.probe))
+    );
+    assert_eq!(service.take_notices(), vec![]);
+    let create = on(V2Op::CreateFile, 1, (PROBE, 0));
+    let reply = send(&mut service, through(PROBE, 5000), create, b"a");
+    refused(&reply, V2Status::Corrupt, "admission");
+    // Resolved and bound: what refused it came after.
+    assert_eq!(service.bindings_of(5000), (None, Some(5040)));
+    assert_closed(&mut service, 1, "admission");
+}
+
 /// Fences the folder `alias` names, which no writer does, below every check of the object layer.
 fn plant_fence(service: &mut Service, alias: &Alias) {
-    let mut key = vec![SECURITY_TOMBSTONE_TAG];
-    for word in [alias.dataset, alias.object, alias.epoch] {
-        key.extend_from_slice(&word.to_be_bytes());
-    }
+    plant_fences(service, &[[alias.dataset, alias.object, alias.epoch]]);
+}
+
+/// Fences each `[dataset, object, epoch]` in one commit.
+fn plant_fences(service: &mut Service, fenced: &[[u64; 3]]) {
     let volume = service.coordinator_mut().unwrap().volume_mut();
     volume
         .commit(|tx| {
@@ -904,6 +1011,35 @@ fn plant_fence(service: &mut Service, alias: &Alias) {
             value.extend_from_slice(&parts.generation.to_le_bytes());
             value.extend_from_slice(&0u64.to_le_bytes());
             value.push(TOMBSTONE_DELETED);
+            for words in fenced {
+                let mut key = vec![SECURITY_TOMBSTONE_TAG];
+                for word in words {
+                    key.extend_from_slice(&word.to_be_bytes());
+                }
+                parts
+                    .security
+                    .insert(parts.store, parts.space, parts.generation, &key, &value)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// An orphan record that says the live, named `file` is unlinked: an inconsistent orphan state.
+fn plant_orphan(service: &mut Service, file: &ObjectInfo) {
+    let orphan = Orphan {
+        dataset: file.dataset,
+        object: file.id,
+        epoch: file.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    let (key, value) = (orphan.key(), orphan.encode());
+    let volume = service.coordinator_mut().unwrap().volume_mut();
+    volume
+        .commit(|tx| {
+            let parts = tx.parts();
             parts
                 .security
                 .insert(parts.store, parts.space, parts.generation, &key, &value)
