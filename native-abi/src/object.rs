@@ -25,7 +25,12 @@ pub const OBJECT_SUBOP_SUBMIT: u64 = 1;
 pub const OBJECT_SUBOP_POLL: u64 = 2;
 /// The storage service's next request. `rsi` = service role handle, `rdx` = request frame
 /// output, `r10`/`r8` = the service's staging area and its length: a staged `WRITE_AT`'s
-/// bytes are copied there (#312).
+/// bytes are copied there (#312). `r9` = the mode and an optional deadline
+/// ([`ServiceNextArgs`](crate::storage_session::ServiceNextArgs)); 0 takes requests only and
+/// waits without a deadline. Returns 1 with a request in the frame, 2 with a session end in it
+/// ([`OBJECT_SERVICE_NEXT_GOT_SESSION_END`](crate::storage_session::OBJECT_SERVICE_NEXT_GOT_SESSION_END)),
+/// 0 for a stop notice, or 3 when the deadline passed
+/// ([`OBJECT_SERVICE_NEXT_TIMED_OUT`](crate::storage_session::OBJECT_SERVICE_NEXT_TIMED_OUT)).
 pub const OBJECT_SUBOP_SERVICE_NEXT: u64 = 3;
 /// Completes a request. `rsi` = service role handle, `rdx` = request id, `r10` = status,
 /// `r8`/`r9` = completion payload: at most [`OBJECT_MAX_PAYLOAD_BYTES`], or for a staged
