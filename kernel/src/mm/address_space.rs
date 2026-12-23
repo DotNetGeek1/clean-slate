@@ -3,6 +3,7 @@
 //! address space down. Owns `KERNEL_ROOT_FRAME`.
 
 use crate::arch::x86_64::cpu::without_write_protect;
+use crate::arch::x86_64::guarded_stack::lowest_nonzero_offset;
 use crate::diagnostics::serial::serial_write_line;
 use crate::mm::align_down;
 use crate::mm::carve_out_shared::{
@@ -101,9 +102,9 @@ struct GuardedStack {
     pages: u64,
 }
 
-/// How deep a user stack was used: the distance from its top to its lowest non-zero word. A
+/// How deep a user stack was used: the distance from its top to its lowest non-zero byte. A
 /// lower bound: use deeper than `at_least` that left only zeroes does not show.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StackUse {
     pub(crate) at_least: u64,
     pub(crate) bytes: u64,
@@ -113,18 +114,6 @@ impl core::fmt::Display for StackUse {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(f, "stack>={}/{}", self.at_least, self.bytes)
     }
-}
-
-/// Byte offset of the lowest non-zero word of the page at `frame_address`, read through the
-/// kernel's own mapping of it.
-///
-/// # Safety
-/// `frame_address` must be the page-aligned address of allocated memory nothing is writing.
-unsafe fn lowest_nonzero_word(frame_address: u64) -> Option<u64> {
-    let words = phys_to_virt(frame_address) as *const u64;
-    (0..PAGE_SIZE / 8)
-        .find(|&word| unsafe { words.add(word as usize).read_volatile() } != 0)
-        .map(|word| word * 8)
 }
 
 type SmallUserMappingTable = [OwnedUserMapping; SMALL_ADDRESS_SPACE_USER_MAPPINGS];
@@ -400,8 +389,15 @@ impl ProcessAddressSpace {
             .iter()
             .filter(|mapping| (stack.base..top).contains(&mapping.virtual_address))
             .filter_map(|mapping| {
-                unsafe { lowest_nonzero_word(mapping.frame_address) }
-                    .map(|offset| mapping.virtual_address + offset)
+                // SAFETY: a tracked mapping's frame is a whole page this address space owns,
+                // and the process that could write to it no longer runs.
+                unsafe {
+                    lowest_nonzero_offset(
+                        phys_to_virt(mapping.frame_address) as *const u8,
+                        PAGE_SIZE as usize,
+                    )
+                }
+                .map(|offset| mapping.virtual_address + offset as u64)
             })
             .min();
         Some(StackUse {
@@ -957,21 +953,22 @@ mod tests {
     struct TestPage([u64; PAGE_SIZE as usize / 8]);
 
     /// The stack reading on a synthetic stack of three pages whose neighbours are not zero: the
-    /// lowest non-zero word counts, wherever it is, and nothing outside the stack does.
+    /// lowest non-zero byte counts, wherever it is, and nothing outside the stack does.
     #[test]
-    fn the_stack_reading_is_the_lowest_nonzero_word_of_the_stack_pages_only() {
+    fn the_stack_reading_is_the_lowest_nonzero_byte_of_the_stack_pages_only() {
         const BASE: u64 = 0x10_2000;
         const PAGES: u64 = 3;
         const BYTES: u64 = PAGES * PAGE_SIZE;
-        // (page, word) pairs written, and the depth they read as.
-        type Case = (&'static [(usize, usize)], u64);
-        const CASES: [Case; 6] = [
+        // (page, word, value) written, and the depth they read as.
+        type Case = (&'static [(usize, usize, u64)], u64);
+        const CASES: [Case; 7] = [
             (&[], 0),
-            (&[(2, 511)], 8),
-            (&[(2, 0)], PAGE_SIZE),
-            (&[(1, 1), (2, 5)], 2 * PAGE_SIZE - 8),
-            (&[(0, 511), (1, 0), (2, 0)], 2 * PAGE_SIZE + 8),
-            (&[(0, 0)], BYTES),
+            (&[(2, 511, 1)], 8),
+            (&[(2, 511, 1 << 56)], 1),
+            (&[(2, 0, 1)], PAGE_SIZE),
+            (&[(1, 1, 1), (2, 5, 1)], 2 * PAGE_SIZE - 8),
+            (&[(0, 511, 1), (1, 0, 1), (2, 0, 1)], 2 * PAGE_SIZE + 8),
+            (&[(0, 0, 1)], BYTES),
         ];
         let _pool = POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         for (written, at_least) in CASES {
@@ -980,8 +977,8 @@ mod tests {
             let mut stack: std::vec::Vec<_> = (0..PAGES)
                 .map(|_| std::boxed::Box::new(TestPage([0; 512])))
                 .collect();
-            for &(page, word) in written {
-                stack[page].0[word] = 1;
+            for &(page, word, value) in written {
+                stack[page].0[word] = value;
             }
             let frame = |page: &TestPage| core::ptr::from_ref(page) as u64;
             let mut space = ProcessAddressSpace::new(0x1000).expect("space");

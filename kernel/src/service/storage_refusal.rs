@@ -68,13 +68,24 @@ pub(crate) fn log_ended_service_stack(pid: u64, stack: StackUse) {
     ));
 }
 
+/// The stack field of the exit line. An instance whose launch recorded no stack says so.
+struct ExitStack(Option<StackUse>);
+
+impl core::fmt::Display for ExitStack {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match &self.0 {
+            Some(stack) => write!(f, "{stack}"),
+            None => f.write_str("stack=unrecorded"),
+        }
+    }
+}
+
 /// The stack use of the exiting instance `pid`, taken so its teardown does not report it again.
-fn take_stack_use(pid: u64) -> StackUse {
+fn take_stack_use(pid: u64) -> Option<StackUse> {
     unsafe { process_registry_mut() }
         .get_mut(pid)
         .and_then(|process| process.resource_domain.address_space_mut())
         .and_then(|address_space| address_space.take_stack_use())
-        .unwrap_or_default()
 }
 
 /// Logs the refusal recorded by `pid`, which must be the current process and the exiting storage
@@ -90,7 +101,7 @@ fn log_exiting_service_refusal(pid: u64) {
                     report.aux_status,
                     report.heap_address,
                     report.heap_bytes,
-                    take_stack_use(pid)
+                    ExitStack(take_stack_use(pid))
                 ));
             }
         }
@@ -103,6 +114,19 @@ fn log_exiting_service_refusal(pid: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_stack_record_is_named_and_not_a_reading() {
+        let used = |at_least| {
+            ExitStack(Some(StackUse {
+                at_least,
+                bytes: 65_536,
+            }))
+        };
+        assert_eq!(std::format!("{}", used(11_160)), "stack>=11160/65536");
+        assert_eq!(std::format!("{}", used(0)), "stack>=0/65536");
+        assert_eq!(std::format!("{}", ExitStack(None)), "stack=unrecorded");
+    }
 
     #[test]
     fn zero_is_no_refusal() {
