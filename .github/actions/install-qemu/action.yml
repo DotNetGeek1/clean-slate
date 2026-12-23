@@ -26,12 +26,17 @@ runs:
         bash "$GITHUB_ACTION_PATH/check-candidates.sh" $packages
         mkdir -p "$ARCHIVES"
         # Each line is 'URI' file size HASH; the URI (the mirror) is left out of the key.
-        sudo apt-get install -y --print-uris -o Dir::Cache::Archives="$ARCHIVES" $packages \
+        # Without ForceHash apt prints an MD5Sum here even when the index has SHA256, and the
+        # Install step would discard every restored file (#739).
+        sudo apt-get install -y --print-uris -o Acquire::ForceHash=SHA256 -o Dir::Cache::Archives="$ARCHIVES" $packages \
           | awk -v q="'" 'index($0, q) == 1 { print $2, $3, $4 }' \
           | sort > "$RUNNER_TEMP/qemu-ovmf-debs.list"
         sudo rm -rf "$ARCHIVES/lock" "$ARCHIVES/partial"
         echo "Resolved $(wc -l < "$RUNNER_TEMP/qemu-ovmf-debs.list") packages to download:"
         cat "$RUNNER_TEMP/qemu-ovmf-debs.list"
+        if grep -qvE ' SHA(256|512):' "$RUNNER_TEMP/qemu-ovmf-debs.list"; then
+          echo "::warning title=QEMU package cache::apt gave no SHA256 or SHA512 for some packages, so their cached copies will not be used (#739)"
+        fi
         hash=$(sha256sum < "$RUNNER_TEMP/qemu-ovmf-debs.list" | cut -d' ' -f1)
         {
           echo "packages=$packages"
