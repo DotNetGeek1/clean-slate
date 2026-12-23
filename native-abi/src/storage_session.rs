@@ -31,8 +31,9 @@
 //!
 //! - Report the boot epoch right after `start_boot` succeeds and before its first
 //!   `OBJECT_SUBOP_SERVICE_NEXT`; `resume` the epoch its bootstrap hands it, never report then.
-//! - An instance that serves SlateFS sessions MUST pass `r9` = [`OBJECT_SERVICE_NEXT_SESSION_ENDS`]
-//!   from its first `OBJECT_SUBOP_SERVICE_NEXT`: passing 0 escapes the epoch gate.
+//! - An instance that serves SlateFS sessions MUST pass the mode
+//!   [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] in `r9` ([`ServiceNextArgs`]) from its first
+//!   `OBJECT_SUBOP_SERVICE_NEXT`: mode 0 escapes the epoch gate, with or without a deadline.
 //! - Acknowledge a session end ([`OBJECT_SUBOP_SESSION_END_DONE`]) only after its effects are
 //!   durable (the session's abandonment and the retirement of its outcome record), and as soon
 //!   as they are; never rely on receiving a request to make progress on ends.
@@ -63,9 +64,10 @@ pub const OBJECT_SUBOP_REPORT_BOOT_EPOCH: u64 = 17;
 /// by another instance, or already done). The role check is audited as every role use is.
 pub const OBJECT_SUBOP_SESSION_END_DONE: u64 = 18;
 
-/// `r9` of `OBJECT_SUBOP_SERVICE_NEXT` (`crate::object::OBJECT_SUBOP_SERVICE_NEXT`): the caller
+/// The mode byte of `r9` of `OBJECT_SUBOP_SERVICE_NEXT`
+/// (`crate::object::OBJECT_SUBOP_SERVICE_NEXT`, [`ServiceNextArgs`]): the caller
 /// takes session ends as well as requests. 0, what every service before #710 passes, takes
-/// requests only and is never handed a session end; any other value is `EINVAL`. Refused with
+/// requests only and is never handed a session end; any other mode is `EINVAL`. Refused with
 /// `ENODATA` while no boot epoch was reported in this kernel boot: an instance that takes
 /// session ends serves sessions, and it may serve them only under an epoch the kernel holds,
 /// so a same-boot restart resumes it instead of starting another. An instance keeps the mode
@@ -79,6 +81,92 @@ pub const OBJECT_SERVICE_NEXT_SESSION_ENDS: u64 = 1;
 /// wrote a session end into the frame instead of a request (a request is 1, a stop notice 0).
 /// A session end ready to hand out goes before any request.
 pub const OBJECT_SERVICE_NEXT_GOT_SESSION_END: u64 = 2;
+
+/// What `OBJECT_SUBOP_SERVICE_NEXT` returns when its deadline passed with nothing to hand and
+/// no stop notice (#550). Only a call that gave a deadline is ever answered it.
+pub const OBJECT_SERVICE_NEXT_TIMED_OUT: u64 = 3;
+
+/// Bits of `r9` that carry the mode; the deadline is above them ([`ServiceNextArgs`]).
+pub const OBJECT_SERVICE_NEXT_MODE_BITS: u32 = 8;
+
+/// The latest deadline `r9` holds, in microseconds: 56 bits, about 2,283 years after boot.
+pub const OBJECT_SERVICE_NEXT_MAX_DEADLINE_US: u64 = u64::MAX >> OBJECT_SERVICE_NEXT_MODE_BITS;
+
+/// Bytes `OBJECT_SUBOP_SERVICE_NEXT` writes at `rdx`: one request frame
+/// (`ObjectServiceRequest` in `clean-slate-service-fixtures`, which checks this size).
+pub const OBJECT_SERVICE_FRAME_BYTES: usize = 72 + crate::object::OBJECT_MAX_PAYLOAD_BYTES;
+
+/// `r9` of `OBJECT_SUBOP_SERVICE_NEXT` (#550).
+///
+/// ```text
+/// | bits 0..8                                          | bits 8..64                    |
+/// | mode: 0, or OBJECT_SERVICE_NEXT_SESSION_ENDS (1)   | deadline in microseconds or 0 |
+/// ```
+///
+/// The deadline is an absolute time on the clock syscall 24 `CLOCK` MONOTONIC reads (that call
+/// answers in nanoseconds). 0 is no deadline: 0 and 1 as the whole register mean what they
+/// meant before deadlines, wait for as long as it takes. A time already past never blocks. The
+/// answers, first that applies: work (1, or [`OBJECT_SERVICE_NEXT_GOT_SESSION_END`]), a stop
+/// notice (0), then [`OBJECT_SERVICE_NEXT_TIMED_OUT`]. The deadline is no part of the mode, which
+/// an instance still keeps from its first call.
+///
+/// Every other mode byte is `EINVAL` whatever the deadline, so 2 to 255 and `u64::MAX` are
+/// refused as before; a value of 256 or more with a mode byte of 0 or 1 was refused before and
+/// is a deadline now. A deadline while the kernel's clock is not calibrated is `EINVAL`. A
+/// refused call takes nothing and fixes no mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceNextArgs {
+    pub takes_session_ends: bool,
+    /// Absolute monotonic microseconds; `None` waits for as long as it takes.
+    pub deadline_us: Option<u64>,
+}
+
+impl ServiceNextArgs {
+    /// The register. A deadline at 0 becomes 1, which has passed too, since 0 reads as none; one
+    /// past [`OBJECT_SERVICE_NEXT_MAX_DEADLINE_US`] becomes that, never an earlier time.
+    pub const fn encode(self) -> u64 {
+        let mode = if self.takes_session_ends {
+            OBJECT_SERVICE_NEXT_SESSION_ENDS
+        } else {
+            0
+        };
+        let deadline = match self.deadline_us {
+            None => 0,
+            Some(0) => 1,
+            Some(us) if us > OBJECT_SERVICE_NEXT_MAX_DEADLINE_US => {
+                OBJECT_SERVICE_NEXT_MAX_DEADLINE_US
+            }
+            Some(us) => us,
+        };
+        deadline << OBJECT_SERVICE_NEXT_MODE_BITS | mode
+    }
+
+    /// `None` for a mode byte that is no mode.
+    pub const fn decode(raw: u64) -> Option<Self> {
+        let takes_session_ends = match raw & ((1 << OBJECT_SERVICE_NEXT_MODE_BITS) - 1) {
+            0 => false,
+            OBJECT_SERVICE_NEXT_SESSION_ENDS => true,
+            _ => return None,
+        };
+        let deadline_us = match raw >> OBJECT_SERVICE_NEXT_MODE_BITS {
+            0 => None,
+            us => Some(us),
+        };
+        Some(Self {
+            takes_session_ends,
+            deadline_us,
+        })
+    }
+
+    /// The deadline in the clock's nanoseconds. One past what they hold in 64 bits (about 584
+    /// years) is `u64::MAX`, so it is never moved earlier than the clock can read.
+    pub const fn deadline_ns(self) -> Option<u64> {
+        match self.deadline_us {
+            None => None,
+            Some(us) => Some(us.saturating_mul(1_000)),
+        }
+    }
+}
 
 /// The frame's `op` of a session end. Neither a v1 op nor `OBJECT_OP_V2_REQUEST`: no submit
 /// path takes it, and the request frame decoder (`ObjectServiceRequest::decode` in
@@ -191,6 +279,86 @@ mod tests {
             assert_ne!(flags, OBJECT_REQUEST_SESSION_END);
         }
         assert!(![0, 1].contains(&OBJECT_SERVICE_NEXT_GOT_SESSION_END));
+    }
+
+    fn args(takes_session_ends: bool, deadline_us: Option<u64>) -> ServiceNextArgs {
+        ServiceNextArgs {
+            takes_session_ends,
+            deadline_us,
+        }
+    }
+
+    /// #550: the two values callers passed before deadlines keep their encoding and meaning.
+    #[test]
+    fn service_next_without_a_deadline_is_the_mode_alone() {
+        assert_eq!(args(false, None).encode(), 0);
+        assert_eq!(args(true, None).encode(), OBJECT_SERVICE_NEXT_SESSION_ENDS);
+        assert_eq!(ServiceNextArgs::decode(0), Some(args(false, None)));
+        assert_eq!(ServiceNextArgs::decode(1), Some(args(true, None)));
+        assert_eq!(args(true, None).deadline_ns(), None);
+    }
+
+    /// #550: every mode byte but 0 and 1 is refused, with any deadline above it.
+    #[test]
+    fn service_next_refuses_every_other_mode_byte() {
+        for mode in 2..=0xFF {
+            for deadline in [0, 1, 5_000_000, OBJECT_SERVICE_NEXT_MAX_DEADLINE_US] {
+                assert_eq!(ServiceNextArgs::decode(deadline << 8 | mode), None);
+            }
+        }
+        assert_eq!(ServiceNextArgs::decode(u64::MAX), None);
+    }
+
+    #[test]
+    fn service_next_deadlines_round_trip_above_the_mode() {
+        assert_eq!(args(true, Some(5)).encode(), 0x501);
+        assert_eq!(args(false, Some(5)).encode(), 0x500);
+        for takes_session_ends in [false, true] {
+            for us in [1, 255, 256, 5_000_000, OBJECT_SERVICE_NEXT_MAX_DEADLINE_US] {
+                let given = args(takes_session_ends, Some(us));
+                assert_eq!(ServiceNextArgs::decode(given.encode()), Some(given));
+            }
+        }
+        assert_eq!(args(false, Some(5)).deadline_ns(), Some(5_000));
+    }
+
+    /// #550: no deadline is read as "none", and none that does not fit wraps to an earlier time
+    /// or into the mode.
+    #[test]
+    fn a_service_next_deadline_that_does_not_fit_is_never_earlier() {
+        for takes_session_ends in [false, true] {
+            let sent =
+                |us| ServiceNextArgs::decode(args(takes_session_ends, Some(us)).encode()).unwrap();
+            assert_eq!(sent(0), args(takes_session_ends, Some(1)));
+            for us in [
+                OBJECT_SERVICE_NEXT_MAX_DEADLINE_US + 1,
+                1 << 56 | 5,
+                u64::MAX,
+            ] {
+                assert_eq!(
+                    sent(us),
+                    args(
+                        takes_session_ends,
+                        Some(OBJECT_SERVICE_NEXT_MAX_DEADLINE_US)
+                    )
+                );
+            }
+        }
+        let fits = u64::MAX / 1_000;
+        assert_eq!(args(false, Some(fits)).deadline_ns(), Some(fits * 1_000));
+        for us in [fits + 1, OBJECT_SERVICE_NEXT_MAX_DEADLINE_US] {
+            assert_eq!(args(false, Some(us)).deadline_ns(), Some(u64::MAX));
+        }
+    }
+
+    /// #550: the four answers are told apart, and none is a status.
+    #[test]
+    fn a_service_next_timeout_is_its_own_answer() {
+        assert_eq!(OBJECT_SERVICE_NEXT_TIMED_OUT, 3);
+        assert!(
+            ![0, 1, OBJECT_SERVICE_NEXT_GOT_SESSION_END].contains(&OBJECT_SERVICE_NEXT_TIMED_OUT)
+        );
+        assert!(!crate::status::is_status(OBJECT_SERVICE_NEXT_TIMED_OUT));
     }
 
     #[test]

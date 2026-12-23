@@ -4,6 +4,9 @@
 //! least the wait and that the wall reading agrees with its own clock, and logs the reading;
 //! xtask compares it with the time QEMU's RTC was given (`-rtc base=`), and a second boot with
 //! a clock before the build floor must read as no wall clock.
+//!
+//! Once that fixture has exited, two more run `SERVICE_NEXT` with a deadline
+//! ([`super::m10_clock_service_next`], #550); the lane passes when both cases have.
 
 use crate::arch::x86_64::context_switch::restore_task_context;
 use crate::arch::x86_64::context_switch::task_stack_top;
@@ -18,6 +21,7 @@ use crate::sched::dispatch::start_current_scheduler_thread;
 use crate::sched::scheduler_mut;
 use crate::sched::task_stacks_mut;
 use crate::sched::Scheduler;
+use crate::selftest::m10_clock_service_next as service_next;
 use crate::selftest::m6_fixture::{
     fixture_service, lane_check_step, lane_query_step, set_lane_check_handler, set_report_handler,
     spawn_fixture, FixtureReportAction,
@@ -125,8 +129,12 @@ fn report_handler(pid: u64, report: &M6FixtureBootstrap) -> FixtureReportAction 
         ));
         return FixtureReportAction::Fail("[M10.clock] fixture step mismatch");
     }
-    if pid != state.pid || !state.elapsed || !state.wall {
+    // The clock fixture's exit starts the other two.
+    if (pid != state.pid && !service_next::is_driver(pid)) || !state.elapsed || !state.wall {
         return FixtureReportAction::Fail("[M10.clock] fixture finished before its checks");
+    }
+    if pid == state.pid {
+        return FixtureReportAction::Continue;
     }
     FixtureReportAction::PassAndExit(PASS_MARKER)
 }
@@ -134,7 +142,7 @@ fn report_handler(pid: u64, report: &M6FixtureBootstrap) -> FixtureReportAction 
 fn lane_check_handler(pid: u64, check: u64, arg: u64) -> u64 {
     let state = state();
     if pid != state.pid {
-        return STATUS_EINVAL;
+        return service_next::lane_check(allocator(), pid, check);
     }
     match check {
         QUERY_DEADLINE => {
@@ -237,6 +245,7 @@ pub(crate) fn start_m10_clock_self_test(page_allocator: PageAllocator) -> ! {
         "[M10.clock] fixture spawned pid={}\n",
         spawned.pid
     ));
+    service_next::spawn(allocator(), spawned.pid);
     let frame_pointer =
         start_current_scheduler_thread().unwrap_or_else(|message| fatal_kernel_error(message));
     unsafe { restore_task_context(frame_pointer) }
