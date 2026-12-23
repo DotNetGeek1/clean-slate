@@ -66,6 +66,11 @@
 //! large to free in one transaction and for temporaries, [`ObjectWriter::create_temporary`],
 //! [`ObjectWriter::link`] and batched cleanup ([`reclaim_orphans`]).
 //!
+//! Fixed-ID aliases (#706, `aliases.rs`): on a volume with [`INCOMPAT_FIXED_ALIASES`] an
+//! [`Alias`] (a pair of security records, tag 0x06) binds a fixed ID to one object for the
+//! volume's life. [`ObjectWriter::create_alias`] and [`Coordinator::create_aliased_dataset`] write
+//! one, [`Coordinator::resolve_alias`] looks one up, and damage closes the volume.
+//!
 //! Encrypted extents (FS2, #546, `keys.rs`): on a volume with [`INCOMPAT_ENCRYPTED_EXTENTS`]
 //! every extent is sealed under its own key by [`crypto`], with a key record (security tag
 //! 0x03) written and removed in the same transaction as the extent; [`Volume::attach_keys`]
@@ -90,6 +95,7 @@
 
 #![forbid(unsafe_code)]
 
+mod aliases;
 #[cfg(feature = "test-hooks")]
 pub mod alloc_purpose;
 mod banks;
@@ -116,14 +122,19 @@ mod volume;
 
 use clean_slate_block::BlockIoError;
 
+pub use aliases::{
+    alias_forward_key, alias_reverse_key, decode_alias_record, Alias, AliasLookup, AliasRecord,
+    ALIAS_FORWARD, ALIAS_FORWARD_KEY_BYTES, ALIAS_FORWARD_VALUE_BYTES, ALIAS_REVERSE,
+    ALIAS_REVERSE_KEY_BYTES, ALIAS_REVERSE_VALUE_BYTES, SECURITY_ALIAS_TAG,
+};
 pub use banks::{CopyFinding, SelectorReport};
 #[cfg(feature = "test-hooks")]
 pub use cache::CacheFault;
 pub use cache::{CacheStats, PageCache, DEFAULT_CACHE_BYTES};
 pub use codec::{
-    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE, KNOWN_READ_ONLY_COMPATIBLE,
-    PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
+    Features, MountMode, PageRef, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_FIXED_ALIASES,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_COMPATIBLE, KNOWN_INCOMPATIBLE,
+    KNOWN_READ_ONLY_COMPATIBLE, PAGE_REF_BYTES, UNMOUNTABLE_INCOMPATIBLE,
 };
 #[cfg(feature = "test-hooks")]
 pub use coordinator::CoordinatorFaults;
@@ -309,7 +320,8 @@ pub enum SlateError {
     TransactionFailed,
     /// A volume record would lower a monotonic field (a high-water, the boot epoch, the key
     /// epoch, the change-feed cursor) or change one fixed at format (the Unicode version)
-    /// (#542; see `VolumeRecord::rewinds`): refused before anything is written.
+    /// (#542; see `VolumeRecord::rewinds`), or a transaction would change or remove a fixed-ID
+    /// alias record or add half a pair (#706): refused before anything is written.
     HighWaterRewound,
     /// Extent encryption failed (#546): an authentication failure, a key provider that does
     /// not hand out (or destroyed) an epoch, or an entropy source that failed. Carries no key

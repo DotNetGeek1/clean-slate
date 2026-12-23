@@ -561,7 +561,7 @@ impl ObjectWriter<'_> {
     }
 
     /// Whether an operation of this writer found the orphan state inconsistent (as opposed to
-    /// failing on the device or the budget).
+    /// failing on the device or the budget), or the alias state damaged (#706).
     pub const fn is_inconsistent(&self) -> bool {
         self.inconsistent
     }
@@ -588,12 +588,14 @@ impl ObjectWriter<'_> {
     /// that fits is freed now (refused with `TooLarge` when it does not fit the transaction's
     /// remaining budget, as #543 decided); a file with more extents than any one transaction
     /// can free is unlinked behind an orphan record on a volume with the orphan feature, and
-    /// refused with `TooLarge` on one without.
+    /// refused with `TooLarge` on one without. An alias's target (#706) is refused with
+    /// `Conflict`: remove, rename and link all come through here.
     pub(super) fn plan_unlink(
         &mut self,
         data: &BTree,
         info: &ObjectInfo,
     ) -> Result<Unlink, ObjectError> {
+        self.refuse_alias_target(info)?;
         if info.kind == ObjectKind::Folder {
             return Ok(Unlink::Now(Vec::new()));
         }

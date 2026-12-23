@@ -395,6 +395,79 @@ impl BTree {
         }
     }
 
+    /// The records with keys in `start..end` that lie in leaves `self` and `other` do not share,
+    /// each tree's in key order. A leaf both trees name by the same reference holds the same
+    /// records in both and is not read, so for two trees of one commit this reads the internal
+    /// nodes above the range and the leaves the commit replaced. A record of either tree that is
+    /// in neither list is in both trees, unchanged.
+    pub(super) fn unshared_records(
+        &self,
+        other: &Self,
+        store: &mut dyn PageStore,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<(Vec<Record>, Vec<Record>), SlateError> {
+        let mine = self.leaves_over(store, start, end)?;
+        let theirs = other.leaves_over(store, start, end)?;
+        let mut unshared = |tree: &Self, leaves: &[Visit], others: &[Visit]| {
+            let mut found = Vec::new();
+            for leaf in leaves {
+                if others.iter().any(|other| other.at == leaf.at) {
+                    continue;
+                }
+                let NodeBody::Leaf(records) = load(store, tree.identity, leaf)?.body else {
+                    return Err(SlateError::Corrupt(Corruption::WrongNodeType));
+                };
+                found.extend(records.into_iter().filter(|record| {
+                    record.key.as_slice() >= start && record.key.as_slice() < end
+                }));
+            }
+            Ok(found)
+        };
+        Ok((
+            unshared(self, &mine, &theirs)?,
+            unshared(other, &theirs, &mine)?,
+        ))
+    }
+
+    /// Every leaf that may hold a key in `start..end`, in key order, reading only the internal
+    /// nodes above them (and a root, whose level nothing above it says).
+    fn leaves_over(
+        &self,
+        store: &mut dyn PageStore,
+        start: &[u8],
+        end: &[u8],
+    ) -> Result<Vec<Visit>, SlateError> {
+        let mut leaves = Vec::new();
+        let mut stack = vec![Visit::root(self.root)];
+        while let Some(visit) = stack.pop() {
+            if visit.level == Some(0) {
+                leaves.push(visit);
+                continue;
+            }
+            let node = load(store, self.identity, &visit)?;
+            match node.body {
+                NodeBody::Leaf(_) => leaves.push(visit),
+                NodeBody::Internal(entries) => {
+                    let first = child_index(&entries, start);
+                    // An entry's key is its child's minimum. Last child first: the stack turns
+                    // the order round.
+                    let after = entries.partition_point(|entry| entry.key.as_slice() < end);
+                    for index in (first..after.max(first + 1)).rev() {
+                        stack.push(Visit::child(
+                            &entries,
+                            index,
+                            &visit.bounds.high,
+                            node.header.level,
+                        )?);
+                    }
+                }
+                NodeBody::DeferredFree { .. } => return Err(Corruption::WrongNodeType.into()),
+            }
+        }
+        Ok(leaves)
+    }
+
     /// One page of at most `limit` records with keys after `after` (from the start when
     /// `None`). Resume by passing the last key returned.
     pub fn page_after(

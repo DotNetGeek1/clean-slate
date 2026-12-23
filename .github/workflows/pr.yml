@@ -119,7 +119,7 @@ env:
   # store-release job runs them optimised and the check job's store line leaves them out, both
   # from this one list. Add a binary here, space-separated, and nowhere else. They start in this
   # order, so the longest comes first.
-  RELEASE_STORE_TESTS: "slatefs_service_memory_stress slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_delete_only_pages slatefs_delete_only_pages_encrypted slatefs_housekeeping_order slatefs_housekeeping_order_encrypted slatefs_service_full_volume slatefs_service_fair_maintenance slatefs_outcome_open_memory slatefs_outcome_open_crash slatefs_outcome_open_measure"
+  RELEASE_STORE_TESTS: "slatefs_service_memory_stress slatefs_full_volume_end slatefs_full_volume_end_encrypted slatefs_delete_only_pages slatefs_delete_only_pages_encrypted slatefs_housekeeping_order slatefs_housekeeping_order_encrypted slatefs_crash_matrix slatefs_service slatefs_migration slatefs_service_full_volume slatefs_service_fair_maintenance slatefs_outcome_open_memory slatefs_outcome_open_crash slatefs_outcome_open_measure"
 
 jobs:
   # The fast gate the acceptance shards wait for, so a formatting slip does not start four QEMU runners.
