@@ -27,6 +27,10 @@
 //! read that fails, the device's included. It is never answered as absent. The coordinator fails
 //! closed on it, whether its opening pass ([`check_alias_state`]) or a later lookup finds it.
 //!
+//! Anything else that meets corruption (a fence, a commit's check, cleanup, retirement, a read of
+//! other records) closes the volume too when the alias records cannot be read back whole
+//! ([`alias_records_damaged`]). There a device error is not damage: it may pass, and is retried.
+//!
 //! **Feature bit.** Alias records need [`INCOMPAT_FIXED_ALIASES`], set only at format. Without it
 //! nothing here writes or reads one, and commit and mount refuse a record found anyway.
 //!
@@ -283,6 +287,34 @@ pub(super) fn check_alias_commit(
     Ok(())
 }
 
+/// Whether a failed read of the alias records is damage where a device error is retried: every
+/// error but the device's own, which may pass.
+const fn is_damage(error: &SlateError) -> bool {
+    !matches!(error, SlateError::Io(_))
+}
+
+/// Whether an alias record of `security`, or a node on the way to one, is damaged: for a caller
+/// that met corruption and cannot tell whose. Every alias record is read and decoded, one at a
+/// time; pairs and targets are not compared. A device error is not damage.
+pub(super) fn alias_records_damaged(store: &mut dyn PageStore, security: &BTree) -> bool {
+    let mut cursor = match security.range(
+        store,
+        Bound::Included(&[SECURITY_ALIAS_TAG]),
+        Bound::Excluded(&[SECURITY_ALIAS_TAG + 1]),
+    ) {
+        Ok(cursor) => cursor,
+        Err(error) => return is_damage(&error),
+    };
+    loop {
+        match cursor.next(store) {
+            Ok(Some(record)) if decode_alias_record(&record.key, &record.value).is_ok() => {}
+            Ok(Some(_)) => return true,
+            Ok(None) => return false,
+            Err(error) => return is_damage(&error),
+        }
+    }
+}
+
 impl ObjectReader<'_> {
     /// What the fixed ID `fixed` resolves to in this generation (see the module notes). An ID
     /// that can be no alias key, and any ID on a volume without the feature bit, is absent.
@@ -326,7 +358,11 @@ impl ObjectReader<'_> {
     }
 
     /// The alias whose target is the incarnation `(object, epoch)` of `dataset`, by its reverse
-    /// record; any error, one of its records missing or disagreeing included, is damage.
+    /// record; any error, a forward record missing or disagreeing included, is damage. Without a
+    /// reverse record the answer is `None` even if a forward record names the target: finding that
+    /// would take a scan of every forward record on each removal. A lost reverse record is found by
+    /// the next lookup of its fixed ID, the next open or the scrub. Commit refuses to lose one, so
+    /// it takes a raw write of the disk or an engine bug.
     fn alias_of(
         &mut self,
         dataset: u64,
@@ -490,8 +526,9 @@ impl ObjectWriter<'_> {
         Ok(alias)
     }
 
-    /// Refuses ([`ObjectError::Conflict`]) if `info` is an alias's target; a pair that cannot be
-    /// read or does not agree is damage. One lookup when it is not. Nothing is read on a volume
+    /// Refuses ([`ObjectError::Conflict`]) if a reverse record names `info` as an alias's target; a
+    /// pair that cannot be read or does not agree is damage. One lookup when none does
+    /// ([`ObjectReader::alias_of`] says what that misses). Nothing is read on a volume
     /// without the feature bit.
     pub(super) fn refuse_alias_target(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
         if !self.fixed_aliases || self.faults.targets_unpinned() {
@@ -506,16 +543,28 @@ impl ObjectWriter<'_> {
 
     /// Defence in depth where a fence is written: a removal or replacement of an alias's target was
     /// refused before it wrote, and a temporary is never a target, so any reverse record here is
-    /// damage. A read that fails is an ordinary error: the fence is not written, and a session end
-    /// or cleanup tries again.
+    /// damage, and so is a node that fails its checks. Only a device error is an ordinary error: the
+    /// fence is not written, and a session end or cleanup tries again.
     pub(super) fn fence_no_alias_target(&mut self, info: &ObjectInfo) -> Result<(), ObjectError> {
         if !self.fixed_aliases || self.faults.targets_unpinned() {
             return Ok(());
         }
         let key = alias_reverse_key(info.dataset, info.id, info.epoch);
-        match self.security.get(self.store, &key)? {
-            Some(_) => Err(self.alias_damage()),
-            None => Ok(()),
+        match self.security.get(self.store, &key) {
+            Ok(None) => Ok(()),
+            Err(error) if !is_damage(&error) => Err(error.into()),
+            Ok(Some(_)) | Err(_) => Err(self.alias_damage()),
+        }
+    }
+
+    /// Marks the alias state damaged if `error` is corruption that reaches the alias records.
+    pub(super) fn note_alias_damage(&mut self, error: ObjectError) {
+        if error == ObjectError::Corrupt
+            && self.fixed_aliases
+            && !self.alias_damaged
+            && alias_records_damaged(self.store, self.security)
+        {
+            self.alias_damage();
         }
     }
 

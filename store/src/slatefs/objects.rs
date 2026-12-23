@@ -1416,7 +1416,8 @@ impl<'w> ObjectWriter<'w> {
     }
 
     /// Runs one operation: refused if the writer is poisoned, and poisons it (and marks the
-    /// transaction failed) if the operation fails after its first write.
+    /// transaction failed) if the operation fails after its first write. One that fails on
+    /// corruption has the alias records checked (#706).
     pub(super) fn guarded<T>(
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, ObjectError>,
@@ -1427,6 +1428,7 @@ impl<'w> ObjectWriter<'w> {
         let before = self.writes;
         let result = operation(self);
         if let Err(error) = result {
+            self.note_alias_damage(error);
             if self.writes != before {
                 self.poisoned = Some(error);
                 self.failed.mark();

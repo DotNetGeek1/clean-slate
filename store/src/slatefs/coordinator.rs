@@ -167,8 +167,9 @@
 //! alias that names it in one commit of its own, for the service itself: no session, no outcome
 //! record, never shared with requests, held to the space client commits are held to.
 //! [`Coordinator::resolve_alias`] looks a fixed ID up. Damaged alias state fails the coordinator
-//! closed whenever it is found: by the pass over every alias record when it opens, by a lookup,
-//! or by a request that would remove or replace an object ([`Coordinator::cleanup_error`]).
+//! closed whenever it is found: by the pass over every alias record when it opens, by a lookup, by
+//! a request that would remove or replace an object, or by anything that meets corruption, session
+//! ends and housekeeping included ([`Coordinator::cleanup_error`]).
 //!
 //! **Read-only.** [`Coordinator::read_only`] never writes: it does not advance the boot epoch
 //! and admits no session ([`ObjectError::Unsupported`]); reads work, inquiries answer
@@ -182,8 +183,8 @@ use core::ops::Bound;
 
 use clean_slate_block::BlockDevice;
 
-use super::aliases::{check_alias_state, Alias, AliasLookup};
-use super::codec::{MountMode, INCOMPAT_OUTCOME_RECORDS};
+use super::aliases::{alias_records_damaged, check_alias_state, Alias, AliasLookup};
+use super::codec::{MountMode, INCOMPAT_FIXED_ALIASES, INCOMPAT_OUTCOME_RECORDS};
 use super::extents::MAX_IO_BYTES;
 #[cfg(feature = "test-hooks")]
 use super::objects::ObjectFaults;
@@ -1302,7 +1303,7 @@ enum Attempt {
     Refused(ObjectError),
     /// The object layer refused to open the transaction: every member is refused.
     NotOpened(ObjectError),
-    /// A member found the alias state damaged (#706), before anything was written.
+    /// The alias state was found damaged (#706), before anything was written.
     AliasDamage,
     /// The writes started and failed: the outcome is unknown.
     Poisoned,
@@ -1794,8 +1795,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// orphan record that does not decode or disagrees with the namespace, a hidden object
     /// without its fence, an extent left below a cleanup cursor, a record or tree node that
     /// fails its checks, a page release the allocator refuses: all set it at once. So does damaged
-    /// alias state (#706), for which a failed read of an alias counts as damage. Nothing else
-    /// does: a device error (or anything unclassified) before writing suspends
+    /// alias state (#706): a lookup or a request's check that fails for any reason, the device's
+    /// included, and corruption met anywhere else if the alias records do not all read back.
+    /// Nothing else does: a device error (or anything unclassified) before writing suspends
     /// housekeeping after [`HOUSEKEEPING_FAILURE_BOUND`] failing idle calls in a row
     /// ([`Coordinator::housekeeping_failed`], clients unaffected); a device error once writes
     /// started poisons the writer; a refusal for space or budget waits
@@ -1913,8 +1915,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// session is presented. Only once that commit is durable does the end take effect (and
     /// the outcome record goes later still, by retirement). A refusal of that commit leaves
     /// the session as it was; a commit that poisons the writer is
-    /// [`ObjectError::UnknownOutcome`]; an inconsistent orphan state fails closed
-    /// ([`Coordinator::cleanup_error`]).
+    /// [`ObjectError::UnknownOutcome`]; an inconsistent orphan state, or a damaged alias state
+    /// (#706), fails closed ([`Coordinator::cleanup_error`]).
     pub fn end_session(&mut self, session: SessionId) -> Result<(), ObjectError> {
         self.check_live()?;
         let admitted = match self.sessions.get(&session) {
@@ -1954,7 +1956,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if recorded && !self.retired.contains(&session) && self.retired.is_full() {
             return Err(ObjectError::NoSpace);
         }
-        self.abandon_temporaries(&session)?;
+        if let Err(error) = self.abandon_temporaries(&session) {
+            self.close_on_alias_damage(error);
+            return Err(error);
+        }
         if recorded {
             // Kept out until its record is removed by a later retirement commit. Room was
             // checked above and nothing since has inserted, so this cannot be refused.
@@ -2087,6 +2092,33 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 Err(error) => return Err(failure.unwrap_or_else(|| error.into())),
             }
         }
+    }
+
+    /// Whether `error`, met anywhere on this volume, is corruption that reaches the alias records
+    /// (#706). A device error is reported as [`ObjectError::Corrupt`] too, but damages none: the
+    /// records then read back, or fail on the device again.
+    fn meets_alias_damage(&mut self, error: ObjectError) -> bool {
+        if error != ObjectError::Corrupt
+            || self.volume.selector().features.incompatible & INCOMPAT_FIXED_ALIASES == 0
+        {
+            return false;
+        }
+        let Ok(security) = self.volume.security() else {
+            return false;
+        };
+        self.volume
+            .reader()
+            .is_ok_and(|mut pages| alias_records_damaged(&mut pages, &security))
+    }
+
+    /// Fails the coordinator closed if `error` is corruption that reaches the alias records, and
+    /// says whether it did.
+    fn close_on_alias_damage(&mut self, error: ObjectError) -> bool {
+        let damaged = self.cleanup_error.is_none() && self.meets_alias_damage(error);
+        if damaged {
+            self.fail_closed(ObjectError::Corrupt);
+        }
+        damaged
     }
 
     /// Fails the coordinator closed on an inconsistent orphan state (#545) or a damaged alias
@@ -2315,7 +2347,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     /// Runs `read`; if an alias lookup in it found damage (#706), the coordinator fails closed
-    /// and the answer is [`ObjectError::Corrupt`], whatever `read` made of it.
+    /// and the answer is [`ObjectError::Corrupt`], whatever `read` made of it. It fails closed too
+    /// if `read` met corruption that reaches the alias records.
     fn read_watching<T>(
         &mut self,
         read: impl FnOnce(&mut ObjectReader<'_>) -> Result<T, ObjectError>,
@@ -2329,6 +2362,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if damaged {
             self.fail_closed(ObjectError::Corrupt);
             return Err(ObjectError::Corrupt);
+        }
+        if let Err(error) = &result {
+            self.close_on_alias_damage(*error);
         }
         result
     }
@@ -2389,15 +2425,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if damaged {
             self.fail_closed(ObjectError::Corrupt);
         }
-        let alias = built?;
-        match committed {
-            Ok(_) => Ok(alias),
-            Err(_) if self.volume.is_poisoned() => {
+        let error = match (built, committed) {
+            (Ok(alias), Ok(_)) => return Ok(alias),
+            (Ok(_), Err(_)) if self.volume.is_poisoned() => {
                 self.poisoned = true;
-                Err(ObjectError::UnknownOutcome)
+                return Err(ObjectError::UnknownOutcome);
             }
-            Err(error) => Err(error.into()),
-        }
+            (Ok(_), Err(error)) => error.into(),
+            (Err(error), _) => error,
+        };
+        self.close_on_alias_damage(error);
+        Err(error)
     }
 
     /// A read for administrative inspection only, never for a client: it answers on a
@@ -2463,6 +2501,14 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     }
 
     fn read_outcome(&mut self, session: &SessionId) -> Result<Option<Outcome>, ObjectError> {
+        let read = self.outcome_record(session);
+        if let Err(error) = &read {
+            self.close_on_alias_damage(*error);
+        }
+        read
+    }
+
+    fn outcome_record(&mut self, session: &SessionId) -> Result<Option<Outcome>, ObjectError> {
         let generation = self.volume.generation();
         let security = self.volume.security()?;
         let mut pages = self.volume.reader()?;
@@ -2723,6 +2769,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     fn retire_batch(&mut self) -> Housework {
         let (batch, from_volume) = match self.retirement_batch() {
             Ok(found) => found,
+            Err(error) if self.close_on_alias_damage(error) => return Housework::Done,
             Err(error) => return Housework::Failed(error),
         };
         if !batch.is_empty() && self.faults.retirement_refused_for_space() {
@@ -2752,7 +2799,6 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     self.poisoned = true;
                     return Housework::Done;
                 }
-                // Retirement runs no object operation, so it looks at no alias.
                 Attempt::AliasDamage => {
                     self.fail_closed(ObjectError::Corrupt);
                     return Housework::Done;
@@ -2888,6 +2934,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         // Refused for space or the budget even at one orphan and one page: wait.
         match last {
             ObjectError::NoSpace | ObjectError::TooLarge => Housework::Blocked(last),
+            _ if self.close_on_alias_damage(last) => Housework::Done,
             _ => Housework::Failed(last),
         }
     }
@@ -3044,6 +3091,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             };
         }
         if let Some(error) = not_opened {
+            if self.meets_alias_damage(error) {
+                return Attempt::AliasDamage;
+            }
             return Attempt::NotOpened(error);
         }
         match committed {
@@ -3060,7 +3110,13 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 orphaned,
             },
             Err(_) if self.volume.is_poisoned() => Attempt::Poisoned,
-            Err(error) => Attempt::Refused(error.into()),
+            Err(error) => {
+                let error = error.into();
+                if self.meets_alias_damage(error) {
+                    return Attempt::AliasDamage;
+                }
+                Attempt::Refused(error)
+            }
         }
     }
 }

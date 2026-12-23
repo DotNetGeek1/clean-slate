@@ -26,8 +26,9 @@ use clean_slate_store::slatefs::{
     RecoveryInspection, Rename, RequestTag, Scope, SessionId, SlateError, Volume, VolumeFaults,
     DIRECTORY_DATASET_TAG, INCOMPAT_ENCRYPTED_EXTENTS, INCOMPAT_FIXED_ALIASES,
     INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, KNOWN_INCOMPATIBLE, MAX_FOLDER_DEPTH,
-    MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE,
-    SECURITY_ALIAS_TAG, SECURITY_TOMBSTONE_TAG, STATUS_OK, UNMOUNTABLE_INCOMPATIBLE,
+    MAX_IO_BYTES, MAX_KEY_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES, MAX_VALUE_BYTES,
+    OBJECT_ID_BASE, PAGE_REF_BYTES, PAGE_SIZE, SECURITY_ALIAS_TAG, SECURITY_TOMBSTONE_TAG,
+    STATUS_OK, UNMOUNTABLE_INCOMPATIBLE,
 };
 use slatefs_testkit::{attach_fixture_keys, check_scrub, data_identity, Disk};
 
@@ -37,6 +38,7 @@ const SMALL_DISK: Disk = Disk::new(512, 512, 512);
 const ALL: u64 = INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS | INCOMPAT_FIXED_ALIASES;
 /// The dataset every [`Fs`] creates first, and its root folder.
 const A: u64 = OBJECT_ID_BASE + 1;
+const SECTORS_PER_PAGE: u64 = PAGE_SIZE as u64 / 512;
 const HOME: u64 = 0x4D_0000;
 const PROBE: u64 = 0x4E_0100;
 
@@ -52,11 +54,14 @@ impl NameCheck for Nfc {
     }
 }
 
-/// A fault device one of whose reads can fail: the one after `fail_after` good ones.
+/// A fault device one of whose reads can fail, the one after `fail_after` good ones, or all while
+/// it is `down`. One read of the sector `flip_once` can come back with a changed byte.
 #[derive(Clone)]
 struct Dev {
     inner: FaultDevice,
     fail_after: Rc<Cell<Option<u64>>>,
+    down: Rc<Cell<bool>>,
+    flip_once: Rc<Cell<Option<u64>>>,
 }
 
 impl Dev {
@@ -64,7 +69,19 @@ impl Dev {
         Self {
             inner,
             fail_after: Rc::new(Cell::new(None)),
+            down: Rc::new(Cell::new(false)),
+            flip_once: Rc::new(Cell::new(None)),
         }
+    }
+
+    /// Changes one byte of page `page` on the device.
+    fn corrupt(&mut self, page: u64) {
+        let lba = page * SECTORS_PER_PAGE;
+        let mut sector = vec![0u8; 512];
+        self.inner.read_blocks(lba, 1, &mut sector).unwrap();
+        sector[100] ^= 0x55;
+        self.inner.write_blocks(lba, 1, &sector).unwrap();
+        self.inner.flush().unwrap();
     }
 }
 
@@ -79,6 +96,9 @@ impl BlockDevice for Dev {
         blocks: u32,
         buffer: &mut [u8],
     ) -> Result<(), BlockIoError> {
+        if self.down.get() {
+            return Err(BlockIoError::Transport(BlockTransportError::DeviceFault));
+        }
         match self.fail_after.get() {
             Some(0) => {
                 self.fail_after.set(None);
@@ -87,7 +107,14 @@ impl BlockDevice for Dev {
             Some(left) => self.fail_after.set(Some(left - 1)),
             None => {}
         }
-        self.inner.read_blocks(lba, blocks, buffer)
+        self.inner.read_blocks(lba, blocks, buffer)?;
+        if let Some(at) = self.flip_once.get().and_then(|flip| flip.checked_sub(lba)) {
+            if at < u64::from(blocks) {
+                buffer[at as usize * 512 + 100] ^= 0x55;
+                self.flip_once.set(None);
+            }
+        }
+        Ok(())
     }
 
     fn write_blocks(&mut self, lba: u64, blocks: u32, buffer: &[u8]) -> Result<(), BlockIoError> {
@@ -1349,7 +1376,13 @@ fn assert_closed(coord: &mut Coord, what: &str) {
             Err(ObjectError::Corrupt),
             "{what}"
         );
-        assert_eq!(coord.run(), Ok(Vec::new()), "{what}");
+        // A housekeeping step that was waiting is refused.
+        let idle = if coord.housekeeping_pending() {
+            Err(ObjectError::Corrupt)
+        } else {
+            Ok(Vec::new())
+        };
+        assert_eq!(coord.run(), idle, "{what}");
     }
     assert_eq!(
         coord.volume().device().inner.write_count(),
@@ -1692,6 +1725,381 @@ fn an_alias_of_a_temporary_closes_the_volume_when_its_session_ends() {
     raw_commit(coord.volume_mut(), &pair(&half)[1..], &[]).unwrap();
     assert_eq!(coord.end_session(session), Err(ObjectError::Corrupt));
     assert_closed(&mut coord, "after the session's end");
+}
+
+/// The pages from the root of the current security tree to the leaf for `key`.
+fn security_path(coord: &mut Coord, key: &[u8]) -> Vec<u64> {
+    let security = coord.volume().security().unwrap();
+    let mut pages = coord.volume_mut().reader().unwrap();
+    security.path(&mut pages, key).unwrap()
+}
+
+/// A served volume where `session` holds a temporary in dataset A and a second dataset has
+/// `files` aliased files; with the temporary, and the page of the alias leaf its fence reads.
+fn with_temporary(session: SessionId, files: u64) -> (Coord, Orphan, u64) {
+    let (mut coord, _) = served(VolumeFaults::default());
+    let other = coord
+        .create_aliased_dataset(PROBE, DatasetClass::User, 1)
+        .unwrap();
+    for batch in 0..files / 20 {
+        commit_objects(coord.volume_mut(), &Nfc, |w| {
+            for n in batch * 20..(batch + 1) * 20 {
+                let name = std::format!("f{n:03}");
+                let file = w.create(
+                    &Scope::dataset(other.dataset),
+                    other.dataset,
+                    name.as_bytes(),
+                    ObjectKind::File,
+                    None,
+                )?;
+                w.create_alias(0x10_0000 + n, other.dataset, file.id, file.epoch)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+    coord.admit(session).unwrap();
+    let temporary = Mutation::CreateTemporary {
+        scope: scope(),
+        folder: A,
+    };
+    submit(&mut coord, session, 1, temporary);
+    coord.run().unwrap();
+    let orphan = check_orphan_records(coord.volume_mut()).unwrap()[0];
+    let reverse = alias_reverse_key(A, orphan.object, orphan.epoch);
+    let leaf = *security_path(&mut coord, &reverse).last().unwrap();
+    // Of what a session end or a cleanup batch reads, only the fence's check goes there.
+    for key in [vec![0x01], vec![SECURITY_TOMBSTONE_TAG, 0xFF], orphan.key()] {
+        assert!(!security_path(&mut coord, &key).contains(&leaf));
+    }
+    (coord, orphan, leaf)
+}
+
+/// A corrupt alias leaf, met by the fence of a session's end or of the next boot's cleanup:
+/// corruption never passes, so the volume closes at the first try, even if only that one read
+/// returned it.
+#[test]
+fn a_corrupt_alias_leaf_met_by_a_fence_closes_the_volume() {
+    let session = SessionId::new(1, 1);
+    for cleanup in [false, true] {
+        for once in [false, true] {
+            let what = std::format!("cleanup {cleanup}, once {once}");
+            let (mut coord, orphan, leaf) = with_temporary(session, 400);
+            if cleanup {
+                let volume = coord.into_parts().0.reopen().unwrap();
+                coord =
+                    Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+            }
+            assert_eq!(coord.cleanup_error(), None, "{what}");
+            let mut device = coord.volume().device().clone();
+            if once {
+                device.flip_once.set(Some(leaf * SECTORS_PER_PAGE));
+            } else {
+                device.corrupt(leaf);
+            }
+            let generation = coord.volume().generation();
+            if cleanup {
+                assert_eq!(coord.run_once(), Ok(Vec::new()), "{what}");
+            } else {
+                assert_eq!(
+                    coord.end_session(session),
+                    Err(ObjectError::Corrupt),
+                    "{what}"
+                );
+                assert_eq!(coord.take_released(), [], "{what}");
+            }
+            assert_eq!(
+                device.flip_once.get(),
+                None,
+                "{what}: the leaf was not read"
+            );
+            assert_closed(&mut coord, &what);
+            assert_eq!(coord.volume().generation(), generation, "{what}");
+            assert_eq!(
+                coord.end_session(session),
+                Err(ObjectError::Corrupt),
+                "{what}"
+            );
+            // Not fenced: the temporary is as it was.
+            assert_eq!(check_orphan_records(coord.volume_mut()), Ok(vec![orphan]));
+        }
+    }
+}
+
+/// What a coordinator does that is not a lookup, on a volume whose session 1 holds a temporary
+/// and a recorded outcome.
+type Step = (&'static str, fn(&mut Coord));
+
+const STEPS: &[Step] = &[
+    ("a client read", |coord| {
+        assert!(coord.read(|r| r.inspect(&scope(), A)).is_err());
+    }),
+    ("an admission", |coord| {
+        assert!(coord.admit(SessionId::new(1, 2)).is_err());
+    }),
+    ("an inquiry", |coord| {
+        assert!(coord.inquire(SessionId::new(1, 1), 1).is_err());
+    }),
+    ("a request", |coord| {
+        submit(coord, SessionId::new(1, 1), 2, create("file"));
+        let done = coord.run().unwrap();
+        assert_eq!(
+            done[0].disposition,
+            Disposition::Refused(ObjectError::Corrupt)
+        );
+    }),
+    ("a session's end", |coord| {
+        assert!(coord.end_session(SessionId::new(1, 1)).is_err());
+    }),
+    ("provisioning", |coord| {
+        assert!(coord
+            .create_aliased_dataset(HOME + 1, DatasetClass::User, 1)
+            .is_err());
+    }),
+];
+
+/// Every other step of a coordinator, where the alias records share their leaf with the records
+/// it needs: corruption closes the volume at the first try, a device error that passes does not.
+#[test]
+fn corruption_that_reaches_the_aliases_closes_the_volume_whatever_meets_it() {
+    let session = SessionId::new(1, 1);
+    let start = || {
+        let (mut coord, _) = served(VolumeFaults::default());
+        coord.admit(session).unwrap();
+        let temporary = Mutation::CreateTemporary {
+            scope: scope(),
+            folder: A,
+        };
+        submit(&mut coord, session, 1, temporary);
+        coord.run().unwrap();
+        let path = security_path(&mut coord, &alias_forward_key(HOME));
+        assert_eq!(path.len(), 1, "one leaf");
+        (coord, path[0])
+    };
+    for (what, step) in STEPS {
+        let (mut coord, leaf) = start();
+        coord.volume().device().clone().corrupt(leaf);
+        step(&mut coord);
+        assert_closed(&mut coord, what);
+    }
+    // Housekeeping: the removal of an ended session's record, then of what it left.
+    for ended in [false, true] {
+        let (mut coord, _) = start();
+        coord.end_session(session).unwrap();
+        if ended {
+            coord.run_once().unwrap();
+            assert_eq!(coord.take_released(), [session]);
+        }
+        assert!(coord.housekeeping_pending());
+        let leaf = security_path(&mut coord, &alias_forward_key(HOME))[0];
+        let generation = coord.volume().generation();
+        coord.volume().device().clone().corrupt(leaf);
+        assert_eq!(coord.run_once(), Ok(Vec::new()));
+        assert_closed(&mut coord, "housekeeping");
+        assert_eq!(coord.volume().generation(), generation);
+    }
+    // The records an earlier boot left, which are read from the volume to be removed; with no
+    // temporary, no cleanup waits beside them.
+    let (mut coord, _) = served(VolumeFaults::default());
+    coord.admit(session).unwrap();
+    submit(&mut coord, session, 1, create("file"));
+    coord.run().unwrap();
+    for _ in 0..2 {
+        let volume = coord.into_parts().0.reopen().unwrap();
+        coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+    }
+    assert!(coord.retiring() > 0 && !coord.orphans_waiting());
+    let leaf = security_path(&mut coord, &alias_forward_key(HOME))[0];
+    coord.volume().device().clone().corrupt(leaf);
+    assert_eq!(coord.run_once(), Ok(Vec::new()));
+    assert_closed(&mut coord, "the backlog");
+    // One read fails, or every one for a while: refused, and good again once the device is.
+    let (mut coord, _) = start();
+    let device = coord.volume().device().clone();
+    for passing in [
+        |coord: &mut Coord| coord.read(|r| r.inspect(&scope(), A)).map(|_| ()),
+        |coord: &mut Coord| coord.admit(SessionId::new(1, 2)).map(|_| ()),
+        |coord: &mut Coord| {
+            coord
+                .create_aliased_dataset(HOME + 1, DatasetClass::User, 1)
+                .map(|_| ())
+        },
+        |coord: &mut Coord| coord.end_session(SessionId::new(1, 1)),
+    ] {
+        device.fail_after.set(Some(0));
+        assert_eq!(passing(&mut coord), Err(ObjectError::Corrupt));
+        assert_eq!(device.fail_after.get(), None);
+        device.down.set(true);
+        assert_eq!(passing(&mut coord), Err(ObjectError::Corrupt));
+        device.down.set(false);
+        assert_eq!(coord.cleanup_error(), None);
+        assert_eq!(passing(&mut coord), Ok(()));
+    }
+}
+
+/// Damage met inside a request's operation that looks at no alias: the last alias records share
+/// their leaf with the session's temporaries. Unrecorded, though the outcome record's own leaf is
+/// sound.
+#[test]
+fn corruption_met_by_an_operation_closes_the_volume() {
+    let session = SessionId::new(1, 1);
+    let (mut coord, orphan, _) = with_temporary(session, 400);
+    let shared = *security_path(&mut coord, &orphan.key()).last().unwrap();
+    let last = alias_reverse_key(u64::MAX, u64::MAX, u64::MAX);
+    assert_eq!(security_path(&mut coord, &last).last(), Some(&shared));
+    let first = security_path(&mut coord, &[SECURITY_ALIAS_TAG]);
+    assert!(!first.contains(&shared));
+    coord.volume().device().clone().corrupt(shared);
+    let generation = coord.volume().generation();
+    let another = Mutation::CreateTemporary {
+        scope: scope(),
+        folder: A,
+    };
+    submit(&mut coord, session, 2, another);
+    let done = coord.run().unwrap();
+    assert_eq!(
+        done[0].disposition,
+        Disposition::Refused(ObjectError::Corrupt)
+    );
+    assert_closed(&mut coord, "after the request");
+    assert_eq!(coord.volume().generation(), generation);
+}
+
+/// Damage that only a commit's last steps meet, after its operations have run: a node above the
+/// alias and outcome records. The cleanup batch takes no path through it, so there it is the
+/// commit's own check of the aliases that does.
+#[test]
+fn corruption_met_late_in_a_commit_closes_the_volume() {
+    for what in ["cleanup", "retirement", "request"] {
+        let (mut coord, _) = served(VolumeFaults::default());
+        let client = SessionId::new(1, 1);
+        let holder = SessionId::new(1, 2);
+        coord.admit(client).unwrap();
+        coord.admit(holder).unwrap();
+        // The temporary comes from no request, so its session has no record to remove.
+        let (temporary, _) = commit_objects(coord.volume_mut(), &Nfc, |w| {
+            w.set_session_for_test(Some(holder));
+            w.create_temporary(&scope(), A)
+        })
+        .unwrap();
+        // Long keys on both sides of the range, so its leaves get an internal node of their own.
+        for tag in [SECURITY_TOMBSTONE_TAG, 0x07] {
+            for n in 0..60u8 {
+                let mut key = vec![0xFF; MAX_KEY_BYTES];
+                key[0] = tag;
+                key[MAX_KEY_BYTES - 1] = n;
+                let edit = [(key, Some(vec![n; MAX_VALUE_BYTES]))];
+                raw_commit(coord.volume_mut(), &edit, &[]).unwrap();
+            }
+        }
+        commit_objects(coord.volume_mut(), &Nfc, |w| {
+            for n in 0..60u64 {
+                let name = std::format!("f{n:03}");
+                let file = w.create(&scope(), A, name.as_bytes(), ObjectKind::File, None)?;
+                w.create_alias(0x10_0000 + n, A, file.id, file.epoch)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        submit(&mut coord, client, 1, create("file"));
+        coord.run().unwrap();
+        match what {
+            "cleanup" => coord.end_session(holder).unwrap(),
+            "retirement" => coord.end_session(client).unwrap(),
+            _ => submit(&mut coord, client, 2, create("again")),
+        }
+        let above = security_path(&mut coord, &alias_forward_key(HOME));
+        let mut alone = above[1..above.len() - 1].to_vec();
+        for key in [
+            vec![0x01],
+            tombstone_key(&temporary),
+            unlinked_key(A, temporary.id).to_vec(),
+        ] {
+            let path = security_path(&mut coord, &key);
+            alone.retain(|page| !path.contains(page));
+        }
+        let node = *alone.first().expect("a node above the aliases alone");
+        coord.volume().device().clone().corrupt(node);
+        let generation = coord.volume().generation();
+        let done = coord.run_once().unwrap();
+        assert!(
+            done.iter()
+                .all(|done| done.disposition == Disposition::Refused(ObjectError::Corrupt)),
+            "{what}"
+        );
+        assert_eq!(done.len(), usize::from(what == "request"), "{what}");
+        assert_closed(&mut coord, what);
+        assert_eq!(coord.volume().generation(), generation, "{what}");
+    }
+}
+
+/// Removing or replacing a target looks only at its reverse record. With that one lost, which no
+/// commit allows, it is an ordinary success; the next lookup of the ID and the next open find the
+/// forward record without its pair, or without its target, and close the volume.
+#[test]
+fn a_lost_reverse_record_is_found_by_the_next_lookup_or_open_not_by_a_removal() {
+    for replace in [false, true] {
+        for reopen in [false, true] {
+            let what = std::format!("replace {replace}, reopen {reopen}");
+            let (mut coord, home) = served(VolumeFaults {
+                skip_alias_check: true,
+                ..VolumeFaults::default()
+            });
+            let session = SessionId::new(1, 1);
+            coord.admit(session).unwrap();
+            submit(&mut coord, session, 1, create("file"));
+            coord.run().unwrap();
+            submit(&mut coord, session, 2, create("other"));
+            coord.run().unwrap();
+            let file = coord.read(|r| r.lookup(&scope(), A, b"file")).unwrap();
+            let (alias, _) = commit_objects(coord.volume_mut(), &Nfc, |w| {
+                w.create_alias(PROBE, A, file.id, file.epoch)
+            })
+            .unwrap();
+            let lost = [(alias.reverse_key().to_vec(), None)];
+            raw_commit(coord.volume_mut(), &lost, &[]).unwrap();
+            let mutation = if replace {
+                Mutation::Rename {
+                    from: scope(),
+                    from_parent: A,
+                    from_name: b"other".to_vec(),
+                    to: scope(),
+                    to_parent: A,
+                    to_name: b"file".to_vec(),
+                    replace: true,
+                    expected_revision: None,
+                }
+            } else {
+                Mutation::Remove {
+                    scope: scope(),
+                    folder: A,
+                    name: b"file".to_vec(),
+                    expected_revision: None,
+                }
+            };
+            submit(&mut coord, session, 3, mutation);
+            let done = coord.run().unwrap();
+            let Disposition::Durable(outcome) = &done[0].disposition else {
+                panic!("{what}: {done:?}");
+            };
+            assert_eq!(outcome.status, STATUS_OK, "{what}");
+            assert_eq!(coord.cleanup_error(), None, "{what}");
+            assert_eq!(coord.resolve_alias(HOME), Ok(AliasLookup::Found(home)));
+            // The scrub reports it.
+            let findings = check_volume_namespace(coord.volume_mut()).unwrap().findings;
+            assert!(findings.contains(&NamespaceFinding::AliasMismatch { fixed: PROBE }));
+            assert!(findings.contains(&NamespaceFinding::AliasDangling { fixed: PROBE }));
+            if reopen {
+                let device = coord.into_parts().0.into_device();
+                let volume = Volume::mount(device, MountOptions::default()).unwrap();
+                coord =
+                    Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+            } else {
+                assert_eq!(coord.resolve_alias(PROBE), Ok(AliasLookup::Damaged));
+            }
+            assert_closed(&mut coord, &what);
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------
