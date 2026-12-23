@@ -1638,7 +1638,7 @@ fn a_degraded_volume_refused_before_mounting_writes_nothing() {
             None => assert_eq!(
                 notices,
                 vec![Notice::MissingFeatures {
-                    missing: INCOMPAT_ORPHAN_RECORDS
+                    missing: SERVICE_INCOMPATIBLE & !INCOMPAT_OUTCOME_RECORDS
                 }]
             ),
             Some(_) => assert!(matches!(notices.as_slice(), [Notice::BootRefused(_)])),
