@@ -14,8 +14,9 @@
 //! What only first-party services may call is behind the `unstable` Cargo feature, so an app
 //! that does not enable it cannot reach it: `sys::raw_syscall`, `port::Server` (the serving end
 //! of a port), `console::ConsoleFrontEnd` (the console session's front end), `health` (the
-//! service health report), `launcher` (asking init to start a row or stop the system) and
-//! `handover` (staging a file to hand to an app a person starts, #459).
+//! service health report), `launcher` (asking init to start a row or stop the system),
+//! `handover` (staging a file to hand to an app a person starts, #459) and `object_service` (the
+//! storage service's wait for work, #550).
 //!
 //! | Module | Stability | What |
 //! |---|---|---|
@@ -38,6 +39,7 @@
 //! | `health` (feature `unstable`) | unstable | the service health report (syscall 29, #376) and a heartbeat |
 //! | `launcher` (feature `unstable`) | unstable | ask init to start a manifest row by name (#237), with a file attached (#459) |
 //! | `handover` (feature `unstable`) | unstable | stage the one file a person hands to an app they start (#459), for the native shell and the file picker |
+//! | `object_service` (feature `unstable`) | unstable | the storage service's next request or session end, with a deadline (#550) |
 //! | `fake`, `fake_spawn` (feature `fake`) | unstable | a host stand-in for the kernel, for clients' host tests |
 //!
 //! The wire definitions stay in `clean-slate-native-abi` and `clean-slate-graphics`; this crate is
@@ -61,6 +63,8 @@ pub mod launcher;
 pub mod ledger;
 pub mod name;
 pub mod net;
+#[cfg(any(test, feature = "unstable"))]
+pub mod object_service;
 pub mod picker;
 pub mod port;
 pub mod process;

@@ -6,6 +6,9 @@
 //! reading the guest logs is within [`WALL_TOLERANCE_S`] of the host time over the run. In the
 //! second, the RTC starts in 2001, before the build floor, and the guest must report no wall
 //! clock (fail closed) while the monotonic clock still works.
+//!
+//! In both, the kernel then blocks a fixture in the storage service's `SERVICE_NEXT` with a
+//! deadline (#550); [`SERVICE_NEXT_LINES`] are what it logs for each case, before its pass.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -42,6 +45,14 @@ pub(crate) const FAIL_CLOSED_MARKERS: [&str; 5] = [
     "[M10.clock] PASS",
 ];
 
+/// #550, `kernel/src/selftest/m10_clock_service_next.rs`: one line per case, in this order.
+const SERVICE_NEXT_LINES: [&str; 4] = [
+    "[M10.clock] SERVICE_NEXT timed out at its deadline",
+    "[M10.clock] SERVICE_NEXT kept its deadline over a wake and took work before it",
+    "[M10.clock] SERVICE_NEXT took work that came after its deadline ended the wait",
+    "[M10.clock] SERVICE_NEXT left no wait or deadline when killed",
+];
+
 pub(crate) fn run() -> Result<(), XtaskError> {
     run_cargo_package_tests("clean-slate-native-abi", &["clock"])?;
     run_cargo_package_tests("clean-slate-runtime", &["clock"])?;
@@ -49,16 +60,27 @@ pub(crate) fn run() -> Result<(), XtaskError> {
         "clean-slate-kernel",
         &["--", "time::wall", "dispatch_native_clock"],
     )?;
+    run_cargo_package_tests(
+        "clean-slate-kernel",
+        &[
+            "--",
+            "service_next",
+            "service_wait",
+            "service_deadlines",
+            "a_deadline_above",
+        ],
+    )?;
     build_m6_fixture_userspace(true)?;
 
     let start = unix_now()?;
     let output = boot(&rtc_base(start)?, &KNOWN_MARKERS)?;
     let end = unix_now()?;
+    check_service_next(&output)?;
     let wall = parse_wall_seconds(&output)?;
     check_wall(wall, start, end)?;
     println!("[M10.clock] wall clock unix_s={wall} within {WALL_TOLERANCE_S} s of the host");
 
-    boot(STALE_RTC_BASE, &FAIL_CLOSED_MARKERS)?;
+    check_service_next(&boot(STALE_RTC_BASE, &FAIL_CLOSED_MARKERS)?)?;
     println!("[M10.clock] a clock before the build floor gives no wall clock");
     println!("[M10.clock] lane PASS");
     Ok(())
@@ -122,6 +144,19 @@ fn check_wall(wall: u64, start: u64, end: u64) -> Result<(), XtaskError> {
     Ok(())
 }
 
+/// Every [`SERVICE_NEXT_LINES`] line, in order.
+fn check_service_next(output: &str) -> Result<(), XtaskError> {
+    let mut lines = output.lines();
+    for expected in SERVICE_NEXT_LINES {
+        if !lines.any(|line| line.contains(expected)) {
+            return Err(XtaskError::Validation(format!(
+                "no `{expected}` line in its place"
+            )));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +181,18 @@ mod tests {
         assert!(check_wall(133, 100, 130).is_ok());
         assert!(check_wall(96, 100, 130).is_err());
         assert!(check_wall(134, 100, 130).is_err());
+    }
+
+    #[test]
+    fn the_service_next_lines_must_all_come_in_order() {
+        let good = SERVICE_NEXT_LINES.join("\nother\n");
+        assert!(check_service_next(&good).is_ok());
+        for missing in SERVICE_NEXT_LINES {
+            assert!(check_service_next(&good.replace(missing, "")).is_err());
+        }
+        let mut swapped = SERVICE_NEXT_LINES;
+        swapped.swap(0, 1);
+        assert!(check_service_next(&swapped.join("\n")).is_err());
     }
 
     #[test]
