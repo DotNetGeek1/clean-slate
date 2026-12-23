@@ -227,6 +227,11 @@ pub struct App {
     hover: Option<Target>,
     focused: bool,
     text_events: bool,
+    /// The Enter or Escape last pressed on a prompt or the name field, or while a pick was
+    /// waited for (#744): its repeats do nothing until it is released, pressed again, or lost to
+    /// a reset or a focus change.
+    /// One is enough: the compositor repeats only the key pressed last.
+    answer_key: Option<KeyUsage>,
     exit: bool,
     changed: bool,
     lines: Vec<String>,
@@ -268,6 +273,7 @@ impl App {
             hover: None,
             focused: true,
             text_events: false,
+            answer_key: None,
             exit: false,
             changed: true,
             lines: Vec::new(),
@@ -1185,16 +1191,39 @@ impl App {
                 state: KeyState::Pressed,
                 modifiers,
                 ..
-            } => self.key(event, usage, modifiers, false, store),
+            } => {
+                let asking =
+                    self.prompt.is_some() || self.rename.is_some() || self.awaiting.is_some();
+                if asking && matches!(usage.0, USAGE_ENTER | USAGE_KEYPAD_ENTER | USAGE_ESCAPE) {
+                    self.answer_key = Some(usage);
+                } else {
+                    self.forget_answer_key(usage);
+                }
+                self.key(event, usage, modifiers, false, store);
+            }
+            // No `Text` follows it: Enter and Escape type none in any layout.
+            Event::KeyRepeat { usage, .. } if self.answer_key == Some(usage) => {}
             Event::KeyRepeat {
                 usage, modifiers, ..
             } => self.key(event, usage, modifiers, true, store),
             Event::Text { text, .. } => self.text(event, text.as_str()),
-            Event::Key { .. }
-            | Event::ModifiersChanged { .. }
-            | Event::InputReset
-            | Event::KeyboardFocus { .. } => self.pass_to_editor(event),
+            Event::Key { usage, .. } => {
+                self.forget_answer_key(usage);
+                self.pass_to_editor(event);
+            }
+            Event::InputReset | Event::KeyboardFocus { .. } => {
+                self.answer_key = None;
+                self.pass_to_editor(event);
+            }
+            Event::ModifiersChanged { .. } => self.pass_to_editor(event),
             _ => {}
+        }
+    }
+
+    /// `usage` was released, or pressed on nothing that asks: its repeats act again.
+    fn forget_answer_key(&mut self, usage: KeyUsage) {
+        if self.answer_key == Some(usage) {
+            self.answer_key = None;
         }
     }
 
@@ -1306,7 +1335,7 @@ impl App {
         if let Some(prompt) = self.prompt {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.answer(0, store),
-                USAGE_ESCAPE => self.answer(prompt.cancel(), store),
+                USAGE_ESCAPE if !repeat => self.answer(prompt.cancel(), store),
                 _ => {}
             }
             return;
@@ -1324,7 +1353,7 @@ impl App {
         if self.rename.is_some() {
             match usage.0 {
                 USAGE_ENTER | USAGE_KEYPAD_ENTER if !repeat => self.commit_rename(store),
-                USAGE_ESCAPE => self.cancel_rename(),
+                USAGE_ESCAPE if !repeat => self.cancel_rename(),
                 USAGE_BACKSPACE => {
                     if let Some(field) = self.rename.as_mut() {
                         field.pop();
