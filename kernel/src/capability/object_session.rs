@@ -102,7 +102,7 @@
 use clean_slate_capability::PolicyRefusal;
 use clean_slate_native_abi::status::{STATUS_EEXIST, STATUS_ENODATA};
 use clean_slate_native_abi::storage_session::{
-    SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_SESSION_ENDS,
+    ServiceNextArgs, SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END,
 };
 
 use crate::limits::PROCESS_REGISTRY_CAPACITY;
@@ -495,19 +495,20 @@ pub(super) enum ServiceNext {
     SessionEnd(SessionEnd),
 }
 
-/// What `OBJECT_SUBOP_SERVICE_NEXT` hands `service`, asking with `r9` = `flags`: with 0 the
-/// next request; with [`OBJECT_SERVICE_NEXT_SESSION_ENDS`] a session end ready for it before
-/// any request, and only once a boot epoch was reported (`ENODATA` before); any other value
-/// `EINVAL`. Requests are never held back for session ends: on a full volume a client's
+/// What `OBJECT_SUBOP_SERVICE_NEXT` hands `service`, asking with `r9` = `flags`
+/// ([`ServiceNextArgs`]): in mode 0 the next request; in mode
+/// `OBJECT_SERVICE_NEXT_SESSION_ENDS` a session end ready for it before
+/// any request, and only once a boot epoch was reported (`ENODATA` before); any other mode
+/// `EINVAL`. The deadline above the mode is the caller's (`handle_service_next`) and changes
+/// nothing here. Requests are never held back for session ends: on a full volume a client's
 /// request may be what lets the service finish one. An instance keeps the mode of its first call
 /// that passed those checks: a call in the other mode is `EINVAL`, so an instance asking for
 /// session ends was handed no request, requeued or new, before the boot had an epoch. `None`
 /// when there is nothing to hand.
 pub(super) fn service_next_for(service: HolderId, flags: u64) -> Result<Option<ServiceNext>, u64> {
-    let takes_session_ends = match flags {
-        0 => false,
-        OBJECT_SERVICE_NEXT_SESSION_ENDS => true,
-        _ => return Err(SYSCALL_EINVAL),
+    let takes_session_ends = match ServiceNextArgs::decode(flags) {
+        Some(args) => args.takes_session_ends,
+        None => return Err(SYSCALL_EINVAL),
     };
     if takes_session_ends && reported_storage_boot_epoch().is_none() {
         return Err(STATUS_ENODATA);
@@ -608,6 +609,7 @@ mod tests {
     use super::*;
     use clean_slate_capability::syscall_abi::SYSCALL_ESTALE;
     use clean_slate_capability::AuditOutcome;
+    use clean_slate_native_abi::storage_session::OBJECT_SERVICE_NEXT_SESSION_ENDS;
 
     const SERVICE: u64 = 71;
     const RESTARTED: u64 = 72;
@@ -1272,6 +1274,62 @@ mod tests {
             Some(end(CLIENT_A, 5)),
             "given back"
         );
+    }
+
+    /// #550: a deadline above the mode byte changes neither the mode nor what is handed: the
+    /// epoch gate, the refusal of a bad mode (which hands nothing and fixes no mode), the mode an
+    /// instance keeps, and the session end that goes before the request all hold with one.
+    #[test]
+    fn a_deadline_above_the_mode_changes_nothing_that_is_handed() {
+        let next = |service, takes_session_ends, deadline_us| {
+            let args = ServiceNextArgs {
+                takes_session_ends,
+                deadline_us,
+            };
+            service_next_for(HolderId(service), args.encode())
+        };
+        // Past, near and far deadlines; the call never looks at the clock.
+        let (past, far) = (Some(1), Some(u64::MAX));
+        for bad in [0x102, 0x1FF, u64::MAX << 8 | 2] {
+            assert!(matches!(
+                service_next_for(HolderId(SERVICE), bad),
+                Err(SYSCALL_EINVAL)
+            ));
+        }
+        assert!(matches!(next(SERVICE, true, past), Err(STATUS_ENODATA)));
+        assert_eq!(queue_mut().sessions.mode_of(HolderId(SERVICE)), None);
+
+        assert_eq!(
+            report_boot_epoch(HolderId(SERVICE), role(SERVICE), 3),
+            0,
+            "no refused call took work"
+        );
+        queue_mut().sessions.admit(CLIENT_A, 5, false);
+        queue_mut().sessions.served(CLIENT_A, 5);
+        queue_mut().sessions.holder_exit(CLIENT_A, None);
+        queue_mut()
+            .submit(HolderId(84), OBJECT_OP_READ, 0x5100_0000, 0, &[])
+            .unwrap();
+        assert!(matches!(
+            next(SERVICE, true, past),
+            Ok(Some(ServiceNext::SessionEnd(handed))) if handed == end(CLIENT_A, 5)
+        ));
+        assert!(matches!(
+            next(SERVICE, true, past),
+            Ok(Some(ServiceNext::Request(_, _)))
+        ));
+        for deadline in [past, far, None] {
+            assert!(matches!(next(SERVICE, true, deadline), Ok(None)));
+            assert!(matches!(
+                next(SERVICE, false, deadline),
+                Err(SYSCALL_EINVAL)
+            ));
+            assert!(matches!(next(RESTARTED, false, deadline), Ok(None)));
+            assert!(matches!(
+                next(RESTARTED, true, deadline),
+                Err(SYSCALL_EINVAL)
+            ));
+        }
     }
 
     /// M1: `handle_service_next` checks the frame pointer and the role before it serves, and

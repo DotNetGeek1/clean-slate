@@ -627,6 +627,11 @@ pub(crate) fn expire_deadlines() -> usize {
     }
     let now_ns = crate::time::monotonic_ns();
     crate::sched::timeout::expire_due(now_ns);
+    expire_waiters_due(now_ns)
+}
+
+/// Wakes, as timed out, every waiter whose deadline is due at `now_ns`.
+pub(crate) fn expire_waiters_due(now_ns: u64) -> usize {
     without_interrupts(|| {
         let mut expired = 0usize;
         let table = wait_table_mut();
@@ -645,6 +650,18 @@ pub(crate) fn expire_deadlines() -> usize {
             expired += 1;
         }
         expired
+    })
+}
+
+/// The key and deadline `pid` waits with, if it waits, for the clock lane (#550).
+#[cfg(feature = "m10-clock-self-test")]
+pub(crate) fn wait_of(pid: u64) -> Option<(WaitKey, Option<Deadline>)> {
+    without_interrupts(|| {
+        wait_table_mut()
+            .slots
+            .iter()
+            .find(|slot| slot.active && slot.pid == pid)
+            .map(|slot| (slot.key, slot.deadline))
     })
 }
 

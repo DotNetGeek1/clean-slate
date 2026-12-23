@@ -24,7 +24,8 @@ use clean_slate_native_abi::object::{
 use clean_slate_native_abi::picker::{OBJECT_SUBOP_PICK, PICK_MODE_OPEN, PICK_MODE_SAVE};
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
 use clean_slate_native_abi::storage_session::{
-    OBJECT_SUBOP_REPORT_BOOT_EPOCH, OBJECT_SUBOP_SESSION_END_DONE,
+    ServiceNextArgs, OBJECT_SERVICE_NEXT_TIMED_OUT, OBJECT_SUBOP_REPORT_BOOT_EPOCH,
+    OBJECT_SUBOP_SESSION_END_DONE,
 };
 use clean_slate_native_abi::storage_v2::{
     V2Attestation, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, OBJECT_SUBOP_SUBMIT_V2,
@@ -1751,11 +1752,12 @@ pub(crate) fn object_request_is_pending(request_id: u64) -> bool {
         .any(|slot| slot.request_id == request_id && slot.state == SlotState::Pending)
 }
 
-/// #688, `m9-userspace-self-test` only: queues a read of no object for `holder`, a holder id
+/// #688, self-tests only: queues a read of no object for `holder`, a holder id
 /// no process has, straight into the queue with no capability check, so that its slot stays
 /// held (no one polls it) until [`reclaim_object_requests_for_holder`] frees it. The self-test
-/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`.
-#[cfg(feature = "m9-userspace-self-test")]
+/// holds the clients' slots this way while a Linux program uses `/tmp` and `/home`. The clock
+/// lane (#550) queues the storage service's work this way.
+#[cfg(any(feature = "m9-userspace-self-test", feature = "m10-clock-self-test"))]
 pub(crate) fn hold_client_slot_for_self_test(holder: HolderId) -> Result<u64, SyscallQueueError> {
     queue_mut().submit(holder, OBJECT_OP_READ, 0, 0, &[])
 }
@@ -3126,15 +3128,23 @@ fn handle_service_next(frame: &mut SyscallContext) {
         frame.rax = error.syscall_status();
         return;
     }
+    // Before anything is served, so a refused deadline takes no work and fixes no mode.
+    let deadline_ns = match decode_service_deadline(frame.r9, tsc_hz().is_some()) {
+        Ok(deadline_ns) => deadline_ns,
+        Err(status) => {
+            frame.rax = status;
+            return;
+        }
+    };
     // #710: `r9` says whether it takes session ends too; the frame (`rdx`, checked above)
     // and the staging area (`r10`, `r8`) are written by `session::serve_next`, which gives
     // back what it could not write.
     match session::serve_next(holder, frame.r9, frame.rdx, frame.r10, frame.r8) {
         Some(rax) => frame.rax = rax,
-        // #374: with nothing queued, a stop notice ends the wait: `0` tells the service to
-        // finish and exit. Requests still queued are served first.
-        None if stop_requested_for(holder) => frame.rax = 0,
-        None => block_until_service_work(frame),
+        None => match unserved_answer(stop_requested_for(holder), deadline_ns, monotonic_ns) {
+            Some(rax) => frame.rax = rax,
+            None => block_until_service_work(frame, deadline_ns),
+        },
     }
 }
 
@@ -3143,6 +3153,35 @@ fn stop_requested_for(holder: HolderId) -> bool {
     crate::service::control::with_service_lifecycle_controller(|controller| {
         matches!(controller.stop_deadline_for_pid(holder.0), Ok(Some(_)))
     })
+}
+
+/// The deadline in `r9` of `OBJECT_SUBOP_SERVICE_NEXT` (#550), in `monotonic_ns` time. `EINVAL`
+/// for a mode byte that is no mode, and for a deadline without a calibrated clock.
+fn decode_service_deadline(raw: u64, is_clock_calibrated: bool) -> Result<Option<u64>, u64> {
+    let deadline_ns = ServiceNextArgs::decode(raw)
+        .ok_or(SYSCALL_EINVAL)?
+        .deadline_ns();
+    if deadline_ns.is_some() && !is_clock_calibrated {
+        return Err(SYSCALL_EINVAL);
+    }
+    Ok(deadline_ns)
+}
+
+/// What `SERVICE_NEXT` returns with nothing to hand; `None` to block. #374: a stop notice ends
+/// the wait, `0` telling the service to finish and exit (requests still queued are served
+/// first), and goes before a deadline that has passed.
+fn unserved_answer(
+    is_stopping: bool,
+    deadline_ns: Option<u64>,
+    now_ns: impl FnOnce() -> u64,
+) -> Option<u64> {
+    if is_stopping {
+        Some(0)
+    } else if deadline_passed(deadline_ns, now_ns) {
+        Some(OBJECT_SERVICE_NEXT_TIMED_OUT)
+    } else {
+        None
+    }
 }
 
 /// Wakes the storage service if it waits in `OBJECT_SUBOP_SERVICE_NEXT`, so it sees a stop
@@ -3207,19 +3246,33 @@ fn copy_buffer_to_staging(staged: StagedBytes, staging: u64, staging_len: u64) -
     )
 }
 
-/// An empty queue blocks the storage service on [`OBJECT_SERVICE_WORK_KEY`] with no
-/// deadline; the restarted syscall dequeues the request that woke it. Syscalls run
-/// with interrupts masked, so a submit cannot slip in between the empty check and
-/// the block.
-fn block_until_service_work(frame: &mut SyscallContext) {
-    match block_current_thread_with_resume(
-        frame as *mut SyscallContext,
-        OBJECT_SERVICE_WORK_KEY,
-        None,
-        BlockedResume::RestartSyscall {
+/// How a `SERVICE_NEXT` that blocked completes. With a deadline (#550) the timeout, too, runs
+/// the syscall again: work or a stop notice that came after the deadline woke the service and
+/// before it ran is answered first ([`unserved_answer`]).
+const fn service_wait_resume(deadline_ns: Option<u64>) -> BlockedResume {
+    match deadline_ns {
+        None => BlockedResume::RestartSyscall {
             nr: SYSCALL_NR_CAP_OBJECT,
             timeout_rax: SYSCALL_EINVAL,
         },
+        Some(_) => BlockedResume::RetrySyscall {
+            nr: SYSCALL_NR_CAP_OBJECT,
+        },
+    }
+}
+
+/// An empty queue blocks the storage service on [`OBJECT_SERVICE_WORK_KEY`] until its
+/// deadline, if it gave one; the restarted syscall dequeues the request that woke it, and
+/// keeps the deadline, which is absolute. Syscalls run
+/// with interrupts masked, so a submit cannot slip in between the empty check and
+/// the block. The deadline lives in the waiter's own entry, which a wake, the expiry and the
+/// service's teardown each free, so none outlasts the wait.
+fn block_until_service_work(frame: &mut SyscallContext, deadline_ns: Option<u64>) {
+    match block_current_thread_with_resume(
+        frame as *mut SyscallContext,
+        OBJECT_SERVICE_WORK_KEY,
+        deadline_ns.map(Deadline::MonotonicNs),
+        service_wait_resume(deadline_ns),
     ) {
         Ok(_) => handle_service_next(frame),
         Err(message) => fatal_kernel_error(message),
@@ -7199,6 +7252,80 @@ mod tests {
         assert!(!deadline_passed(Some(501), || 500));
         assert!(!deadline_passed(Some(u64::MAX), || u64::MAX - 1));
         assert!(deadline_passed(Some(u64::MAX), || u64::MAX));
+    }
+
+    /// #550: `r9` 0 and 1 carry no deadline and need no clock, as before; a deadline is
+    /// microseconds in, nanoseconds out, and refused without a calibrated clock.
+    #[test]
+    fn service_deadlines_are_absolute_microseconds_above_the_mode() {
+        for calibrated in [false, true] {
+            assert_eq!(decode_service_deadline(0, calibrated), Ok(None));
+            assert_eq!(decode_service_deadline(1, calibrated), Ok(None));
+            for bad in [2, 0xFF, 0x102, u64::MAX] {
+                assert_eq!(
+                    decode_service_deadline(bad, calibrated),
+                    Err(SYSCALL_EINVAL)
+                );
+            }
+        }
+        for mode in [0, 1] {
+            let raw = 7 << 8 | mode;
+            assert_eq!(decode_service_deadline(raw, true), Ok(Some(7_000)));
+            assert_eq!(decode_service_deadline(raw, false), Err(SYSCALL_EINVAL));
+            // One the nanosecond clock cannot reach never passes early.
+            assert_eq!(
+                decode_service_deadline(u64::MAX << 8 | mode, true),
+                Ok(Some(u64::MAX))
+            );
+        }
+    }
+
+    /// #550: with nothing to hand, a stop notice goes before a timeout, a past deadline is
+    /// answered at once, and without a deadline the clock is never read.
+    #[test]
+    fn service_next_with_nothing_to_hand_answers_stop_then_timeout() {
+        let no_clock = || -> u64 { panic!("the clock must not be read") };
+        assert_eq!(unserved_answer(true, None, no_clock), Some(0));
+        assert_eq!(unserved_answer(false, None, no_clock), None);
+        assert_eq!(unserved_answer(true, Some(1), || 500), Some(0));
+        for passed in [1, 499, 500] {
+            assert_eq!(
+                unserved_answer(false, Some(passed), || 500),
+                Some(OBJECT_SERVICE_NEXT_TIMED_OUT)
+            );
+        }
+        assert_eq!(unserved_answer(false, Some(501), || 500), None);
+    }
+
+    /// #550: a wait without a deadline completes as it did before deadlines; one with a deadline
+    /// runs the syscall again on every outcome, so a timeout is answered only after the queue
+    /// and the stop notice were looked at once more. The restarted call keeps `r9`, and so its
+    /// absolute deadline.
+    #[test]
+    fn a_service_wait_that_times_out_looks_for_work_again() {
+        use crate::sched::wait::{apply_blocked_resume, WaitOutcome, SYSCALL_INSTRUCTION_BYTES};
+        assert_eq!(
+            service_wait_resume(None),
+            BlockedResume::RestartSyscall {
+                nr: SYSCALL_NR_CAP_OBJECT,
+                timeout_rax: SYSCALL_EINVAL,
+            }
+        );
+        for outcome in [
+            WaitOutcome::Woken,
+            WaitOutcome::TimedOut,
+            WaitOutcome::Cancelled,
+        ] {
+            let mut frame = poll_frame(0);
+            frame.rdi = OBJECT_SUBOP_SERVICE_NEXT;
+            frame.r9 = 7 << 8 | 1;
+            let rip = frame.user_rip;
+            apply_blocked_resume(&mut frame, service_wait_resume(Some(7_000)), outcome);
+            assert_eq!(frame.rax, SYSCALL_NR_CAP_OBJECT);
+            assert_eq!(frame.user_rip, rip - SYSCALL_INSTRUCTION_BYTES);
+            assert_eq!(frame.rdi, OBJECT_SUBOP_SERVICE_NEXT);
+            assert_eq!(frame.r9, 7 << 8 | 1);
+        }
     }
 
     #[test]
