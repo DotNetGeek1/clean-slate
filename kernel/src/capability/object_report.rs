@@ -27,7 +27,7 @@
 //! and two at its exit.
 
 use clean_slate_native_abi::storage_report::{
-    StorageErrorCode, StorageReportCode, STORAGE_FEATURE_ENCRYPTED,
+    StorageErrorCode, StorageReportCode, STORAGE_CLOSED_BY_ALIASES, STORAGE_FEATURE_ENCRYPTED,
 };
 
 use super::*;
@@ -299,6 +299,15 @@ impl core::fmt::Display for ReportText {
             }
             StorageReportCode::DegradedRedundancy => {
                 f.write_str("the volume's selector copies were degraded; they were restored")
+            }
+            StorageReportCode::CleanupFailedClosed if second == STORAGE_CLOSED_BY_ALIASES => {
+                write!(
+                    f,
+                    "the records of which folder a program's permission names are damaged or \
+                     could not be read, reason={}; every request is refused, and no repair tool \
+                     exists",
+                    ErrorName(first)
+                )
             }
             StorageReportCode::CleanupFailedClosed => write!(
                 f,
@@ -930,6 +939,23 @@ mod tests {
             );
             assert_eq!(text(*code, 3, 11) != text(*code, 3, 12), two, "{code:?}");
         }
+    }
+
+    /// The volume closed over its alias records says so, and not that cleanup did it (#706).
+    #[test]
+    fn a_volume_closed_by_its_alias_records_says_so() {
+        let corrupt = StorageErrorCode::ObjectCorrupt.as_u64();
+        let closed = |second| text(StorageReportCode::CleanupFailedClosed, corrupt, second);
+        assert_eq!(
+            closed(STORAGE_CLOSED_BY_ALIASES),
+            "the records of which folder a program's permission names are damaged or could not be \
+             read, reason=volume:ObjectCorrupt; every request is refused, and no repair tool exists"
+        );
+        assert_eq!(
+            closed(0),
+            "orphan cleanup found an inconsistent state, reason=volume:ObjectCorrupt; every \
+             request is refused, and no repair tool exists"
+        );
     }
 
     #[test]

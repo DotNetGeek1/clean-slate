@@ -1826,6 +1826,29 @@ fn a_corrupt_alias_leaf_met_by_a_fence_closes_the_volume() {
     }
 }
 
+/// The same two fences: the alias records are what the coordinator says closed it, not the orphan
+/// state both steps are about.
+#[test]
+fn a_fence_that_meets_a_corrupt_alias_leaf_names_the_aliases_as_the_cause() {
+    let session = SessionId::new(1, 1);
+    for cleanup in [false, true] {
+        let (mut coord, _, leaf) = with_temporary(session, 400);
+        if cleanup {
+            let volume = coord.into_parts().0.reopen().unwrap();
+            coord = Coordinator::start_boot(volume, Nfc, CoordinatorOptions::default()).unwrap();
+        }
+        assert!(!coord.aliases_damaged(), "cleanup {cleanup}");
+        coord.volume().device().clone().corrupt(leaf);
+        if cleanup {
+            assert_eq!(coord.run_once(), Ok(Vec::new()));
+        } else {
+            assert_eq!(coord.end_session(session), Err(ObjectError::Corrupt));
+        }
+        assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+        assert!(coord.aliases_damaged(), "cleanup {cleanup}");
+    }
+}
+
 /// What a coordinator does that is not a lookup, on a volume whose session 1 holds a temporary
 /// and a recorded outcome.
 type Step = (&'static str, fn(&mut Coord));

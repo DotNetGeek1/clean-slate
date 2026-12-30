@@ -23,8 +23,8 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_service_fixtures::{ObjectServiceRequest, OBJECT_MAX_PAYLOAD_BYTES};
 use clean_slate_store::slatefs::{
     commit_objects, format, CoordinatorFaults, DatasetClass, Features, MountOptions, ObjectInfo,
-    ObjectKind, Orphan, OrphanKind, Scope, SessionId, SlateError, Volume, INCOMPAT_ORPHAN_RECORDS,
-    INCOMPAT_OUTCOME_RECORDS, MAX_SESSIONS,
+    ObjectKind, Orphan, OrphanKind, Scope, SessionId, SlateError, Volume, INCOMPAT_FIXED_ALIASES,
+    INCOMPAT_ORPHAN_RECORDS, INCOMPAT_OUTCOME_RECORDS, MAX_SESSIONS,
 };
 use clean_slate_store::slatefs::{RecoveryInspection, INCOMPAT_ENCRYPTED_EXTENTS};
 use clean_slate_store::slatefs_service::{
@@ -388,7 +388,7 @@ fn r544_4_r545_1_the_formatter_requests_outcome_and_orphan_records() {
     let request = service_format_request(512, DISK.pages, UUID);
     assert_eq!(
         request.features.incompatible,
-        INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS
+        INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS | INCOMPAT_FIXED_ALIASES
     );
     assert_eq!(SERVICE_INCOMPATIBLE, request.features.incompatible);
     for features in [INCOMPAT_OUTCOME_RECORDS, INCOMPAT_ORPHAN_RECORDS, 0] {
@@ -1638,7 +1638,7 @@ fn a_degraded_volume_refused_before_mounting_writes_nothing() {
             None => assert_eq!(
                 notices,
                 vec![Notice::MissingFeatures {
-                    missing: INCOMPAT_ORPHAN_RECORDS
+                    missing: SERVICE_INCOMPATIBLE & !INCOMPAT_OUTCOME_RECORDS
                 }]
             ),
             Some(_) => assert!(matches!(notices.as_slice(), [Notice::BootRefused(_)])),
