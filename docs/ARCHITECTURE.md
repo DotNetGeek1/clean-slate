@@ -83,19 +83,11 @@ Capabilities should be delegable, attenuable, revocable where practical, and aud
 
 ## Resource ownership
 
-Resources belong to domains and services rather than vaguely to a user session.
+Every resource needs an accountable owner, a bounded cost and a release path that works after a client crashes. Holding a capability grants specific operations. It does not automatically transfer ownership or the cost of the backing resource.
 
-When a domain dies, resources associated with it should become reclaimable immediately:
+When a domain dies, stop admitting its work and revoke its access. Release private resources as soon as safe. Shared pages, in-flight device operations and durable transactions have separate completion rules. Keep outstanding costs visible until retirement. A saved file survives its creator.
 
-- private memory;
-- handles;
-- IPC endpoints;
-- timers;
-- background jobs;
-- temporary storage;
-- device contexts.
-
-This is intended to eliminate zombie helpers, forgotten startup services, and poorly attributable resource consumption.
+The proposed [resource ownership contract](RESOURCE-OWNERSHIP.md) defines these rules across subsystems. [SlateMM](SLATEMM.md) applies them to memory, byte bounds, pressure and recovery.
 
 ## Drivers
 
