@@ -196,7 +196,8 @@ impl<D: BlockDevice> ServiceLoop<D> {
         Ok(Self {
             // A volume closed from the start can finish no session end. When not asked, the
             // kernel drops each session this instance serves at its client's exit. It keeps those
-            // that an earlier instance asking for ends had served, until a reboot.
+            // that an earlier instance asking for ends had served, until an instance that opens the
+            // volume takes them, or a reboot.
             takes_session_ends: service.is_open(),
             service,
             role,
