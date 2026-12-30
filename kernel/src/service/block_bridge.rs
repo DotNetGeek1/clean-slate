@@ -144,6 +144,10 @@ fn log_block_request(pid: u64, request: &BlockTransportRequest) {
         *count = count.saturating_add(1);
         return;
     }
+    log_request_line(request);
+}
+
+fn log_request_line(request: &BlockTransportRequest) {
     kernel_log_fmt(format_args!(
         "[BLK ] request op={} id={}\n",
         block_op_name(request.operation),
@@ -152,7 +156,7 @@ fn log_block_request(pid: u64, request: &BlockTransportRequest) {
 }
 
 /// `request` from `pid` completed with `status`: counted or logged (module documentation), a
-/// failure always logged.
+/// failure always logged, after the request's own line if that was only counted.
 pub(crate) fn log_block_completion(
     pid: u64,
     request: &BlockTransportRequest,
@@ -164,6 +168,7 @@ pub(crate) fn log_block_completion(
             return;
         }
         counts.failures = counts.failures.saturating_add(1);
+        log_request_line(request);
     }
     kernel_log_fmt(format_args!(
         "[BLK ] completion id={} status={}\n",
@@ -650,8 +655,8 @@ mod tests {
         assert_eq!(lines_of(OWNER, &read_request(7), ok), BOTH_LINES);
     }
 
-    /// #550: a completion that is not `ok` is logged in either mode, and counted as a failure
-    /// with no bytes where the request is counted.
+    /// #550: a completion that is not `ok` is logged in either mode with its request, and counted
+    /// as a failure with no bytes where the request is counted.
     #[test]
     fn a_failed_completion_is_always_logged() {
         let failures = [
@@ -663,12 +668,11 @@ mod tests {
         ask_service_next(OWNER, true);
         ask_service_next(OTHER, false);
         for (status, name) in failures {
-            let completion = std::format!("[BLK ] completion id=8 status={name}\n");
-            assert_eq!(lines_of(OWNER, &write_request(8), status), completion);
-            assert_eq!(
-                lines_of(OTHER, &write_request(8), status),
-                std::format!("[BLK ] request op=write id=8\n{completion}")
+            let both = std::format!(
+                "[BLK ] request op=write id=8\n[BLK ] completion id=8 status={name}\n"
             );
+            assert_eq!(lines_of(OWNER, &write_request(8), status), both);
+            assert_eq!(lines_of(OTHER, &write_request(8), status), both);
         }
         assert_eq!(
             session::block_counts(HolderId(OWNER.pid)).copied(),
