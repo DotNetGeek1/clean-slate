@@ -11,8 +11,8 @@ use clean_slate_block::{BlockIoError, BlockTransportError};
 use clean_slate_native_abi::object::{OBJECT_SUBOP_POLL, SYSCALL_NR_CAP_OBJECT};
 use clean_slate_native_abi::status::{Status, STATUS_EAGAIN, STATUS_EINVAL, STATUS_EIO};
 use clean_slate_native_abi::storage_v2::{
-    V2Completion, V2Header, V2Op, V2Record, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_HEADER_BYTES,
-    V2_NO_REVISION_CHECK,
+    V2Completion, V2Header, V2Op, V2Record, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_COMPLETION_BYTES,
+    V2_HEADER_BYTES, V2_NO_REVISION_CHECK, V2_RECORD_FIXED_BYTES,
 };
 use clean_slate_native_abi::{
     SHARED_BUFFER_SUBOP_ALLOCATE, SHARED_BUFFER_SUBOP_MAP, SYSCALL_NR_SHARED_BUFFER,
@@ -734,4 +734,169 @@ fn an_abandoned_request_still_on_its_way_never_shares_its_number() {
     assert_eq!(sys.generation(), before + 1);
     assert_eq!(status(client.create_file(&mut sys, home, b"new", ANY)), OK);
     assert_eq!(sys.writes(), [1, 1, 1, 2]);
+}
+
+/// A second counter, or a client without one that writes, records a later write while this
+/// counter's is unsettled. The re-send is then answered `SequenceUsed` with a later number, which
+/// does not say that the write did not run, and here it did: it stays unsettled, and only giving
+/// up lets the counter go on. The abandoned call made again after that is a new write.
+#[test]
+fn a_write_behind_another_counters_stays_unsettled() {
+    for counted in [true, false] {
+        let (mut sys, home, work) = start();
+        let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+        let (writes, other) = (WriteCounter::new(), WriteCounter::new());
+        let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+        let mut b = if counted {
+            StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &other).unwrap()
+        } else {
+            StorageV2::new(WORK, &mut b, 0, SLICE).unwrap()
+        };
+        let file = made(a.create_file(&mut sys, home, b"f", ANY));
+        sys.fate = Some(Fate::AnswerLost);
+        assert!(a.write_at(&mut sys, file, 0, b"data", ANY).is_err());
+        let applied = sys.generation();
+        // The other counts from 1: a counter goes on after the latest number, a client without
+        // one takes the next of its own.
+        let refused = if counted { 1 } else { 2 };
+        for _ in 0..refused {
+            assert_eq!(
+                status(b.create_file(&mut sys, work, b"g", ANY)),
+                Ok(V2Status::SequenceUsed)
+            );
+        }
+        assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+        assert_eq!(sys.generation(), applied + 1);
+        sys.writes();
+
+        for _ in 0..2 {
+            assert_eq!(
+                status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+                Ok(V2Status::SequenceUsed)
+            );
+            assert!(writes.is_unsettled());
+            assert_eq!(
+                status(a.create_file(&mut sys, home, b"h", ANY)),
+                PENDING,
+                "no other write goes out"
+            );
+        }
+        assert_eq!(sys.generation(), applied + 1, "nothing ran again");
+
+        writes.abandon_unsettled();
+        assert_eq!(
+            status(a.create_file(&mut sys, home, b"h", ANY)),
+            Ok(V2Status::SequenceUsed)
+        );
+        assert_eq!(status(a.create_file(&mut sys, home, b"h", ANY)), OK);
+        assert_eq!(sys.generation(), applied + 2);
+        assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+        assert_eq!(sys.generation(), applied + 3, "a new write");
+        assert_eq!(sys.writes(), [2, 2, 2, 4, 5]);
+    }
+}
+
+/// The same, with the abandoned call itself as the next write: it is not the latest recorded one,
+/// so it is answered `SequenceUsed` and not with its outcome, and the call after that is a new
+/// write.
+#[test]
+fn an_abandoned_write_behind_another_counters_does_not_get_its_outcome() {
+    let (mut sys, home, work) = start();
+    let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+    let (writes, other) = (WriteCounter::new(), WriteCounter::new());
+    let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+    let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &other).unwrap();
+    sys.fate = Some(Fate::AnswerLost);
+    assert!(a.create_temporary(&mut sys, home).is_err());
+    assert_eq!(
+        status(b.create_file(&mut sys, work, b"g", ANY)),
+        Ok(V2Status::SequenceUsed)
+    );
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+    let generation = sys.generation();
+    writes.abandon_unsettled();
+    assert_eq!(
+        status(a.create_temporary(&mut sys, home)),
+        Ok(V2Status::SequenceUsed)
+    );
+    assert!(!writes.is_unsettled());
+    assert_eq!(sys.generation(), generation, "nothing ran");
+    made(a.create_temporary(&mut sys, home));
+    assert_eq!(sys.generation(), generation + 1, "a second one");
+    assert_eq!(sys.writes(), [1, 1, 2, 1, 3]);
+}
+
+/// Another counter's write under the unsettled one's own number. A different one is proof that
+/// the unsettled one did not run, and it goes out again as a new write; an identical one gives
+/// the re-send its outcome. Either way the write ran once.
+#[test]
+fn a_number_another_counter_took_settles_the_resend() {
+    for identical in [true, false] {
+        let (mut sys, home, _) = start();
+        let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+        let (writes, other) = (WriteCounter::new(), WriteCounter::new());
+        let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+        let mut b = StorageV2::with_write_counter(HOME, &mut b, 0, SLICE, &other).unwrap();
+        let file = made(a.create_file(&mut sys, home, b"f", ANY));
+        // The second counter's first write is the recorded one: it gets the old outcome.
+        let before = sys.generation();
+        assert_eq!(made(b.create_file(&mut sys, home, b"f", ANY)), file);
+        assert_eq!(sys.generation(), before, "nothing ran");
+        sys.fail_next_commit(false);
+        assert_eq!(
+            status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+            Ok(V2Status::UnknownOutcome)
+        );
+        assert_eq!(sys.generation(), before, "it was not applied");
+        let data: &[u8] = if identical { b"data" } else { b"else" };
+        assert_eq!(status(b.write_at(&mut sys, file, 0, data, ANY)), OK);
+        assert_eq!(sys.generation(), before + 1);
+        sys.writes();
+
+        let resent = status(a.write_at(&mut sys, file, 0, b"data", ANY));
+        assert!(!writes.is_unsettled());
+        assert_eq!(sys.generation(), before + 1, "nothing ran");
+        if identical {
+            assert_eq!(resent, OK);
+            assert_eq!(sys.writes(), [2]);
+        } else {
+            assert_eq!(resent, Ok(V2Status::SequenceUsed));
+            assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+            assert_eq!(sys.generation(), before + 2);
+            assert_eq!(sys.writes(), [2, 3]);
+        }
+        assert_eq!(a.read_at(&mut sys, file, 0, 16).unwrap().output, b"data");
+    }
+}
+
+/// A re-send through a slice with no room for the record is answered `TooLarge` with the
+/// generation that recorded the write: it was applied and is settled, and its record is lost. One
+/// with just enough room gets the record.
+#[test]
+fn a_resend_needs_room_for_the_record() {
+    let room = V2_COMPLETION_BYTES + V2_RECORD_FIXED_BYTES + b"temporary".len();
+    for (capacity, fits) in [(40, false), (room - 1, false), (room, true)] {
+        let (mut sys, home, _) = start();
+        let (mut large, mut small) = (buffer(&mut sys), buffer(&mut sys));
+        let writes = WriteCounter::new();
+        let mut large = StorageV2::with_write_counter(HOME, &mut large, 0, SLICE, &writes).unwrap();
+        let mut small =
+            StorageV2::with_write_counter(HOME, &mut small, 0, capacity, &writes).unwrap();
+        sys.fate = Some(Fate::AnswerLost);
+        assert!(large.create_temporary(&mut sys, home).is_err());
+        let applied = sys.generation();
+        if fits {
+            made(small.create_temporary(&mut sys, home));
+        } else {
+            let reply = small.create_temporary(&mut sys, home).unwrap();
+            assert_eq!(reply.status, V2Status::TooLarge);
+            assert_eq!(reply.generation, applied, "the write that was applied");
+        }
+        assert!(!writes.is_unsettled());
+        assert_eq!(sys.generation(), applied, "nothing ran");
+        // Settled: the call made again is another temporary.
+        made(large.create_temporary(&mut sys, home));
+        assert_eq!(sys.generation(), applied + 1);
+        assert_eq!(sys.writes(), [1, 1, 2]);
+    }
 }
