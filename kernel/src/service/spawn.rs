@@ -209,9 +209,9 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 16;
 // section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
 //
 // 1. Measured size: `STORAGE_USERSPACE_MAPPED_CODE_PAGES`, the image's PT_LOAD pages from the
-//    build-time load plan. 30 pages, 29 before the heap counters of #550 (release, CI's `RUSTFLAGS`, `opt-level = "s"` on the
-//    store with its extent crypto at the default level in `clean-slate-store-crypto`); 43 at
-//    the default level.
+//    build-time load plan. 30 pages, 29 before the heap counters of #550 (release, CI's
+//    `RUSTFLAGS`, `opt-level = "s"` on the store with its extent crypto at the default level in
+//    `clean-slate-store-crypto`); 43 at the default level.
 // 2. Enforced cap: `STORAGE_SERVICE_MAX_CODE_PAGES`, regression protection now. It tracks the
 //    measured size plus a small margin and never more than `STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES`
 //    above it: it must not drift towards the ceiling. Raising it goes with a new entry in the

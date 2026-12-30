@@ -62,7 +62,8 @@ pub struct HeapStats {
     /// The most `block_bytes` has been.
     pub peak_block_bytes: usize,
     /// The furthest byte ever used: the end of the highest block handed out, as an offset from
-    /// the region's start. It never falls, and it includes fragmentation, which `peak_block_bytes` does not.
+    /// the region's start. It never falls, and it includes fragmentation, which
+    /// `peak_block_bytes` does not.
     ///
     /// It can be checked without the heap's help. In a region that was zero at `init`, the end of
     /// the last non-zero word lies between `high_water` and `high_water + 16`, because splitting
