@@ -1903,6 +1903,10 @@ pub(crate) fn audit_service_holder() -> Option<HolderId> {
 pub(crate) fn reclaim_object_requests_for_holder(holder: HolderId) {
     submit_lines().holder_exit(holder);
     report::on_holder_exit(holder);
+    // #550: before its mode, and the counts with it, are forgotten below.
+    if let Some(blocks) = session::block_counts(holder) {
+        crate::service::storage_refusal::log_service_block_counts(holder.0, *blocks);
+    }
     queue_mut().forget_audit_service(holder);
     let reclaimed = queue_mut().reclaim_for_holder_releasing(holder, object_io::unpin);
     if reclaimed > 0 {
