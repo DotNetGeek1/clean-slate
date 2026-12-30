@@ -29,6 +29,11 @@ name = "clean-slate-storage-userspace"
 path = "src/bin/userspace.rs"
 required-features = ["userspace"]
 
+# Without the test harness, which would run the stress test it compiles in once more (#550).
+[[test]]
+name = "slatefs_group_driver"
+harness = false
+
 [dependencies]
 clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-capability = { path = "../capability" }

@@ -85,6 +85,8 @@ pub mod heap;
 pub mod home_migration;
 pub mod service;
 pub mod slatefs;
+#[cfg(all(feature = "slatefs-service", feature = "test-hooks"))]
+pub mod slatefs_group_driver;
 #[cfg(feature = "slatefs-migration")]
 pub mod slatefs_migrate;
 #[cfg(feature = "slatefs-service")]

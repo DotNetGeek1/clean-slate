@@ -40,3 +40,9 @@ pages = 29
 change = "clean-slate-store built at opt-level s; its extent crypto moved to clean-slate-store-crypto, which stays at the default level"
 reason = "Size headroom for the rest of the SlateFS engine within the design budget, instantiating the extent crypto outside the size-optimised crate; the cap now tracks the image at 37"
 reference = "#660"
+
+[[entry]]
+pages = 30
+change = "FreeListHeap counts its allocations, live bytes, block bytes, their peak and its high-water mark"
+reason = "The SlateFS memory gate reads these from the shipped service at a clean stop, so they cannot be test-only; the code grew by 112 bytes and the heap's state by 40, which moved the relocated constants over a page boundary (the cap stays 37)"
+reference = "#550"

@@ -1093,9 +1093,10 @@ pub const fn object_error_code(error: ObjectError) -> StorageErrorCode {
 pub struct HeapFigures {
     /// Allocations made.
     pub allocations: u64,
-    /// Bytes in use now.
+    /// Bytes in use now: the heap's `live_bytes`, never its `block_bytes`, which move with where
+    /// blocks land.
     pub in_use: u64,
-    /// The most bytes in use at once.
+    /// The most bytes in use at once: the heap's `peak_block_bytes`.
     pub peak: u64,
     /// The furthest byte of the heap ever used.
     pub high_water: u64,
