@@ -99,7 +99,8 @@ use crate::selftest::m5_storage::tear_userspace_block_write;
 #[cfg(feature = "m3-syscall-self-test")]
 use crate::selftest::USER_TEST_CODE_ADDRESS;
 use crate::service::block_bridge::{
-    step_kernel_block_request, BlockCaller, BlockRequestStep, BLOCK_COMPLETION_KEY,
+    log_block_completion, step_kernel_block_request, BlockCaller, BlockRequestStep,
+    BLOCK_COMPLETION_KEY,
 };
 use crate::service::service_lifecycle_controller_mut;
 use crate::service::LifecycleControlError;
@@ -668,11 +669,7 @@ fn handle_syscall_block_request(frame: &mut SyscallContext) {
         frame.rax = SYSCALL_EINVAL;
         return;
     }
-    kernel_log_fmt(format_args!(
-        "[BLK ] completion id={} status={}\n",
-        request.request_id,
-        block_status_name(response.status as u8)
-    ));
+    log_block_completion(caller_pid, &request, response.status);
     #[cfg(any(
         feature = "m5-storage-self-test",
         feature = "m5-persistence-self-test",
@@ -699,18 +696,6 @@ fn block_until_block_completion(frame: &mut SyscallContext, deadline_ns: u64) {
     ) {
         Ok(_) => handle_syscall_block_request(frame),
         Err(message) => fatal_kernel_error(message),
-    }
-}
-fn block_status_name(raw: u8) -> &'static str {
-    match raw {
-        0 => "ok",
-        1 => "invalid-protocol",
-        2 => "invalid-request",
-        3 => "unsupported",
-        4 => "device-fault",
-        5 => "timeout",
-        6 => "reset-required",
-        _ => "unknown",
     }
 }
 

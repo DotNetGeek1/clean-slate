@@ -61,7 +61,8 @@ const fn exempt_bit(code: Option<StorageReportCode>) -> Option<u32> {
             | StorageReportCode::DegradedRedundancy
             | StorageReportCode::HousekeepingSuspended
             | StorageReportCode::Reopened
-            | StorageReportCode::NoticesDropped,
+            | StorageReportCode::NoticesDropped
+            | StorageReportCode::PageCacheHeld,
         )
         | None => None,
     }
@@ -333,6 +334,7 @@ impl core::fmt::Display for ReportText {
             StorageReportCode::HeapInUse => write!(f, "heap in-use={first}"),
             StorageReportCode::HeapPeak => write!(f, "heap peak={first}"),
             StorageReportCode::HeapHighWater => write!(f, "heap high-water={first}"),
+            StorageReportCode::PageCacheHeld => write!(f, "page cache held={first}"),
         }
     }
 }
@@ -673,6 +675,26 @@ mod tests {
         assert_eq!(limit.tokens, REPORT_BURST);
         limit.decide(SERVICE, Some(StorageReportCode::HeapPeak), None);
         assert_eq!(limit.tokens, REPORT_BURST - 1);
+    }
+
+    /// #550: the page cache's figure is one value on one line, and an ordinary report: it takes
+    /// a token, and is dropped and counted when none is left.
+    #[test]
+    fn the_page_cache_figure_is_one_value_under_the_limit() {
+        let service = role(SERVICE);
+        let held = || service_report(SERVICE, service, 0x106, [4_194_304, 7], None);
+        capture_test_log();
+        assert_eq!(held(), 0);
+        assert_eq!(
+            take_test_log(),
+            "[STOR] service report 262: page cache held=4194304\n"
+        );
+        assert_eq!(report_limit().tokens, REPORT_BURST - 1);
+        while report_limit().tokens > 0 {
+            assert_eq!(held(), 0);
+        }
+        assert_eq!(held(), STATUS_EAGAIN);
+        assert_eq!(report_limit().dropped, 1);
     }
 
     /// The codes that say why nothing is served.
