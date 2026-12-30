@@ -106,6 +106,7 @@ use clean_slate_native_abi::storage_session::{
 };
 
 use crate::limits::PROCESS_REGISTRY_CAPACITY;
+use crate::service::block_bridge::BlockCounts;
 
 use super::*;
 
@@ -254,7 +255,16 @@ pub(super) struct SessionEnds {
     /// first call that was not refused (whether it takes session ends), kept until it exits
     /// ([`Self::fix_mode`]). Keyed per instance, so the rule holds whatever the number of role
     /// holders; an instance is a live process, so there are at most as many as the registry.
-    modes: [Option<(HolderId, bool)>; PROCESS_REGISTRY_CAPACITY],
+    modes: [Option<ServiceMode>; PROCESS_REGISTRY_CAPACITY],
+}
+
+/// A storage-service instance that asked `SERVICE_NEXT`.
+#[derive(Clone, Copy, Debug)]
+struct ServiceMode {
+    service: HolderId,
+    takes_session_ends: bool,
+    /// Its block requests since, if it takes session ends ([`SessionEnds::block_counts`]).
+    blocks: BlockCounts,
 }
 
 impl SessionEnds {
@@ -270,8 +280,18 @@ impl SessionEnds {
         self.modes
             .iter()
             .flatten()
-            .find(|(holder, _)| *holder == service)
-            .map(|(_, mode)| *mode)
+            .find(|mode| mode.service == service)
+            .map(|mode| mode.takes_session_ends)
+    }
+
+    /// #550: where `service`'s block requests are counted instead of logged; `None` unless it
+    /// takes session ends. Kept until it exits, as its mode is.
+    pub(super) fn block_counts(&mut self, service: HolderId) -> Option<&mut BlockCounts> {
+        self.modes
+            .iter_mut()
+            .flatten()
+            .find(|mode| mode.service == service && mode.takes_session_ends)
+            .map(|mode| &mut mode.blocks)
     }
 
     /// `service` asks `SERVICE_NEXT` taking session ends or not: whether that is the mode it
@@ -285,7 +305,11 @@ impl SessionEnds {
         let Some(free) = self.modes.iter_mut().find(|mode| mode.is_none()) else {
             return false;
         };
-        *free = Some((service, takes_session_ends));
+        *free = Some(ServiceMode {
+            service,
+            takes_session_ends,
+            blocks: BlockCounts::default(),
+        });
         true
     }
 
@@ -395,7 +419,7 @@ impl SessionEnds {
     /// forgotten. Whether an end is ready to hand out now.
     pub(super) fn holder_gone(&mut self, holder: HolderId) -> bool {
         for mode in &mut self.modes {
-            if mode.is_some_and(|(service, _)| service == holder) {
+            if mode.is_some_and(|mode| mode.service == holder) {
                 *mode = None;
             }
         }
@@ -487,6 +511,11 @@ impl SessionEnds {
     }
 }
 
+/// [`SessionEnds::block_counts`] of the kernel's table, for the block bridge.
+pub(crate) fn block_counts(service: HolderId) -> Option<&'static mut BlockCounts> {
+    queue_mut().sessions.block_counts(service)
+}
+
 /// What `OBJECT_SUBOP_SERVICE_NEXT` hands the storage service.
 // One value, handed back once and written out at once; boxing it needs an allocator.
 #[allow(clippy::large_enum_variant)]
@@ -525,6 +554,16 @@ pub(super) fn service_next_for(service: HolderId, flags: u64) -> Result<Option<S
     Ok(queue
         .next_request(takes_session_ends, service)
         .map(|(request, staged)| ServiceNext::Request(request, staged)))
+}
+
+/// `service` asks `SERVICE_NEXT` with nothing to be handed, which fixes its mode.
+#[cfg(test)]
+pub(crate) fn ask_service_next_for_test(service: HolderId, takes_session_ends: bool) {
+    let args = ServiceNextArgs {
+        takes_session_ends,
+        deadline_us: None,
+    };
+    assert!(matches!(service_next_for(service, args.encode()), Ok(None)));
 }
 
 /// Hands `service` its next work for `OBJECT_SUBOP_SERVICE_NEXT` (`flags` = `r9`; `out` the

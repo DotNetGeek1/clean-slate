@@ -893,11 +893,12 @@ const fn kind_name(code: StorageReportCode) -> &'static str {
         StorageReportCode::HousekeepingSuspended => "housekeeping-suspended",
         StorageReportCode::Reopened => "reopened",
         StorageReportCode::NoticesDropped => "dropped",
-        // No notice has these: they are the heap's figures.
+        // No notice has these: they are the heap's figures and the page cache's.
         StorageReportCode::HeapAllocations
         | StorageReportCode::HeapInUse
         | StorageReportCode::HeapPeak
-        | StorageReportCode::HeapHighWater => "heap",
+        | StorageReportCode::HeapHighWater
+        | StorageReportCode::PageCacheHeld => "heap",
     }
 }
 

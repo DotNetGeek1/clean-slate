@@ -14,7 +14,15 @@
 //!
 //! The syscall itself stays synchronous, one request per call, so the storage
 //! service runs on the queue unchanged; that is the queue at depth 1.
+//!
+//! A request is two console lines, one when it arrives and one when it completes, except for a
+//! storage-service instance that takes session ends (#550): its reads, writes and flushes are
+//! counted ([`BlockCounts`]) and the counts printed when it exits. That is the one caller whose
+//! `SERVICE_NEXT` mode says so (`capability::object::session`); the v4 service, a service that
+//! refused its volume, any other program and every start-up request still log each line. So does
+//! any completion that is not `ok`, whoever the caller.
 
+use crate::capability::object::session;
 use crate::device::virtio::block::{VirtioBlockDevice, BLOCK_COMPLETION_TIMEOUT_NS};
 use crate::device::virtio::block_queue::{DeviceBlockQueue, QueueHardware, VirtioBlockHardware};
 use crate::diagnostics::log::kernel_log_fmt;
@@ -25,6 +33,7 @@ use clean_slate_block::queue::{
     BlockQueue, BlockRequest, Completion, Outcome, RequestId, SubmitError,
 };
 use clean_slate_block::{BlockDeviceId, BlockGeometry};
+use clean_slate_capability::HolderId;
 use clean_slate_service_fixtures::{
     block_io_status, block_response, classify_block_request, BlockRequestAction, BlockTransportOp,
     BlockTransportRequest, BlockTransportResponse, BlockTransportStatus, STORAGE_BLOCK_DEVICE_ID,
@@ -87,6 +96,92 @@ impl WriteRequestCount {
         } else {
             0
         }
+    }
+}
+
+/// The block requests of one storage-service instance since it first asked for session ends
+/// (module documentation). A request is counted when it arrives, so one its caller never
+/// harvested is counted too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockCounts {
+    reads: u64,
+    writes: u64,
+    flushes: u64,
+    /// Bytes read and written by the requests that completed `ok`.
+    bytes: u64,
+    /// Completions that were not `ok`; each was logged as well.
+    failures: u64,
+}
+
+impl core::fmt::Display for BlockCounts {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(
+            f,
+            "reads={} writes={} flushes={} bytes={} failures={}",
+            self.reads, self.writes, self.flushes, self.bytes, self.failures
+        )
+    }
+}
+
+/// Where a request of `op` from `pid` is counted instead of logged; `None` to log it. A geometry
+/// request has no count, so it is always logged.
+fn counted_for(pid: u64, op: BlockTransportOp) -> Option<&'static mut BlockCounts> {
+    if op == BlockTransportOp::Geometry {
+        return None;
+    }
+    session::block_counts(HolderId(pid))
+}
+
+/// `request` from `pid` arrived: counted or logged (module documentation).
+fn log_block_request(pid: u64, request: &BlockTransportRequest) {
+    if let Some(counts) = counted_for(pid, request.operation) {
+        let count = match request.operation {
+            BlockTransportOp::Read => &mut counts.reads,
+            BlockTransportOp::Write => &mut counts.writes,
+            BlockTransportOp::Flush => &mut counts.flushes,
+            BlockTransportOp::Geometry => return,
+        };
+        *count = count.saturating_add(1);
+        return;
+    }
+    kernel_log_fmt(format_args!(
+        "[BLK ] request op={} id={}\n",
+        block_op_name(request.operation),
+        request.request_id
+    ));
+}
+
+/// `request` from `pid` completed with `status`: counted or logged (module documentation), a
+/// failure always logged.
+pub(crate) fn log_block_completion(
+    pid: u64,
+    request: &BlockTransportRequest,
+    status: BlockTransportStatus,
+) {
+    if let Some(counts) = counted_for(pid, request.operation) {
+        if status == BlockTransportStatus::Ok {
+            counts.bytes = counts.bytes.saturating_add(u64::from(request.buffer_len));
+            return;
+        }
+        counts.failures = counts.failures.saturating_add(1);
+    }
+    kernel_log_fmt(format_args!(
+        "[BLK ] completion id={} status={}\n",
+        request.request_id,
+        block_status_name(status as u8)
+    ));
+}
+
+fn block_status_name(raw: u8) -> &'static str {
+    match raw {
+        0 => "ok",
+        1 => "invalid-protocol",
+        2 => "invalid-request",
+        3 => "unsupported",
+        4 => "device-fault",
+        5 => "timeout",
+        6 => "reset-required",
+        _ => "unknown",
     }
 }
 
@@ -174,14 +269,10 @@ pub(crate) fn step_kernel_block_request(
     payload: &mut [u8],
 ) -> BlockRequestStep {
     let backend = unsafe { &mut *BLOCK_BACKEND.get() };
-    // Logged on every entry except a resume of the caller's own in-flight request.
+    // Logged or counted on every entry except a resume of the caller's own in-flight request.
     let resuming = matches!(backend.in_flight, Some(current) if current.owner == caller && current.request == *request);
     if !resuming {
-        kernel_log_fmt(format_args!(
-            "[BLK ] request op={} id={}\n",
-            block_op_name(request.operation),
-            request.request_id
-        ));
+        log_block_request(caller.pid, request);
         if request.operation == BlockTransportOp::Write {
             backend.write_requests.record(caller.pid);
         }
@@ -448,6 +539,183 @@ mod tests {
         count.record(8);
         assert_eq!(count.requests_from(8), 1);
         assert_eq!(count.requests_from(7), 0);
+    }
+
+    /// `service` asks `SERVICE_NEXT` for the first time, which fixes its mode. Taking session
+    /// ends needs the boot epoch reported first.
+    fn ask_service_next(service: BlockCaller, takes_session_ends: bool) {
+        session::ask_service_next_for_test(HolderId(service.pid), takes_session_ends);
+    }
+
+    /// `service` holds the service role and reported this boot's epoch.
+    fn report_epoch(service: BlockCaller) {
+        let role = crate::capability::grant_root(
+            HolderId(service.pid),
+            clean_slate_capability::ResourceRef::object(
+                clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID,
+            ),
+            clean_slate_capability::Rights::INSPECT,
+        )
+        .expect("grant")
+        .encode();
+        let holder = HolderId(service.pid);
+        assert_eq!(session::report_boot_epoch(holder, role, 3), 0);
+    }
+
+    /// What the console shows of one request of `caller` that ends with `status`, through the
+    /// bridge's own entry. The test has no device, so the entry itself answers a fault; the
+    /// completion is logged as the syscall does it, with `status`.
+    fn lines_of(
+        caller: BlockCaller,
+        request: &BlockTransportRequest,
+        status: BlockTransportStatus,
+    ) -> std::string::String {
+        unsafe { &mut *BLOCK_BACKEND.get() }.transport_initialized = true;
+        crate::diagnostics::log::capture_test_log();
+        step_kernel_block_request(caller, request, &mut [0; 512]);
+        log_block_completion(caller.pid, request, status);
+        crate::diagnostics::log::take_test_log()
+    }
+
+    fn flush_request(request_id: u64) -> BlockTransportRequest {
+        BlockTransportRequest {
+            operation: BlockTransportOp::Flush,
+            blocks: 0,
+            buffer_len: 0,
+            ..read_request(request_id)
+        }
+    }
+
+    const BOTH_LINES: &str = "[BLK ] request op=read id=7\n[BLK ] completion id=7 status=ok\n";
+
+    /// #550: an instance's start-up requests, and every request of one that takes no session
+    /// ends (v4, a refused volume), are two lines each, and its exit adds none.
+    #[test]
+    fn a_service_that_takes_no_session_ends_logs_every_request() {
+        let ok = BlockTransportStatus::Ok;
+        assert_eq!(lines_of(OWNER, &read_request(7), ok), BOTH_LINES);
+        ask_service_next(OWNER, false);
+        assert_eq!(lines_of(OWNER, &read_request(7), ok), BOTH_LINES);
+        assert_eq!(
+            lines_of(OWNER, &write_request(8), ok),
+            "[BLK ] request op=write id=8\n[BLK ] completion id=8 status=ok\n"
+        );
+        assert_eq!(
+            lines_of(OWNER, &flush_request(9), ok),
+            "[BLK ] request op=flush id=9\n[BLK ] completion id=9 status=ok\n"
+        );
+        crate::capability::object::reclaim_object_requests_for_holder(HolderId(OWNER.pid));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "");
+    }
+
+    /// #550: from its first `SERVICE_NEXT` taking session ends, an instance's reads, writes and
+    /// flushes are counts, on one line at its exit. What it asked before is not in them.
+    #[test]
+    fn a_service_that_takes_session_ends_has_counts_and_one_line_at_exit() {
+        let ok = BlockTransportStatus::Ok;
+        report_epoch(OWNER);
+        assert_eq!(
+            lines_of(OWNER, &read_request(7), ok),
+            BOTH_LINES,
+            "start-up"
+        );
+        ask_service_next(OWNER, true);
+        for id in 1..=3 {
+            assert_eq!(lines_of(OWNER, &read_request(id), ok), "");
+        }
+        for id in 4..=5 {
+            assert_eq!(lines_of(OWNER, &write_request(id), ok), "");
+        }
+        assert_eq!(lines_of(OWNER, &flush_request(6), ok), "");
+        // Not one of the counts, so still logged.
+        let geometry = BlockTransportRequest {
+            operation: BlockTransportOp::Geometry,
+            ..flush_request(9)
+        };
+        assert_eq!(
+            lines_of(OWNER, &geometry, ok),
+            "[BLK ] request op=geometry id=9\n[BLK ] completion id=9 status=ok\n"
+        );
+        let exit = || {
+            crate::capability::object::reclaim_object_requests_for_holder(HolderId(OWNER.pid));
+            crate::diagnostics::log::take_test_log()
+        };
+        assert_eq!(
+            exit(),
+            "[STOR] storage service blocks pid=4 reads=3 writes=2 flushes=1 bytes=2560 \
+             failures=0\n"
+        );
+        assert_eq!(exit(), "", "once");
+        // The counts went with the instance.
+        assert_eq!(lines_of(OWNER, &read_request(7), ok), BOTH_LINES);
+    }
+
+    /// #550: a completion that is not `ok` is logged in either mode, and counted as a failure
+    /// with no bytes where the request is counted.
+    #[test]
+    fn a_failed_completion_is_always_logged() {
+        let failures = [
+            (BlockTransportStatus::InvalidRequest, "invalid-request"),
+            (BlockTransportStatus::DeviceFault, "device-fault"),
+            (BlockTransportStatus::ResetRequired, "reset-required"),
+        ];
+        report_epoch(OWNER);
+        ask_service_next(OWNER, true);
+        ask_service_next(OTHER, false);
+        for (status, name) in failures {
+            let completion = std::format!("[BLK ] completion id=8 status={name}\n");
+            assert_eq!(lines_of(OWNER, &write_request(8), status), completion);
+            assert_eq!(
+                lines_of(OTHER, &write_request(8), status),
+                std::format!("[BLK ] request op=write id=8\n{completion}")
+            );
+        }
+        assert_eq!(
+            session::block_counts(HolderId(OWNER.pid)).copied(),
+            Some(BlockCounts {
+                writes: 3,
+                failures: 3,
+                ..BlockCounts::default()
+            })
+        );
+    }
+
+    /// #550: another program's requests are logged while a counted instance lives, are not in
+    /// that instance's counts, and its exit prints no counts.
+    #[test]
+    fn another_caller_is_logged_beside_a_counted_service() {
+        let ok = BlockTransportStatus::Ok;
+        report_epoch(OWNER);
+        ask_service_next(OWNER, true);
+        assert_eq!(lines_of(OTHER, &read_request(7), ok), BOTH_LINES);
+        assert_eq!(
+            session::block_counts(HolderId(OWNER.pid)).copied(),
+            Some(BlockCounts::default())
+        );
+        crate::capability::object::reclaim_object_requests_for_holder(HolderId(OTHER.pid));
+        assert_eq!(crate::diagnostics::log::take_test_log(), "");
+        assert_eq!(lines_of(OWNER, &read_request(7), ok), "", "still counted");
+    }
+
+    /// #550: a request that waited for the device is counted once, not at each entry.
+    #[test]
+    fn a_resumed_request_is_counted_once() {
+        report_epoch(OWNER);
+        ask_service_next(OWNER, true);
+        let request = read_request(1);
+        lines_of(OWNER, &request, BlockTransportStatus::Ok);
+        let (mut queue, _state) = test_queue();
+        let id = queue.submit(BlockRequest::Flush).expect("submit");
+        unsafe { &mut *BLOCK_BACKEND.get() }.in_flight = Some(InFlightRequest {
+            owner: OWNER,
+            request,
+            id,
+        });
+        step_kernel_block_request(OWNER, &request, &mut [0; 512]);
+        assert_eq!(
+            session::block_counts(HolderId(OWNER.pid)).map(|counts| counts.reads),
+            Some(1)
+        );
     }
 
     const OWNER: BlockCaller = BlockCaller {
