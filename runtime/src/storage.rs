@@ -782,7 +782,10 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 /// **What uses a number.** An answer with a non-zero generation was recorded: the next write
 /// takes the next number. A request refused before it was queued ([`Error::WouldBlock`] of a
 /// busy queue among them) uses none: the next write, whatever it is, takes the same number. So
-/// does a first send answered with generation 0, except those below. A first send answered
+/// does a first send answered with generation 0, except those below: the service gives a refusal
+/// such as `NotFound`, `Stale` or `NoSpace` only if the session's latest record is not this
+/// request, so a write sent for the first time, and never abandoned, did not run, also when the
+/// kernel queued it again after an earlier instance had it. A first send answered
 /// `SequenceUsed`, or `Invalid` with the latest recorded number, did not run; the counter
 /// continues after the number the answer carries, and the caller sends the write again.
 ///
@@ -806,10 +809,11 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 ///
 /// `SequenceUsed` with a later number proves nothing: the service keeps only the latest
 /// record, so it cannot say whose the older number was. Every other answer with generation 0
-/// leaves the write unsettled too, whatever its status: `NotFound`, `Stale`, `NoSpace` and
-/// `Invalid` can be given without looking for the record. So does a re-send refused at submit.
-/// A write whose re-send is never answered with proof, or can no longer be made (its handle is
-/// gone), stops every other write of the counter until the program calls
+/// leaves the write unsettled too, whatever its status: `NotFound`, `Stale` and `NoSpace` say that
+/// the session's latest record is not this request, but not whether a later write was recorded
+/// after it, and `Invalid` can be given without looking for the record. So does a re-send refused
+/// at submit. A write whose re-send is never answered with proof, or can no longer be made (its
+/// handle is gone), stops every other write of the counter until the program calls
 /// [`Self::abandon_unsettled`]. Nothing gives up by itself.
 ///
 /// **A `TooLarge` answer with a non-zero generation** to a create, a rename or a link can mean
@@ -834,14 +838,6 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 ///   time.
 /// - A client made with [`StorageV2::new`] sends every call as a new write, also after an
 ///   unknown outcome, so making the call again can apply it a second time.
-///
-/// **Known gap.** A first send answered `NotFound`, `Stale` or `NoSpace` with generation 0 is
-/// taken for a write that did not run. That is wrong if the storage service recorded it and
-/// exited before it completed the request, and the next instance, given the request again,
-/// refuses it before it looks for the record: it no longer finds what the capability reaches
-/// (`NotFound`), the capability's fixed ID in the request now names a folder of another epoch
-/// (`Stale`, from a service that resolves fixed IDs), or it has no room for one more writing session (`NoSpace`). Making
-/// the call again after another write has moved the counter then applies it a second time.
 ///
 /// After number `u64::MAX` is used, every write fails with [`Error::Gone`] and is not sent.
 ///
@@ -942,8 +938,8 @@ impl WriteCounter {
             .ok()
             .map(u64::from_le_bytes);
         let next = match (completion.status, completion.generation, latest) {
-            // Unknown (`Corrupt` is given without looking for the record), or contradictory
-            // with generation 0: nothing is settled.
+            // Unknown (`Corrupt` is given without looking for the record, or because it could
+            // not be read), or contradictory with generation 0: nothing is settled.
             (
                 V2Status::Ok
                 | V2Status::Corrupt
@@ -957,7 +953,7 @@ impl WriteCounter {
             (V2Status::Invalid, 0, Some(latest)) if !resend || latest < number => {
                 latest.checked_add(1)
             }
-            // A refusal does not say what became of an earlier send.
+            // A refusal says that the latest record is not this write, not that none ever was.
             (_, 0, _) if resend => return,
             (_, 0, _) => Some(number),
             // Only the latest record is kept: another write has `number` if that is the latest,
