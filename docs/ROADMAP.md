@@ -193,6 +193,12 @@ Acceptance:
 
 M11 onwards resume once this acceptance is met. The remaining Linux personality gaps stay parked in [#222](https://github.com/DotNetGeek1/clean-slate/issues/222) until then.
 
+### Proposed parallel work on resource ownership and SlateMM
+
+Start with [resource accounting and forced-exit tests](RESOURCE-OWNERSHIP.md#first-implementation-slices) on the native platform. Follow the [SlateMM delivery sequence](SLATEMM.md#7-delivery-sequence) for bounded buffer access, scalable mapping metadata and recovery under pressure. The first integrated demonstration saves a document while another application exhausts its budget and exits with outstanding work.
+
+This proposal leaves the numbered milestones and current acceptance gates unchanged. Coordinate the multicore work with SlateMM's user-copy and translation invalidation requirements before enabling concurrent page-table mutation.
+
 ## M11 — Can it run Doom? (Linux)
 
 **Goal:** Run a real Linux Doom port/binary through generic Linux compatibility infrastructure.
