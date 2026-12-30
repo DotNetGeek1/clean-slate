@@ -8,15 +8,15 @@
 //! (`slatefs/`), so it may use the native ABI's v2 types; the engine is reached only through
 //! its public API.
 //!
-//! **Which engine serves a disk** ([`detect`]). Only what is on the disk decides. The v4
-//! superblock magic in either superblock block keeps the v4 path; the SlateFS selector magic
-//! in the first sector of any of the four selector copies selects this module; a disk whose
-//! v4 superblock blocks and SlateFS genesis pages (0 to 6) are all zero is blank (the v4 path
-//! formats it); anything else is unknown (the v4 path refuses it without writing). All four
-//! copies and the genesis pages are looked at because a SlateFS volume whose selector sectors
-//! were destroyed reads blank in both v4 superblock blocks, and the v4 path would format it.
-//! Detection only reads. Nothing in this module ever formats (`slatefs_probe_disk` does, for the
-//! test lanes, on the host).
+//! **What a disk looks like** ([`detect`]). The v4 superblock magic in either superblock block is
+//! v4; the SlateFS selector magic in the first sector of any of the four selector copies is
+//! SlateFS; v4 superblock blocks and SlateFS genesis pages (0 to 6) that are all zero are blank;
+//! anything else is unknown. Neither "blank" nor "unknown" says that the v4 engine may open the
+//! disk: it looks at the two superblock blocks only and formats when both are zero, so it would
+//! erase a SlateFS volume whose selector sectors were destroyed (unknown here), and one whose first
+//! 28 KiB were (blank here). `slatefs_loop::choose_engine` decides what serves a disk and what is
+//! refused. Detection only reads. Nothing in this module ever formats (`slatefs_probe_disk` does,
+//! for the test lanes, on the host).
 //!
 //! **Mount** ([`SlateService::start`]). Every check that can refuse (normal mount itself, the
 //! record features, the boot plan) runs on a read-only mount, which never writes; only then is
@@ -478,29 +478,32 @@ pub fn request_tag(header: &V2Header, input: &[u8], capability: u64) -> RequestT
 /// What the first sectors of a disk say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskKind {
-    /// A v4 store's superblock magic: the v4 path.
+    /// A v4 store's superblock magic.
     V4,
     /// A SlateFS selector copy's magic: this module.
     SlateFs,
     /// Every byte of the two v4 superblock blocks and of the pages SlateFS genesis writes
-    /// (pages 0 to 6) is zero: the v4 path, which formats it as v4.
+    /// (pages 0 to 6) is zero. There can be data behind them.
     Blank,
-    /// Something neither knows: the v4 path, which refuses it without writing.
+    /// Something neither knows. The v4 engine would format it if its two superblock blocks are
+    /// zero.
     Unknown,
 }
 
 impl DiskKind {
-    /// Whether the disk goes to the v4 engine, unchanged.
+    /// Whether the disk is not SlateFS. Not whether the v4 engine may open it:
+    /// `slatefs_loop::choose_engine` decides that.
     pub const fn is_v4_path(self) -> bool {
         !matches!(self, Self::SlateFs)
     }
 }
 
 /// Reads the two v4 superblock blocks and the pages SlateFS genesis writes (pages 0 to 6: the
-/// four selector copies and the first tree roots) and says which engine the disk belongs to.
-/// "Blank" is precise: every one of those bytes zero. A SlateFS volume whose selector sectors
-/// were all destroyed still has tree pages there, so it is `Unknown` (the v4 path refuses it
-/// without writing), never blank. Reads only.
+/// four selector copies and the first tree roots) and says what the disk looks like. "Blank" is
+/// precise: every one of those bytes zero. A SlateFS volume whose selector sectors were all
+/// destroyed still has tree pages there, so it is `Unknown`; one whose first 28 KiB were is
+/// `Blank`, with its data still behind them. With sectors of neither 512 nor 4,096 bytes, which
+/// SlateFS does not support, only the two superblock blocks are read. Reads only.
 pub fn detect<D: BlockDevice>(device: &mut D) -> Result<DiskKind, BlockIoError> {
     let geometry = device.geometry();
     let sector = geometry.logical_block_size() as usize;
@@ -1320,6 +1323,8 @@ pub struct SlateService<D, R> {
     state: State<D>,
     scopes: R,
     boot_epoch: u64,
+    /// Whether this is the boot's first instance: no epoch was handed over.
+    opened_boot: bool,
     /// Sessions whose end the coordinator took and whose outcome record waits for retirement
     /// (session number to holder): refused meanwhile, presented again to a reopened
     /// coordinator, and forgotten once retired. At most `MAX_SESSIONS` (they hold records).
@@ -1368,6 +1373,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             state: State::Lost,
             scopes,
             boot_epoch: 0,
+            opened_boot: handed_over.is_none(),
             ended: BTreeMap::new(),
             pending_ends: VecDeque::new(),
             refusals: BTreeMap::new(),
@@ -1515,6 +1521,23 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// Whether requests are served.
     pub fn is_serving(&self) -> bool {
         matches!(self.state, State::Serving(_))
+    }
+
+    /// Whether clients are served: [`SlateService::is_serving`], and the volume has not failed
+    /// closed. Otherwise every request is answered `Corrupt`.
+    pub fn is_open(&self) -> bool {
+        self.coordinator()
+            .is_some_and(|coordinator| coordinator.cleanup_error().is_none())
+    }
+
+    /// Whether session `session` certainly left nothing on the volume to clean up, so that its end
+    /// may be acknowledged even when nothing can be written any more: this instance opened the boot
+    /// and never bound the session as a writer, which every mutation does before it runs. Of a
+    /// session an earlier instance of the boot may have served nothing is certain.
+    pub fn left_nothing(&self, session: u64) -> bool {
+        self.opened_boot
+            && !self.holders.contains_key(&session)
+            && !self.ended.contains_key(&session)
     }
 
     /// The boot epoch the service serves with (for the kernel's handover, #709); 0 when not

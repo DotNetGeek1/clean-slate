@@ -87,6 +87,8 @@ pub mod service;
 pub mod slatefs;
 #[cfg(all(feature = "slatefs-service", feature = "test-hooks"))]
 pub mod slatefs_group_driver;
+#[cfg(feature = "slatefs-service")]
+pub mod slatefs_loop;
 #[cfg(feature = "slatefs-migration")]
 pub mod slatefs_migrate;
 #[cfg(feature = "slatefs-service")]
@@ -529,6 +531,19 @@ impl<D: BlockDevice> ObjectStore<D> {
                 Self::with_committed_state(device, geometry, state)?,
                 Opened::Mounted,
             )),
+            Classified::Refused(refusal) => Err(OpenError::Refused(refusal)),
+        }
+    }
+
+    /// [`open`](Self::open) for a device that already read as a store: a blank reading is a refusal
+    /// ([`Refusal::NotAStore`]), so this never formats.
+    pub fn open_existing(mut device: D) -> Result<Self, OpenError> {
+        let geometry = validate_geometry(device.geometry())?;
+        match classify(&mut device, geometry)? {
+            Classified::Blank => Err(OpenError::Refused(Refusal::NotAStore)),
+            Classified::Mountable(state) => {
+                Ok(Self::with_committed_state(device, geometry, state)?)
+            }
             Classified::Refused(refusal) => Err(OpenError::Refused(refusal)),
         }
     }

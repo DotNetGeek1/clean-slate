@@ -1889,6 +1889,38 @@ FS3 storage service: test groundwork for the memory gate (#550, piece P7b; #719)
 9. **Does the labelled build fit?** The library builds for bare metal with `slatefs-service` and `test-hooks` together, and the check job now builds it. A throwaway service with a minimal SlateFS loop beside the v4 engine: 121 pages without `test-hooks`, 124 with it and the driver (MEASURED, not run). That is below the 212-page design budget and the 256-page ceiling, so no layout change is needed. Both are above today's cap of 37, which the wiring slice sets from its own measurement.
 10. **Test time** (MEASURED on this host, release with debug assertions): the disk test 21 s, the driver test 176 s. Both run in `store-release`; the disk test takes over two minutes in debug.
 
+FS3 storage service: the loop, and which disk may be formatted (#550, piece P8, PR A), 2026-12-30 (owner decision of that date on item 2), built in `store/src/slatefs_loop.rs` (new), `store/src/lib.rs` (`ObjectStore::open_existing`) and `store/src/slatefs_service.rs` (`is_open`, `left_nothing`, corrected comments). Nothing on disk, no limit, reserve or budget changed. **Nothing here runs in the OS yet:** the storage program does not turn the feature on, so item 2 takes effect only when the wiring PR lands.
+
+1. **What was wrong.** Item 2 of the slice 1 entry says that the v4 path refuses a disk `detect` calls unknown. It does not always: the v4 engine looks at the first two sectors only, and formats when both are zero. So with the routing that entry describes, three kinds of damaged SlateFS volume would be formatted, with their data still there: one whose four selector sectors are zero (unknown), one whose first 28 KiB are zero (blank), and one read through a disk of 2,048-byte sectors with page 0 zero (blank).
+2. **The rule now** (owner decision, 2026-12-30). A disk may be formatted as new only if its first 1 MiB is all zero. Any other disk that is not recognised is refused with a message and nothing is written to it.
+   - **The limit that remains:** a disk whose first 1 MiB is zero and which holds data further on is still taken for new and formatted. Seeing that would mean reading the whole disk.
+   - A disk smaller than 1 MiB is read whole.
+   - The reads are whole blocks of any size, at most 4 KiB a request (one block where a block is larger): 256 more small reads at the first start on an empty disk, none of them on a disk in use (where `detect` reads two sectors of a v4 disk and 58 at most of any other with 512-byte sectors).
+3. **Which engine** (`choose_engine`), first row that applies:
+
+| The disk | What happens |
+|---|---|
+| The kernel handed over a boot epoch, so this boot already served SlateFS | SlateFS, without looking at the disk. A wrong disk is refused by the read-only mount and the service stays up, answering `Corrupt` |
+| `detect` cannot read it | The error; the service exits |
+| SlateFS | SlateFS |
+| v4 | `ObjectStore::open_existing`: as `open`, but a blank reading is a refusal |
+| Unknown, refused by the v4 `probe` | That refusal, with its own reason |
+| Unknown, blank or mountable to the v4 `probe` | Refused as not a store |
+| Blank, and item 2 holds | `ObjectStore::open`, which formats |
+| Blank otherwise | Refused as not a store |
+
+   Only the last row but one reaches code that formats. The engine reads the disk again after the choice, so for every other row a second, different reading must not matter, and does not.
+4. **Start.** The boot's first instance reports its epoch before anything else and exits if the kernel refuses it. Then the notices, so that a reason is printed before the ready line, then ready, then the first call for work.
+5. **A volume that closes as it opens is not a started boot, and its epoch is not reported.** `start_boot` commits nothing then, and the service's `boot_epoch()` is the one the last kernel boot left. If the kernel were told it, a later instance that found the volume sound would resume it and take this boot's sessions for that boot's, whose numbers are the same. So the rule is "report if the volume is open to clients", not "if the epoch is not 0". The next instance is handed nothing and starts the boot.
+6. **Session ends are asked for only if the volume is open after the start,** and the kernel fixes that for the life of the instance. An instance that serves nobody could finish none; not asking, it leaves the kernel to drop each at its client's exit.
+7. **The timer.** Armed only while an end is queued or housekeeping is pending on an open volume: the first tick a second after the work is seen, each next one a second after the last tick ran, under load too. After a request, an end or a tick the service takes idle steps, without waiting, for as long as one says that more can be done. With nothing pending no call has a deadline, so a quiet machine is never woken. Without a calibrated clock the kernel refuses deadlines, so the service gives none and still serves.
+8. **A volume that closes while it is served.** Its session ends cannot be finished and stay the kernel's, whose table holds 48; when it is full a new program is told to try again and never learns that the volume is `Corrupt`. So the loop acknowledges at once the end of a session that left nothing (`left_nothing`): this instance opened the boot and never bound the session as a writer, which every mutation does before it runs. Every other end is kept, and `session_ended` is unchanged. **Known limit:** if the service restarts, serves, and only then the volume closes, nothing is certain of any session, so every end is kept and the table can still fill. A reboot clears it.
+9. **Requests.** A v2 request goes to `serve` and the loop adds nothing. Every other frame, a v1 request of any kind or one that does not decode, is completed as `OBJECT_STATUS_STORE_ERROR` by its number and reaches nothing. No request ends the instance, because the kernel would hand the same one to the next.
+10. **Stop.** Every completed change is durable, so nothing is flushed. Unfinished ends are not acknowledged. The four heap figures are sent last. The page cache's figure follows them once the kernel has a code for it (PR B) and the wiring sends it.
+11. **For the wiring PR.** The program implements `ServiceKernel` (four calls), calls `choose_engine` after attaching the device, and `run` for a SlateFS disk. The existing v4 code goes on with the opened store, and `OpenError` is mapped as `open_store` maps it today.
+12. **Tests** (`store/tests/slatefs_service_loop.rs`, 27). The choice: every row with the disk's bytes, writes and flushes unchanged; the three damaged volumes of item 1; data at several places up to the last byte of the first 1 MiB, with sectors of 512, 2,048, 3,000, 4,096 and 8,192 bytes; a read error at each read; disks that turn blank, or into another disk, from their second reading on. The loop, against a stand-in for the kernel that keeps its rules for modes, epochs and ends: the start order, both volumes that serve nobody, all 14 v1 operations, bad frames, the deadline in each state, ticks under load, ends acknowledged only once durable, 60 sessions on a closed volume, and the stop. With the old routing five of them fail.
+13. **Not covered.** No guest has run this, and the kernel in these tests is a stand-in.
+
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).
