@@ -5,6 +5,9 @@
 //! How much of its stack an instance used is the kernel's own reading, a lower bound
 //! ([`StackUse`]): on the exit line of a clean stop, and on a line of its own when the instance
 //! ends any other way (a fault, a kill, a refused disk, a self-test phase's trap).
+//!
+//! #550: an instance that takes session ends has its block requests counted, not logged one by
+//! one (`service::block_bridge`); the counts are one line at its teardown, however it ended.
 
 use clean_slate_service_fixtures::{
     DiskRefusal, StorageServiceBootstrap, STORAGE_SERVICE_BOOTSTRAP_ADDRESS, STORAGE_SERVICE_ID,
@@ -14,6 +17,7 @@ use crate::diagnostics::log::kernel_log_fmt;
 use crate::mm::address_space::StackUse;
 use crate::mm::user_access::read_user;
 use crate::process::process_registry_mut;
+use crate::service::block_bridge::BlockCounts;
 use crate::service::control::with_service_lifecycle_controller;
 
 /// Logs the refusal recorded in `report`, if any.
@@ -65,6 +69,14 @@ pub(crate) fn log_storage_service_exit(pid: u64) {
 pub(crate) fn log_ended_service_stack(pid: u64, stack: StackUse) {
     kernel_log_fmt(format_args!(
         "[STOR] storage service ended pid={pid} {stack}\n"
+    ));
+}
+
+/// Logs the block requests counted for the storage service instance `pid`, called by its
+/// teardown.
+pub(crate) fn log_service_block_counts(pid: u64, blocks: BlockCounts) {
+    kernel_log_fmt(format_args!(
+        "[STOR] storage service blocks pid={pid} {blocks}\n"
     ));
 }
 

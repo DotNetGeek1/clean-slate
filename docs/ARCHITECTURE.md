@@ -83,19 +83,11 @@ Capabilities should be delegable, attenuable, revocable where practical, and aud
 
 ## Resource ownership
 
-Resources belong to domains and services rather than vaguely to a user session.
+Every resource needs an accountable owner, a bounded cost and a release path that works after a client crashes. Holding a capability grants specific operations. It does not automatically transfer ownership or the cost of the backing resource.
 
-When a domain dies, resources associated with it should become reclaimable immediately:
+When a domain dies, stop admitting its work and revoke its access. Release private resources as soon as safe. Shared pages, in-flight device operations and durable transactions have separate completion rules. Keep outstanding costs visible until retirement. A saved file survives its creator.
 
-- private memory;
-- handles;
-- IPC endpoints;
-- timers;
-- background jobs;
-- temporary storage;
-- device contexts.
-
-This is intended to eliminate zombie helpers, forgotten startup services, and poorly attributable resource consumption.
+The proposed [resource ownership contract](RESOURCE-OWNERSHIP.md) defines these rules across subsystems. [SlateMM](SLATEMM.md) applies them to memory, byte bounds, pressure and recovery.
 
 ## Drivers
 
@@ -403,6 +395,8 @@ M1 keeps paging and physical-memory policy inside the kernel. The current kernel
 `KERNEL_RESERVED_FAULT_PROBE_SLOT_BASE` at `0xffff_a000_0000_0000` remains an unmapped diagnostic slot for deliberate fault probes.
 
 ## M2 interrupt and scheduling direction
+
+The [SlateSched proposal](SCHEDULER.md) builds on these mechanisms. It distributes CPU time across application accounts, bounds interactive priority and attributes service work to its caller. The existing round-robin scheduler remains the reference for comparison. [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) tracks the work.
 
 M2 extends the kernel beyond the M1 page-fault-only path with a reusable IDT/exception foundation, a post-`ExitBootServices` timer source, and a minimal preemptive scheduler.
 

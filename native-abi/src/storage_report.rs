@@ -103,6 +103,11 @@ codes! {
         HeapPeak = 0x103,
         /// Value: the furthest byte of the heap ever used.
         HeapHighWater = 0x104,
+
+        // 0x105 stays no code: `every_code_round_trips_and_zero_is_none` pins it as unknown.
+        /// Value: bytes the page cache holds. Sent after the heap's figures at a clean stop, but
+        /// an ordinary report: the rate limit counts it.
+        PageCacheHeld = 0x106,
     }
 }
 
@@ -362,6 +367,17 @@ mod tests {
         ] {
             assert_eq!(code.as_u64(), number, "{code:?}");
         }
+    }
+
+    /// #550: the page cache's figure has its own number, past the one pinned as unknown.
+    #[test]
+    fn the_page_cache_figure_is_0x106() {
+        assert_eq!(StorageReportCode::PageCacheHeld.as_u64(), 0x106);
+        assert_eq!(
+            StorageReportCode::from_u64(0x106),
+            Some(StorageReportCode::PageCacheHeld)
+        );
+        assert_eq!(StorageReportCode::from_u64(0x105), None);
     }
 
     #[test]
