@@ -49,6 +49,8 @@ Enforce limits at the instance, application and system levels. Charge services f
 
 Use separate units for live stocks (pages, handles), throughput (bytes per interval, CPU time) and historical counters (failures, peak usage). Closing a socket returns the slot, never the bandwidth already used. A parent's total includes its children. Never add that total to the children again.
 
+[SlateSched](SCHEDULER.md) applies these rules to CPU time. The executing thread and the account paying for a synchronous service operation can differ. Record both views, bill each interval once and retain outstanding debt across restarts. See [service accounting](SCHEDULER.md#6-sch4--priority-inheritance-and-service-accounting) for the release rules on reply, timeout and peer death.
+
 ## 4. Revocation, failure and retirement
 
 | State | Allowed actions | Exit condition |
