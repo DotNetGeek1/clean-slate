@@ -88,6 +88,8 @@ pub mod slatefs;
 #[cfg(feature = "slatefs-migration")]
 pub mod slatefs_migrate;
 #[cfg(feature = "slatefs-service")]
+pub mod slatefs_probe_disk;
+#[cfg(feature = "slatefs-service")]
 pub mod slatefs_service;
 
 /// The temporary limit the storage service's coordinator uses on a SlateFS volume

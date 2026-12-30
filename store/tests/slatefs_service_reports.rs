@@ -12,6 +12,7 @@ use clean_slate_native_abi::object::SYSCALL_NR_CAP_OBJECT;
 use clean_slate_native_abi::status::STATUS_EAGAIN;
 use clean_slate_native_abi::storage_report::{
     StorageErrorCode, StorageReport, StorageReportCode, OBJECT_SUBOP_SERVICE_REPORT,
+    STORAGE_CLOSED_BY_ALIASES,
 };
 use clean_slate_store::slatefs::crypto::CryptoError;
 use clean_slate_store::slatefs::{
@@ -140,6 +141,28 @@ fn every_notice_has_its_code_and_values() {
             "{notice:?}"
         );
     }
+}
+
+/// A volume closed over its alias records (#706) has the code of one closed by cleanup, which the
+/// kernel never lets the rate limit drop, and a second value that says which it was; its text is
+/// its own.
+#[test]
+fn a_volume_closed_by_its_alias_records_is_told_from_one_closed_by_cleanup() {
+    let corrupt = StorageErrorCode::ObjectCorrupt.as_u64();
+    let code = StorageReportCode::CleanupFailedClosed;
+    let aliases = Notice::AliasesDamaged(ObjectError::Corrupt);
+    let cleanup = Notice::CleanupFailedClosed(ObjectError::Corrupt);
+    assert_eq!(STORAGE_CLOSED_BY_ALIASES, 1);
+    assert_eq!(aliases.report(), StorageReport::new(code, corrupt, 1));
+    assert_eq!(cleanup.report(), StorageReport::new(code, corrupt, 0));
+    assert_eq!(aliases.kind(), cleanup.kind());
+    let text = aliases.to_string();
+    assert!(
+        text.contains("which folder a program's permission names"),
+        "{text}"
+    );
+    assert!(text.contains("No repair tool exists"), "{text}");
+    assert!(!text.contains("cleanup"), "{text}");
 }
 
 /// A count of dropped repeats names the code of the notice repeated, for every kind.

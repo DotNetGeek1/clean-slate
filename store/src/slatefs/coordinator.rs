@@ -1309,6 +1309,22 @@ enum Attempt {
     Poisoned,
 }
 
+/// Why a coordinator failed closed.
+#[derive(Clone, Copy, Debug)]
+struct FailedClosed {
+    error: ObjectError,
+    /// The alias records are damaged or could not be read (#706); otherwise the orphan state is
+    /// inconsistent (#545).
+    aliases: bool,
+}
+
+impl FailedClosed {
+    const ALIASES: Self = Self {
+        error: ObjectError::Corrupt,
+        aliases: true,
+    };
+}
+
 /// The serial commit coordinator (see the module notes).
 pub struct Coordinator<D, N> {
     volume: Volume<D>,
@@ -1365,7 +1381,7 @@ pub struct Coordinator<D, N> {
 
     /// Set when cleanup or a session end found the orphan state inconsistent (#545), or
     /// anything the alias state damaged (#706): the coordinator then fails closed.
-    cleanup_error: Option<ObjectError>,
+    cleanup_error: Option<FailedClosed>,
     /// Answers of the operations a fail-closed coordinator refused, returned by the next
     /// `run` or `run_once`.
     stranded: Vec<Completion>,
@@ -1603,7 +1619,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         boot_epoch: u64,
         writable: bool,
         faults: CoordinatorFaults,
-        inconsistent: Option<ObjectError>,
+        inconsistent: Option<FailedClosed>,
         scan: OpenScan,
     ) -> Result<Self, OpenError<D>> {
         // Negative control only: what the open before #718 held, every record's session.
@@ -1815,7 +1831,24 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// same record again (at open, #550) and stops again. A repair path under administrative
     /// authority is a requirement on #550 and #553.
     pub const fn cleanup_error(&self) -> Option<ObjectError> {
-        self.cleanup_error
+        match self.cleanup_error {
+            Some(closed) => Some(closed.error),
+            None => None,
+        }
+    }
+
+    /// Whether [`Coordinator::cleanup_error`] is set because the alias records (#706) are damaged
+    /// or could not be read, and not for the orphan state: for what the person is told.
+    pub const fn aliases_damaged(&self) -> bool {
+        matches!(self.cleanup_error, Some(FailedClosed { aliases: true, .. }))
+    }
+
+    /// Fails closed on damaged alias state (#706), for a caller that established it without
+    /// [`Coordinator::resolve_alias`], which does so itself. Keeps the first cause.
+    pub fn close_on_damaged_aliases(&mut self) {
+        if self.cleanup_error.is_none() {
+            self.fail_closed(FailedClosed::ALIASES);
+        }
     }
 
     /// Client bytes held: `Write` data and names (#731), at their buffers' capacity, staged in
@@ -2010,6 +2043,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             attempts = attempts.saturating_add(1);
             let mut failure = None;
             let mut inconsistent = false;
+            let mut aliases = false;
             let mut outcome = (0, false);
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
                 if refuse_first {
@@ -2030,6 +2064,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                     Err(error) => {
                         inconsistent = writer.is_inconsistent();
+                        aliases = writer.alias_damaged;
                         failure = Some(error);
                         Err(SlateError::Unsupported)
                     }
@@ -2051,7 +2086,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 }
                 Err(_) if inconsistent => {
                     let error = failure.unwrap_or(ObjectError::Corrupt);
-                    self.fail_closed(error);
+                    self.fail_closed(FailedClosed { error, aliases });
                     return Err(error);
                 }
                 // Refused for space before writing (by the planner, or a page the writer
@@ -2116,18 +2151,17 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     fn close_on_alias_damage(&mut self, error: ObjectError) -> bool {
         let damaged = self.cleanup_error.is_none() && self.meets_alias_damage(error);
         if damaged {
-            self.fail_closed(ObjectError::Corrupt);
+            self.fail_closed(FailedClosed::ALIASES);
         }
         damaged
     }
 
     /// Fails the coordinator closed on an inconsistent orphan state (#545) or a damaged alias
-    /// state (#706): keeps the error,
-    /// and answers every queued and begun operation `Refused(Corrupt)` (nothing of them was
-    /// written), releasing what they held; the answers come from the next `run` or
-    /// `run_once`. Every later mutation is refused.
-    fn fail_closed(&mut self, error: ObjectError) {
-        self.cleanup_error = Some(error);
+    /// state (#706): keeps the cause, and answers every queued and begun operation
+    /// `Refused(Corrupt)` (nothing of them was written), releasing what they held; the answers
+    /// come from the next `run` or `run_once`. Every later mutation is refused.
+    fn fail_closed(&mut self, closed: FailedClosed) {
+        self.cleanup_error = Some(closed);
         let queued: Vec<Pending> = self.queue.drain(..).collect();
         for member in &queued {
             self.finish(member);
@@ -2360,7 +2394,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             result
         });
         if damaged {
-            self.fail_closed(ObjectError::Corrupt);
+            self.fail_closed(FailedClosed::ALIASES);
             return Err(ObjectError::Corrupt);
         }
         if let Err(error) = &result {
@@ -2379,7 +2413,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         match self.read_watching(|reader| Ok(reader.resolve_alias(fixed))) {
             Ok(found) => Ok(found),
             Err(_) => {
-                self.fail_closed(ObjectError::Corrupt);
+                self.fail_closed(FailedClosed::ALIASES);
                 Ok(AliasLookup::Damaged)
             }
         }
@@ -2423,7 +2457,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             built.map(|_| ()).map_err(|_| SlateError::Unsupported)
         });
         if damaged {
-            self.fail_closed(ObjectError::Corrupt);
+            self.fail_closed(FailedClosed::ALIASES);
         }
         let error = match (built, committed) {
             (Ok(alias), Ok(_)) => return Ok(alias),
@@ -2633,7 +2667,10 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                         // Operations still queued or begun are refused `Corrupt` (nothing of
                         // them was written), answered by the next `run` or `run_once`; this
                         // group's completions stay `Durable`.
-                        self.fail_closed(ObjectError::Corrupt);
+                        self.fail_closed(FailedClosed {
+                            error: ObjectError::Corrupt,
+                            aliases: false,
+                        });
                     }
                     return Ok(completions);
                 }
@@ -2668,7 +2705,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                 }
                 Attempt::AliasDamage => {
                     // What is queued or begun is answered by the next `run` or `run_once`.
-                    self.fail_closed(ObjectError::Corrupt);
+                    self.fail_closed(FailedClosed::ALIASES);
                     for member in &members {
                         self.finish(member);
                         completions.push(completion(
@@ -2800,7 +2837,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     return Housework::Done;
                 }
                 Attempt::AliasDamage => {
-                    self.fail_closed(ObjectError::Corrupt);
+                    self.fail_closed(FailedClosed::ALIASES);
                     return Housework::Done;
                 }
                 _ if size > 1 => size /= 4,
@@ -2877,6 +2914,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
             let mut batch = None;
             let mut failure = None;
             let mut inconsistent = false;
+            let mut aliases = false;
             let committed = self.volume.commit(|tx: &mut Transaction<'_, _>| {
                 if refused_for_space {
                     return Err(SlateError::NoSpace);
@@ -2906,6 +2944,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     }
                     Err(error) => {
                         inconsistent = writer.is_inconsistent();
+                        aliases = writer.alias_damaged;
                         failure = Some(error);
                         Err(SlateError::Unsupported)
                     }
@@ -2925,7 +2964,8 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
                     return Housework::Done;
                 }
                 Err(_) if inconsistent => {
-                    self.fail_closed(failure.unwrap_or(ObjectError::Corrupt));
+                    let error = failure.unwrap_or(ObjectError::Corrupt);
+                    self.fail_closed(FailedClosed { error, aliases });
                     return Housework::Done;
                 }
                 Err(error) => last = failure.unwrap_or_else(|| error.into()),
@@ -3127,10 +3167,16 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
 fn check_open_state<D: BlockDevice>(
     volume: &mut Volume<D>,
     names: &dyn NameCheck,
-) -> Result<Option<ObjectError>, ObjectError> {
+) -> Result<Option<FailedClosed>, ObjectError> {
     Ok(match check_orphan_state(volume, names)? {
-        Some(error) => Some(error),
-        None => check_alias_state(volume, names),
+        Some(error) => Some(FailedClosed {
+            error,
+            aliases: false,
+        }),
+        None => check_alias_state(volume, names).map(|error| FailedClosed {
+            error,
+            aliases: true,
+        }),
     })
 }
 
