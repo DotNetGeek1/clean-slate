@@ -152,10 +152,11 @@ fn measured_run(name: &'static str, body: impl FnOnce()) -> Run {
     let stats = Heap.with(|heap| heap.stats());
     assert_eq!(stats.allocations, run.allocations as u64);
     assert_eq!(
-        (stats.peak, stats.high_water),
+        (stats.peak_block_bytes, stats.high_water),
         (run.blocks_peak, run.high_water)
     );
-    assert_eq!((stats.in_use, run.left.blocks), (0, 0));
+    assert_eq!((stats.live_bytes, stats.block_bytes), (0, 0));
+    assert_eq!(run.left.blocks, 0);
     assert_eq!(run.failures, 0);
     assert!(run.headroom() >= HEADROOM_FLOOR_BYTES, "{run:?}");
     run

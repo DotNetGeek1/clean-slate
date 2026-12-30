@@ -16,7 +16,8 @@ use crate::slatefs::alloc_purpose;
 
 /// Every block starts on this alignment and its size is a multiple of it.
 pub const HEAP_ALIGN: usize = 16;
-/// Bytes before each allocation holding the block's size.
+/// Bytes before each allocation: the block's size, then a word for the counters (see
+/// [`FreeListHeap::allocate`]).
 const HEADER: usize = HEAP_ALIGN;
 /// The smallest remainder worth splitting off as a free block.
 const MIN_BLOCK: usize = 2 * HEAP_ALIGN;
@@ -38,18 +39,30 @@ pub struct FreeListHeap {
     owners: Owners,
 }
 
-/// What a heap has done since [`FreeListHeap::init`] (#550). Sizes are whole blocks: headers and
-/// rounding included.
+/// What a heap has done since [`FreeListHeap::init`] (#550).
+///
+/// Two figures say what is allocated now. **Compare [`live_bytes`](Self::live_bytes) to find a
+/// leak**; [`block_bytes`](Self::block_bytes) moves with where blocks land.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HeapStats {
     /// Allocations served; a refused one is not counted.
     pub allocations: u64,
-    /// Bytes in blocks handed out and not freed.
-    pub in_use: usize,
-    /// The most `in_use` has been.
-    pub peak: usize,
+    /// What the live allocations need: each one's size rounded up to [`HEAP_ALIGN`] (a zero size
+    /// to one unit) with its header. It depends only on the sizes that are live, never on where
+    /// their blocks are or what was freed before, so the same live sizes always give the same
+    /// figure. The storage service's live sizes are not always the same: the page cache's index
+    /// takes a B-tree node more or less with the history of the cache (`docs/SLATEFS-CORE.md`,
+    /// the entry of #550's piece P7b).
+    pub live_bytes: usize,
+    /// Bytes in the blocks handed out and not freed: the capacity less the free list. A block
+    /// also keeps a remainder of [`HEAP_ALIGN`] bytes that is too small to split off, so this is
+    /// `live_bytes` and 16 for each such block. Replacing a live block by one of the same size
+    /// can therefore change it with nothing leaked.
+    pub block_bytes: usize,
+    /// The most `block_bytes` has been.
+    pub peak_block_bytes: usize,
     /// The furthest byte ever used: the end of the highest block handed out, as an offset from
-    /// the region's start. It never falls, and it includes fragmentation, which `peak` does not.
+    /// the region's start. It never falls, and it includes fragmentation, which `peak_block_bytes` does not.
     ///
     /// It can be checked without the heap's help. In a region that was zero at `init`, the end of
     /// the last non-zero word lies between `high_water` and `high_water + 16`, because splitting
@@ -62,8 +75,9 @@ pub struct HeapStats {
 impl HeapStats {
     const ZERO: Self = Self {
         allocations: 0,
-        in_use: 0,
-        peak: 0,
+        live_bytes: 0,
+        block_bytes: 0,
+        peak_block_bytes: 0,
         high_water: 0,
     };
 }
@@ -134,8 +148,8 @@ impl Owners {
         }
     }
 
-    /// Counts a block of `size` requested bytes. The result goes into the word of the block's
-    /// header the heap does not use, for [`freed`](Self::freed).
+    /// Counts a block of `size` requested bytes. The result goes into the block's header, for
+    /// [`freed`](Self::freed).
     fn allocated(&mut self, size: usize) -> usize {
         let purpose = usize::from(alloc_purpose::current());
         self.live[purpose] += size;
@@ -232,14 +246,18 @@ impl FreeListHeap {
                 let size = block.size;
                 let header = current as *mut usize;
                 unsafe { header.write(size) };
+                // The header's second word, a free block's `next`, is unused in a live one. Its
+                // lowest bit says whether the block kept a remainder; with test hooks the rest
+                // holds the owner.
+                let word = usize::from(size != need);
                 #[cfg(feature = "test-hooks")]
-                unsafe {
-                    header.add(1).write(self.owners.allocated(layout.size()));
-                }
+                let word = word | self.owners.allocated(layout.size()) << 1;
+                unsafe { header.add(1).write(word) };
                 let stats = &mut self.stats;
                 stats.allocations += 1;
-                stats.in_use += size;
-                stats.peak = stats.peak.max(stats.in_use);
+                stats.live_bytes += need;
+                stats.block_bytes += size;
+                stats.peak_block_bytes = stats.peak_block_bytes.max(stats.block_bytes);
                 stats.high_water = stats.high_water.max(current as usize + size - self.start);
                 return NonNull::new((current as usize + HEADER) as *mut u8);
             }
@@ -257,10 +275,11 @@ impl FreeListHeap {
         let block_addr = ptr.as_ptr() as usize - HEADER;
         let size = unsafe { (block_addr as *const usize).read() };
         debug_assert!(block_addr >= self.start && block_addr + size <= self.end);
-        self.stats.in_use -= size;
+        let word = unsafe { (block_addr as *const usize).add(1).read() };
+        self.stats.live_bytes -= size - (word & 1) * HEAP_ALIGN;
+        self.stats.block_bytes -= size;
         #[cfg(feature = "test-hooks")]
-        self.owners
-            .freed(unsafe { (block_addr as *const usize).add(1).read() });
+        self.owners.freed(word >> 1);
 
         let mut previous: *mut FreeBlock = ptr::null_mut();
         let mut next = self.head;
@@ -461,8 +480,8 @@ mod tests {
     /// where each block must be, so it also fixes where allocations go.
     struct Model {
         capacity: usize,
-        /// `(offset, size)` of the live blocks, by offset.
-        live: Vec<(usize, usize)>,
+        /// `(offset, size, need)` of the live blocks, by offset.
+        live: Vec<(usize, usize, usize)>,
         stats: HeapStats,
     }
 
@@ -488,11 +507,11 @@ mod tests {
                     } else {
                         need
                     };
-                    self.live.insert(at, (gap, size));
-                    let live = self.live.iter().map(|block| block.1).sum::<usize>();
+                    self.live.insert(at, (gap, size, need));
+                    self.count_live();
                     self.stats.allocations += 1;
-                    self.stats.in_use = live;
-                    self.stats.peak = self.stats.peak.max(live);
+                    self.stats.peak_block_bytes =
+                        self.stats.peak_block_bytes.max(self.stats.block_bytes);
                     self.stats.high_water = self.stats.high_water.max(gap + size);
                     return Some(gap);
                 }
@@ -503,7 +522,12 @@ mod tests {
 
         fn free(&mut self, offset: usize) {
             self.live.retain(|block| block.0 != offset);
-            self.stats.in_use = self.live.iter().map(|block| block.1).sum();
+            self.count_live();
+        }
+
+        fn count_live(&mut self) {
+            self.stats.block_bytes = self.live.iter().map(|block| block.1).sum();
+            self.stats.live_bytes = self.live.iter().map(|block| block.2).sum();
         }
     }
 
@@ -556,7 +580,7 @@ mod tests {
                 }
                 let stats = heap.stats();
                 assert_eq!(stats, model.stats, "seed {seed}");
-                assert_eq!(stats.in_use, heap.capacity() - heap.free_bytes());
+                assert_eq!(stats.block_bytes, heap.capacity() - heap.free_bytes());
                 let end = scan(base, bytes);
                 if stats.high_water < heap.capacity() {
                     assert!(
@@ -573,7 +597,7 @@ mod tests {
             for block in live {
                 unsafe { heap.free(block) };
             }
-            assert_eq!(heap.stats().in_use, 0);
+            assert_eq!((heap.stats().live_bytes, heap.stats().block_bytes), (0, 0));
             assert_eq!(heap.free_blocks(), 1);
         }
         // Every case the rule names was met.
@@ -597,7 +621,8 @@ mod tests {
 
             let last = heap.allocate(layout(4096 - HEADER - spare)).unwrap();
             assert_eq!(heap.stats().high_water, heap.capacity());
-            assert_eq!(heap.stats().in_use, heap.capacity());
+            assert_eq!(heap.stats().block_bytes, heap.capacity());
+            assert_eq!(heap.stats().live_bytes, heap.capacity() - spare);
             // Only the block's own header: nothing says how far the block went.
             assert!(scan(base, 4096) <= HEADER);
             unsafe { heap.free(last) };
@@ -605,43 +630,111 @@ mod tests {
         }
     }
 
-    /// P8's memory gate compares bytes in use at a clean stop after a short and a full run, so
-    /// churn must return them exactly, whatever the order of the frees; a block kept by each
-    /// round shows as that block's bytes.
-    #[test]
-    fn bytes_in_use_return_after_churn_and_show_a_leak() {
-        let mut region = alloc::boxed::Box::new(LargeRegion([0; LARGE]));
-        let mut heap = FreeListHeap::empty();
-        unsafe { heap.init(region.0.as_mut_ptr(), LARGE) };
-        let kept = (0..20)
-            .map(|n| heap.allocate(layout(100 + n * 31)).unwrap())
-            .collect::<Vec<_>>();
-        let before = heap.stats();
-        let mut rng = Rng(550);
-        let mut churn = |heap: &mut FreeListHeap, rounds: usize| {
-            for _ in 0..rounds {
-                let mut blocks = (0..12)
-                    .map(|_| heap.allocate(layout(rng.below(2000))).unwrap())
-                    .collect::<Vec<_>>();
-                while !blocks.is_empty() {
-                    let block = blocks.swap_remove(rng.below(blocks.len()));
-                    unsafe { heap.free(block) };
+    /// Blocks that live through a workload, and the churn around them.
+    struct Churn {
+        heap: FreeListHeap,
+        rng: Rng,
+        kept: Vec<(NonNull<u8>, usize)>,
+    }
+
+    impl Churn {
+        fn new(region: &mut LargeRegion) -> Self {
+            let mut heap = FreeListHeap::empty();
+            unsafe { heap.init(region.0.as_mut_ptr(), LARGE) };
+            let kept = (0..20)
+                .map(|n| 100 + n * 31)
+                .map(|size| (heap.allocate(layout(size)).unwrap(), size))
+                .collect();
+            Self {
+                heap,
+                rng: Rng(550),
+                kept,
+            }
+        }
+
+        /// One round: twelve blocks of random sizes, half of them freed, one long-lived block
+        /// replaced by another of its size (as a cache replaces a page), the rest freed.
+        fn round(&mut self) {
+            let Self { heap, rng, kept } = self;
+            let mut blocks = (0..12)
+                .map(|_| heap.allocate(layout(rng.below(2000))).unwrap())
+                .collect::<Vec<_>>();
+            for left in (0..12).rev() {
+                let block = blocks.swap_remove(rng.below(blocks.len()));
+                unsafe { heap.free(block) };
+                if left == 6 {
+                    let at = rng.below(kept.len());
+                    let (old, size) = kept[at];
+                    kept[at].0 = heap.allocate(layout(size)).unwrap();
+                    unsafe { heap.free(old) };
                 }
             }
-        };
-        churn(&mut heap, 16);
-        let short = heap.stats();
-        assert_eq!(short.in_use, before.in_use);
-        churn(&mut heap, 4096);
-        let full = heap.stats();
-        assert_eq!(full.in_use, before.in_use);
-        assert_eq!(full.allocations, 20 + 12 * (16 + 4096));
-        assert!(full.peak > before.in_use && full.high_water >= full.peak);
-        heap.allocate(layout(1)).unwrap();
-        assert_eq!(heap.stats().in_use, before.in_use + MIN_BLOCK);
-        for block in kept {
-            unsafe { heap.free(block) };
         }
-        assert_eq!(heap.stats().in_use, MIN_BLOCK);
+    }
+
+    /// When churn replaces long-lived blocks by equal ones, their blocks keep more or fewer
+    /// remainders, so `block_bytes` moves with nothing leaked; `live_bytes` is the same after
+    /// every round, because the same sizes are live. So `live_bytes` is what the memory gate (P8)
+    /// compares.
+    #[test]
+    fn live_bytes_do_not_move_when_churn_replaces_long_lived_blocks() {
+        let mut region = alloc::boxed::Box::new(LargeRegion([0; LARGE]));
+        let mut churn = Churn::new(&mut region);
+        let before = churn.heap.stats();
+        // Nothing was free but the region's rest, so no block kept a remainder.
+        assert_eq!(before.block_bytes, before.live_bytes);
+        assert_eq!(
+            before.live_bytes,
+            (0..20)
+                .map(|n| (100 + n * 31usize).next_multiple_of(16) + 16)
+                .sum::<usize>()
+        );
+        let (mut lowest, mut highest) = (before.block_bytes, before.block_bytes);
+        let mut changes = 0;
+        let mut last = before.block_bytes;
+        for round in 0..4096 {
+            churn.round();
+            let stats = churn.heap.stats();
+            assert_eq!(stats.live_bytes, before.live_bytes, "round {round}");
+            // Whole remainders, at most one a block.
+            let kept = stats.block_bytes - stats.live_bytes;
+            assert!(kept % HEAP_ALIGN == 0 && kept <= 20 * HEAP_ALIGN);
+            lowest = lowest.min(stats.block_bytes);
+            highest = highest.max(stats.block_bytes);
+            changes += usize::from(stats.block_bytes != last);
+            last = stats.block_bytes;
+        }
+        assert!(
+            highest >= lowest + 3 * HEAP_ALIGN && changes > 100,
+            "block bytes hardly moved: {lowest} to {highest}, {changes} times"
+        );
+        let stats = churn.heap.stats();
+        assert_eq!(stats.allocations, 20 + 13 * 4096);
+        assert!(stats.high_water >= stats.peak_block_bytes);
+        assert!(stats.peak_block_bytes > highest);
+        for (block, _) in &churn.kept {
+            unsafe { churn.heap.free(*block) };
+        }
+        let end = churn.heap.stats();
+        assert_eq!((end.live_bytes, end.block_bytes), (0, 0));
+    }
+
+    /// The same churn with one block of `size` bytes kept now and then: `live_bytes` rises by
+    /// exactly what those need, however small.
+    #[test]
+    fn live_bytes_show_a_leak_during_churn_to_the_byte() {
+        for (size, need) in [(0, 32), (1, 32), (16, 32), (17, 48), (300, 320)] {
+            let mut region = alloc::boxed::Box::new(LargeRegion([0; LARGE]));
+            let mut churn = Churn::new(&mut region);
+            let before = churn.heap.stats().live_bytes;
+            for round in 0..1024 {
+                churn.round();
+                if round % 64 == 63 {
+                    churn.heap.allocate(layout(size)).unwrap();
+                }
+                let leaked = (round + 1) / 64 * need;
+                assert_eq!(churn.heap.stats().live_bytes, before + leaked);
+            }
+        }
     }
 }

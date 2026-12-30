@@ -43,6 +43,6 @@ reference = "#660"
 
 [[entry]]
 pages = 30
-change = "FreeListHeap counts its allocations, bytes in use, peak and high-water mark"
-reason = "The SlateFS memory gate reads these from the shipped service at a clean stop, so they cannot be test-only; the code grew by 80 bytes and the heap's state by 32, which moved the relocated constants over a page boundary (the cap stays 37)"
+change = "FreeListHeap counts its allocations, live bytes, block bytes, their peak and its high-water mark"
+reason = "The SlateFS memory gate reads these from the shipped service at a clean stop, so they cannot be test-only; the code grew by 112 bytes and the heap's state by 40, which moved the relocated constants over a page boundary (the cap stays 37)"
 reference = "#550"
