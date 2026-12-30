@@ -11,6 +11,9 @@
 use core::alloc::Layout;
 use core::ptr::{self, NonNull};
 
+#[cfg(feature = "test-hooks")]
+use crate::slatefs::alloc_purpose;
+
 /// Every block starts on this alignment and its size is a multiple of it.
 pub const HEAP_ALIGN: usize = 16;
 /// Bytes before each allocation holding the block's size.
@@ -31,6 +34,8 @@ pub struct FreeListHeap {
     start: usize,
     end: usize,
     stats: HeapStats,
+    #[cfg(feature = "test-hooks")]
+    owners: Owners,
 }
 
 /// What a heap has done since [`FreeListHeap::init`] (#550). Sizes are whole blocks: headers and
@@ -63,6 +68,86 @@ impl HeapStats {
     };
 }
 
+/// Test hooks only (#719): bytes asked for and not freed, by what the engine said it was
+/// allocating (`slatefs::alloc_purpose`).
+#[cfg(feature = "test-hooks")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HeapOwned {
+    /// Every byte.
+    pub requested: usize,
+    /// Of them, a transaction's dirty page buffers.
+    pub pages: usize,
+    /// The data of writes.
+    pub payload: usize,
+    /// What has no line of its own in the service's budget: all but those two, the page cache
+    /// and its index. Above what was live before it, a transaction's working memory.
+    pub working: usize,
+}
+
+#[cfg(feature = "test-hooks")]
+impl HeapOwned {
+    const ZERO: Self = Self {
+        requested: 0,
+        pages: 0,
+        payload: 0,
+        working: 0,
+    };
+
+    fn each(&self, other: &Self, f: impl Fn(usize, usize) -> usize) -> Self {
+        Self {
+            requested: f(self.requested, other.requested),
+            pages: f(self.pages, other.pages),
+            payload: f(self.payload, other.payload),
+            working: f(self.working, other.working),
+        }
+    }
+
+    /// Each figure's rise above `start`.
+    pub fn above(&self, start: &Self) -> Self {
+        self.each(start, usize::saturating_sub)
+    }
+
+    /// The higher of each figure.
+    pub fn highest(&self, other: &Self) -> Self {
+        self.each(other, usize::max)
+    }
+}
+
+/// Requested bytes by `alloc_purpose` value, and each figure's high.
+#[cfg(feature = "test-hooks")]
+struct Owners {
+    live: [usize; Self::COUNT],
+    highs: HeapOwned,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Owners {
+    const COUNT: usize = 1 + alloc_purpose::PAYLOAD as usize;
+
+    fn owned(&self) -> HeapOwned {
+        let live = |purpose: u8| self.live[usize::from(purpose)];
+        HeapOwned {
+            requested: self.live.iter().sum(),
+            pages: live(alloc_purpose::DIRTY_PAGE),
+            payload: live(alloc_purpose::PAYLOAD),
+            working: live(alloc_purpose::NONE) + live(alloc_purpose::NODE_ENCODE),
+        }
+    }
+
+    /// Counts a block of `size` requested bytes. The result goes into the word of the block's
+    /// header the heap does not use, for [`freed`](Self::freed).
+    fn allocated(&mut self, size: usize) -> usize {
+        let purpose = usize::from(alloc_purpose::current());
+        self.live[purpose] += size;
+        self.highs = self.highs.highest(&self.owned());
+        size * Self::COUNT + purpose
+    }
+
+    fn freed(&mut self, word: usize) {
+        self.live[word % Self::COUNT] -= word / Self::COUNT;
+    }
+}
+
 impl FreeListHeap {
     /// An empty heap. [`init`](Self::init) must give it a region before it allocates.
     pub const fn empty() -> Self {
@@ -71,6 +156,11 @@ impl FreeListHeap {
             start: 0,
             end: 0,
             stats: HeapStats::ZERO,
+            #[cfg(feature = "test-hooks")]
+            owners: Owners {
+                live: [0; Owners::COUNT],
+                highs: HeapOwned::ZERO,
+            },
         }
     }
 
@@ -142,6 +232,10 @@ impl FreeListHeap {
                 let size = block.size;
                 let header = current as *mut usize;
                 unsafe { header.write(size) };
+                #[cfg(feature = "test-hooks")]
+                unsafe {
+                    header.add(1).write(self.owners.allocated(layout.size()));
+                }
                 let stats = &mut self.stats;
                 stats.allocations += 1;
                 stats.in_use += size;
@@ -164,6 +258,9 @@ impl FreeListHeap {
         let size = unsafe { (block_addr as *const usize).read() };
         debug_assert!(block_addr >= self.start && block_addr + size <= self.end);
         self.stats.in_use -= size;
+        #[cfg(feature = "test-hooks")]
+        self.owners
+            .freed(unsafe { (block_addr as *const usize).add(1).read() });
 
         let mut previous: *mut FreeBlock = ptr::null_mut();
         let mut next = self.head;
@@ -197,6 +294,25 @@ impl FreeListHeap {
     /// The heap's counters.
     pub fn stats(&self) -> HeapStats {
         self.stats
+    }
+
+    /// Test hooks only: the bytes asked for and not freed.
+    #[cfg(feature = "test-hooks")]
+    pub fn owned(&self) -> HeapOwned {
+        self.owners.owned()
+    }
+
+    /// Test hooks only: starts the highs again from what is live, and returns that.
+    #[cfg(feature = "test-hooks")]
+    pub fn start_highs(&mut self) -> HeapOwned {
+        self.owners.highs = self.owned();
+        self.owners.highs
+    }
+
+    /// Test hooks only: the most each figure has been since [`start_highs`](Self::start_highs).
+    #[cfg(feature = "test-hooks")]
+    pub fn highs(&self) -> HeapOwned {
+        self.owners.highs
     }
 
     /// Bytes on the free list, headers included.
