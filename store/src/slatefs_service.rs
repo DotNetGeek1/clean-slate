@@ -82,11 +82,12 @@
 //! generation means the sequence is used, without exception. Generation 0 does not say that the
 //! sequence is free: a `NotFound`, `Stale` or `NoSpace` given before `begin` says only that the
 //! session's latest record is not this request (another request, or a later one, may have used the
-//! sequence), and `Corrupt` and `UnknownOutcome` say nothing of it. The same sequence with the
-//! identical request (through the same capability) returns the recorded outcome (or, if nothing was
-//! recorded, runs once); with a different request, or for an older sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2 has
-//! no inquiry operation: after `UnknownOutcome` the client re-sends the
-//! identical request with the same sequence, and that re-send is the inquiry.
+//! sequence), and `Corrupt`, `UnknownOutcome` and an `Invalid` without a latest number say nothing
+//! of it. The same sequence with the identical request (through the same capability) returns the
+//! recorded outcome (or, if nothing was recorded, runs once); with a different request, or for an
+//! older sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2
+//! has no inquiry operation: after `UnknownOutcome` the client re-sends the identical request with
+//! the same sequence, and that re-send is the inquiry.
 //!
 //! **Unknown outcomes.** Answered [`V2Status::UnknownOutcome`]; the volume is reopened and the
 //! coordinator resumed with the same boot epoch. The service never runs the operation again
@@ -2076,7 +2077,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             V2Op::CreateFile | V2Op::CreateFolder | V2Op::Link => input,
             V2Op::Rename => decode_v2_rename(input).map_or(&[][..], |(_, to)| to),
             V2Op::CreateTemporary => TEMPORARY_NAME,
-            _ => &[],
+            V2Op::Remove | V2Op::WriteAt | V2Op::Truncate | V2Op::OpenFolder => &[],
         };
         let State::Serving(coordinator) = &mut self.state else {
             return Err(refusal);

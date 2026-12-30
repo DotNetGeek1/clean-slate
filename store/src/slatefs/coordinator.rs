@@ -2370,7 +2370,9 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
     /// The outcome of `session`'s request `sequence` if that is the session's latest recorded one,
     /// else `None`: for a caller about to refuse the request before [`Coordinator::admit`]. It
     /// admits and writes nothing. Refused where a mutation is (read-only, failed closed, or a
-    /// poisoned writer), so `None` always means that the record was looked for.
+    /// poisoned writer), so `None` always means that the record was looked for. Unlike
+    /// [`Coordinator::admit`] it does not refuse an ended session or one of another boot, whose
+    /// record can still be there: the caller has checked both.
     pub fn recorded(
         &mut self,
         session: SessionId,
