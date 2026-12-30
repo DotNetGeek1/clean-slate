@@ -85,9 +85,14 @@ const FILES_PER_COMMIT: usize = 250;
 /// Long, so that few entries fit a directory page and a folder spans many.
 const LOAD_NAME_PREFIX: &str =
     "a-long-name-so-that-few-fit-a-directory-page-and-the-folder-spans-many-pages-";
-/// The fewest files the coordinator groups can use: one an operation can change, for each mutation
-/// of each member.
-pub const GROUP_FILES_MIN: usize = MAX_GROUP_OPERATIONS * MAX_OPERATION_MUTATIONS;
+/// The mutations a coordinator group can hold.
+pub(crate) const GROUP_MUTATIONS: usize = MAX_GROUP_OPERATIONS * MAX_OPERATION_MUTATIONS;
+/// The fewest files the coordinator groups run on. In a smaller folder their files share so many
+/// tree pages that no group is cut by its metadata: MEASURED, a folder of 3,328 of these files
+/// does not reach that budget, and 3,584 and every larger size tried do. It is a measurement on
+/// disks [`load_probe_disk`] made, not a proof for any folder, so a run counts only if
+/// `slatefs_group_driver::MaximumRun::reached_the_budgets` says so.
+pub const GROUP_FILES_MIN: usize = 8 * GROUP_MUTATIONS;
 
 /// The name of file `index` of a loaded folder.
 pub fn load_name(index: usize) -> String {
@@ -146,9 +151,9 @@ impl LoadedFiles {
     }
 
     /// The index of the file member `member` of a coordinator group writes: spread evenly over
-    /// the folder.
+    /// the folder, and always odd.
     pub fn group_file(&self, member: usize) -> usize {
-        member * (self.count / MAX_GROUP_OPERATIONS) + 1
+        (member * (self.count / MAX_GROUP_OPERATIONS)) | 1
     }
 }
 

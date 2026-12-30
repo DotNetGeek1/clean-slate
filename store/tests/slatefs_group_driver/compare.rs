@@ -7,7 +7,7 @@ use clean_slate_store::slatefs_group_driver::{
     find_files, GroupDriver, GroupError, GroupKind, HeapAccess, MaximumRun,
 };
 use clean_slate_store::slatefs_probe_disk::{
-    format_probe_disk, load_name, load_probe_disk, LoadedFiles, ProbeLoad,
+    format_probe_disk, load_name, load_probe_disk, LoadedFiles, ProbeLoad, GROUP_FILES_MIN,
 };
 
 const SESSIONS: u64 = 1_000_000;
@@ -308,22 +308,34 @@ pub fn run() {
 
     // The driver on the disk the guest will run it on: other IDs and a dataset root for the
     // folder, so other figures, under the same lines.
-    let (device, made) =
-        format_probe_disk(Ram::new(PAGES), 512, PAGES, *b"service-stress!!").unwrap();
-    let (device, loaded) = load_probe_disk(device, &made, &ProbeLoad::MEMORY).unwrap();
-    let files = loaded.probe;
-    let home = File {
-        id: files.folder,
-        epoch: files.folder_epoch,
+    // Then on the smallest folder the driver takes: it must reach the budgets there too.
+    let smallest = ProbeLoad {
+        probe_files: GROUP_FILES_MIN,
+        ..ProbeLoad::MEMORY
     };
-    let mut driver = GroupDriver::new(files, sessions, 2).unwrap();
-    let run = measured_run("the driver on the host-made disk", || {
-        let mut rig = Rig::start(device, Scopes(CAP, files.scope()), home);
-        State::Combined.reach(&mut rig, &sessions);
-        drive(&mut rig, &mut driver, Some(SESSIONS));
-        // Each step put the service's own configuration back.
-        prove_service_cap(&mut rig, (SESSIONS + 1, 2), (SESSIONS + 2, 2));
-        drop(rig.into_device());
-    });
-    check_driven("The guest's disk", driver.result(), &run);
+    for (what, load, state) in [
+        ("The guest's disk", ProbeLoad::MEMORY, State::Combined),
+        ("The smallest folder", smallest, State::Alone),
+    ] {
+        let (device, made) =
+            format_probe_disk(Ram::new(PAGES), 512, PAGES, *b"service-stress!!").unwrap();
+        let (device, loaded) = load_probe_disk(device, &made, &load).unwrap();
+        let files = loaded.probe;
+        let home = File {
+            id: files.folder,
+            epoch: files.folder_epoch,
+        };
+        let mut driver = GroupDriver::new(files, sessions, 2).unwrap();
+        let run = measured_run("the driver on the host-made disk", || {
+            let mut rig = Rig::start(device, Scopes(CAP, files.scope()), home);
+            state.reach(&mut rig, &sessions);
+            drive(&mut rig, &mut driver, state.refill());
+            if state == State::Combined {
+                // Each step put the service's own configuration back.
+                prove_service_cap(&mut rig, (SESSIONS + 1, 2), (SESSIONS + 2, 2));
+            }
+            drop(rig.into_device());
+        });
+        check_driven(what, driver.result(), &run);
+    }
 }

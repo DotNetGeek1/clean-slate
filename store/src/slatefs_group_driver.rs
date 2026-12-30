@@ -22,7 +22,7 @@ use crate::slatefs::{
     MAX_GROUP_OPERATIONS, MAX_OPERATION_MUTATIONS, MAX_OUTSTANDING_OPERATIONS, MAX_PAYLOAD_PAGES,
     PAGE_SIZE,
 };
-use crate::slatefs_probe_disk::{load_name, LoadedFiles, GROUP_FILES_MIN};
+use crate::slatefs_probe_disk::{load_name, LoadedFiles, GROUP_FILES_MIN, GROUP_MUTATIONS};
 use crate::slatefs_service::{service_options, ServiceNames, SERVICE_HELD_PAYLOAD_BYTES};
 
 /// Members of a group, each a session's one operation.
@@ -190,7 +190,9 @@ pub struct GroupDriver {
 }
 
 impl GroupDriver {
-    /// `sequence` is the next unused one of every session.
+    /// `sequence` is the next unused one of every session. Fewer than [`GROUP_FILES_MIN`] files
+    /// are refused. With more, a completed run can still have fallen short of the budgets on some
+    /// other folder: ask [`MaximumRun::reached_the_budgets`].
     pub fn new(
         files: LoadedFiles,
         sessions: [u64; GROUP],
@@ -297,9 +299,10 @@ impl GroupDriver {
             data: alloc_purpose::during(alloc_purpose::PAYLOAD, || vec![fill; WRITE_BYTES]),
             expected_revision: None,
         });
-        let stride = self.files.count / GROUP_FILES_MIN;
+        // At least 8 (`GROUP_FILES_MIN`), so every truncate of a group has a file of its own.
+        let stride = self.files.count / GROUP_MUTATIONS;
         for n in 1..=truncates {
-            // Even indices, spread over the folder; the written files have odd ones.
+            // Even indices, spread over the folder; the written files' are odd (`group_file`).
             let index = (member * MAX_OPERATION_MUTATIONS + n) * stride / 2 * 2;
             let (file, epoch) = self.files.file(index);
             mutations.push(Mutation::Truncate {
