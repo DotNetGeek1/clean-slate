@@ -24,9 +24,9 @@ use clean_slate_native_abi::storage_session::{
     OBJECT_SERVICE_NEXT_TIMED_OUT, OBJECT_SUBOP_REPORT_BOOT_EPOCH, OBJECT_SUBOP_SESSION_END_DONE,
 };
 use clean_slate_native_abi::storage_v2::{
-    V2Attestation, V2Completion, V2Header, V2Op, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2,
-    V2_ATTESTATION_BYTES, V2_COMPLETION_BYTES, V2_HEADER_BYTES, V2_MAX_DATA_BYTES,
-    V2_MAX_SLICE_BYTES,
+    V2Attestation, V2Completion, V2Header, V2Op, V2Record, V2Status, OBJECT_OP_V2_REQUEST,
+    OBJECT_REQUEST_V2, V2_ATTESTATION_BYTES, V2_COMPLETION_BYTES, V2_HEADER_BYTES,
+    V2_MAX_DATA_BYTES, V2_MAX_SLICE_BYTES,
 };
 use clean_slate_service_fixtures::ready_detail::StorageReadyDetail;
 use clean_slate_service_fixtures::{
@@ -35,9 +35,11 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_store::slatefs::{
     check_outcome_records, CoordinatorFaults, MountOptions, Orphan, OrphanKind, SessionId, Volume,
+    MAX_PAYLOAD_PAGES, PAGE_SIZE,
 };
 use clean_slate_store::slatefs_loop::{
-    choose_engine, run, Engine, ServiceKernel, ServiceLoop, NEW_DISK_ZERO_BYTES, TICK_US,
+    choose_engine, run, Engine, ServiceKernel, ServiceLoop, IDLE_STEPS_WITHOUT_CLOCK,
+    NEW_DISK_ZERO_BYTES, TICK_US,
 };
 use clean_slate_store::slatefs_probe_disk::{format_probe_disk, ProbeDisk};
 use clean_slate_store::slatefs_service::{detect, DiskKind, HeapFigures, HOUSEKEEPING_EVERY};
@@ -111,17 +113,21 @@ impl BlockDevice for Dev {
         let end = (lba + u64::from(blocks)) * u64::from(self.geometry().logical_block_size());
         self.read_to.set(self.read_to.get().max(end));
         self.largest.set(self.largest.get().max(out.len()));
+        let Some((reads, later)) = &mut self.later else {
+            return self.inner.read_blocks(lba, blocks, out);
+        };
+        let sector = out.len() / blocks as usize;
         let mut seen = self.seen.borrow_mut();
-        let mut before = 0;
-        for lba in lba..lba + u64::from(blocks) {
-            let reads = seen.entry(lba).or_default();
-            before = before.max(*reads);
-            *reads += 1;
+        for (lba, out) in (lba..).zip(out.chunks_exact_mut(sector)) {
+            let before = seen.entry(lba).or_default();
+            let disk = match *before >= *reads {
+                true => &mut *later,
+                false => &mut self.inner,
+            };
+            disk.read_blocks(lba, 1, out)?;
+            *before += 1;
         }
-        match &mut self.later {
-            Some((reads, later)) if before >= *reads => later.read_blocks(lba, blocks, out),
-            _ => self.inner.read_blocks(lba, blocks, out),
-        }
+        Ok(())
     }
 
     fn write_blocks(&mut self, lba: u64, blocks: u32, bytes: &[u8]) -> Result<(), BlockIoError> {
@@ -131,6 +137,19 @@ impl BlockDevice for Dev {
     fn flush(&mut self) -> Result<(), BlockIoError> {
         self.inner.flush()
     }
+}
+
+/// One request over a sector read before and one that was not gets each from its own disk.
+#[test]
+fn the_changing_disk_changes_each_sector_by_itself() {
+    let later = altered(&blank(), |image| image.fill(2));
+    let mut device = Dev::changing(altered(&blank(), |image| image.fill(1)), 1, later);
+    let mut bytes = [0; 3 * 512];
+    device.read_blocks(1, 1, &mut bytes[..512]).unwrap();
+    assert_eq!(bytes[..512], [1; 512]);
+    device.read_blocks(0, 3, &mut bytes).unwrap();
+    let sectors = [bytes[0], bytes[512], bytes[1024]];
+    assert_eq!(sectors, [1, 2, 1]);
 }
 
 fn blank() -> FaultDevice {
@@ -791,6 +810,12 @@ fn close(service: &mut Loop) {
     assert!(!service.service_mut().is_open());
 }
 
+/// The scheduled steps, of either kind, taken so far.
+fn scheduled_steps(service: &mut Loop) -> u64 {
+    let stats = service.service_mut().stats();
+    stats.end_steps + stats.housekeeping_runs
+}
+
 fn generation(service: &mut Loop) -> u64 {
     let coordinator = service.service_mut().coordinator().unwrap();
     coordinator.volume().generation()
@@ -1074,7 +1099,7 @@ fn a_v2_request_gets_its_staged_input_and_only_its_own_output() {
     kernel.request(7, create(1, b"a-name"), b"a-name");
     settle(&mut service, &mut kernel);
     let (_, _, output) = kernel.completions().remove(0);
-    let record = clean_slate_native_abi::storage_v2::V2Record::decode(&output[32..]).unwrap();
+    let record = V2Record::decode(&output[32..]).unwrap();
     assert_eq!(record.0.name, b"a-name");
     let file = (record.0.id, record.0.epoch);
     let bytes: Vec<u8> = (0..V2_MAX_DATA_BYTES).map(|at| (at % 251) as u8).collect();
@@ -1194,6 +1219,113 @@ fn the_deadline_follows_the_work() {
     assert_eq!(kernel.waits().last(), Some(&(None, QUIET)));
 }
 
+/// An end refused for space keeps the timer armed by itself, with no housekeeping pending: it is
+/// tried once a second, and acknowledged once there is space.
+#[test]
+fn a_queued_end_alone_keeps_the_timer_armed() {
+    let (device, _) = probe_disk();
+    let (mut service, mut kernel) = start(&device, None);
+    kernel.request(7, on(V2Op::CreateTemporary, 1), b"");
+    settle(&mut service, &mut kernel);
+    let refused = CoordinatorFaults {
+        abandonment_always_refused_for_space: true,
+        ..CoordinatorFaults::default()
+    };
+    inject(&mut service, refused);
+    kernel.end(7);
+    passes(&mut service, &mut kernel, 1);
+    kernel.take();
+    let first = kernel.now_us();
+    for second in 1..4 {
+        assert_eq!(service.service_mut().ended_sessions(), (0, 1));
+        let coordinator = service.service_mut().coordinator().unwrap();
+        assert!(!coordinator.housekeeping_pending());
+        passes(&mut service, &mut kernel, 2);
+        let waits = [1, first + second * TICK_US]
+            .map(|deadline| (Some(deadline), OBJECT_SERVICE_NEXT_TIMED_OUT));
+        assert_eq!(kernel.waits(), waits);
+        assert_eq!(kernel.acknowledged(), []);
+        kernel.take();
+    }
+    inject(&mut service, CoordinatorFaults::default());
+    settle(&mut service, &mut kernel);
+    assert_eq!(kernel.acknowledged(), [7]);
+    assert_eq!(kernel.waits().last(), Some(&(None, QUIET)));
+}
+
+/// Session 7 writes a file of `batches` times the pages one clean-up step frees, and its removal
+/// is queued.
+fn a_large_file_to_remove(service: &mut Loop, kernel: &mut Kernel, batches: u64) {
+    kernel.request(7, create(1, b"a"), b"a");
+    settle(service, kernel);
+    let (_, _, output) = kernel.completions().remove(0);
+    let file = V2Record::decode(&output[V2_COMPLETION_BYTES..]).unwrap().0;
+    let bytes = vec![1; V2_MAX_DATA_BYTES];
+    let writes = batches * MAX_PAYLOAD_PAGES * PAGE_SIZE as u64 / bytes.len() as u64;
+    for write in 0..writes {
+        let write = V2Header {
+            object_id: file.id,
+            epoch: file.epoch,
+            arg: write * bytes.len() as u64,
+            input_len: bytes.len() as u64,
+            ..on(V2Op::WriteAt, 2 + write)
+        };
+        kernel.request(7, write, &bytes);
+    }
+    settle(service, kernel);
+    let done = kernel.statuses();
+    assert!(done.iter().all(|status| *status == V2Status::Ok));
+    kernel.take();
+    let remove = V2Header {
+        input_len: 1,
+        ..on(V2Op::Remove, 2 + writes)
+    };
+    kernel.request(7, remove, b"a");
+}
+
+/// Housekeeping that a request made runnable starts at once and does not wait for the tick.
+#[test]
+fn an_idle_step_follows_a_request_at_once() {
+    let (device, _) = probe_disk();
+    let (mut service, mut kernel) = start(&device, None);
+    a_large_file_to_remove(&mut service, &mut kernel, 2);
+    let steps = scheduled_steps(&mut service);
+    passes(&mut service, &mut kernel, 1);
+    assert_eq!(kernel.statuses(), [V2Status::Ok]);
+    let coordinator = service.service_mut().coordinator().unwrap();
+    assert!(coordinator.housekeeping_pending());
+    assert_eq!(scheduled_steps(&mut service), steps);
+    kernel.take();
+    passes(&mut service, &mut kernel, 1);
+    assert_eq!(kernel.waits(), [(Some(1), OBJECT_SERVICE_NEXT_TIMED_OUT)]);
+    assert_eq!(scheduled_steps(&mut service), steps + 1);
+}
+
+/// Frames that never reach `serve` count too: a queue they keep full still gets one step every
+/// `HOUSEKEEPING_EVERY` completions, and a waiting end is finished.
+#[test]
+fn a_flood_of_refused_frames_does_not_hold_clean_up_back() {
+    let v1 = ObjectServiceRequest::new(0, OBJECT_OP_READ, 1, 0);
+    let undecodable = ObjectServiceRequest::new(0, 0, 0, 0);
+    for (frame, what) in [(v1, "v1"), (undecodable, "undecodable")] {
+        let (device, _) = probe_disk();
+        let (mut service, mut kernel) = start(&device, None);
+        an_end_to_clean_up(&mut service, &mut kernel);
+        let steps = scheduled_steps(&mut service);
+        let served = service.service_mut().stats().requests;
+        let every = HOUSEKEEPING_EVERY as usize;
+        for _ in 0..20 * every {
+            kernel.queue(frame, b"");
+        }
+        passes(&mut service, &mut kernel, every);
+        assert_eq!(scheduled_steps(&mut service), steps + 1, "{what}");
+        passes(&mut service, &mut kernel, 19 * every);
+        assert_eq!(kernel.acknowledged(), [7], "{what}");
+        assert!(kernel.waits().iter().all(|(_, answer)| *answer == 1));
+        assert_eq!(service.service_mut().stats().requests, served, "{what}");
+    }
+}
+
 /// Requests that never let the queue empty do not hold the tick back: housekeeping that is blocked
 /// still gets its try, one a second.
 #[test]
@@ -1234,6 +1366,9 @@ fn without_a_clock_no_deadline_is_asked_for() {
     settle(&mut service, &mut kernel);
     kernel.end(7);
     settle(&mut service, &mut kernel);
+    // What the ends left was cleaned up all the same, and told before the call that blocks.
+    assert_eq!(kernel.acknowledged(), [8, 7]);
+    assert_eq!(durable_records(&device), 0);
     kernel.request(9, list(), b"");
     settle(&mut service, &mut kernel);
     assert_eq!(kernel.statuses(), [V2Status::Ok; 2]);
@@ -1241,6 +1376,29 @@ fn without_a_clock_no_deadline_is_asked_for() {
         .waits()
         .iter()
         .all(|(deadline, _)| deadline.is_none()));
+}
+
+/// Without a clock the idle steps before one call are bounded, and the next call's go on.
+#[test]
+fn without_a_clock_the_steps_before_a_call_are_bounded() {
+    let (device, _) = probe_disk();
+    let (mut service, mut kernel) = start(&device, None);
+    let bound = IDLE_STEPS_WITHOUT_CLOCK as u64;
+    a_large_file_to_remove(&mut service, &mut kernel, bound + 2);
+    kernel.has_clock = false;
+    let steps = scheduled_steps(&mut service);
+    settle(&mut service, &mut kernel);
+    assert_eq!(kernel.statuses(), [V2Status::Ok]);
+    assert_eq!(scheduled_steps(&mut service), steps + bound);
+    let pending = |service: &mut Loop| {
+        let coordinator = service.service_mut().coordinator().unwrap();
+        coordinator.housekeeping_pending()
+    };
+    assert!(pending(&mut service));
+    kernel.request(8, list(), b"");
+    settle(&mut service, &mut kernel);
+    assert_eq!(scheduled_steps(&mut service), steps + bound + 2);
+    assert!(!pending(&mut service));
 }
 
 // --- Session ends ------------------------------------------------------------------------------

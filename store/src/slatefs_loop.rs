@@ -45,6 +45,10 @@ pub const TICK_US: u64 = 1_000_000;
 /// A deadline that has always passed: the call hands what is ready and never blocks.
 const NO_WAIT_US: u64 = 1;
 
+/// The most idle steps before one call for work on a machine without a readable clock, where the
+/// call cannot be told not to block. What is left then waits for the next request or session end.
+pub const IDLE_STEPS_WITHOUT_CLOCK: usize = 16;
+
 /// The engine that serves a disk, and what it needs to go on.
 #[derive(Debug)]
 pub enum Engine<D> {
@@ -190,8 +194,9 @@ impl<D: BlockDevice> ServiceLoop<D> {
         // A refusal changes nothing in the kernel, so the service serves either way.
         kernel.call(SYSCALL_NR_SERVICE_READY, [detail.encode(), 0, 0, 0, 0, 0]);
         Ok(Self {
-            // A volume closed from the start can finish no session end. Not asking for them, the
-            // kernel drops each at its client's exit and its session table cannot fill.
+            // A volume closed from the start can finish no session end. When not asked, the
+            // kernel drops each session this instance serves at its client's exit. It keeps those
+            // that an earlier instance asking for ends had served, until a reboot.
             takes_session_ends: service.is_open(),
             service,
             role,
@@ -207,9 +212,13 @@ impl<D: BlockDevice> ServiceLoop<D> {
     /// to stop: every completed change is durable already, so nothing is flushed, and an end that is
     /// not finished stays the kernel's.
     pub fn pass<K: ServiceKernel>(&mut self, kernel: &mut K) -> Result<bool, u64> {
+        let deadline_us = self.deadline(kernel);
+        if deadline_us.is_none() {
+            self.idle_without_clock(kernel);
+        }
         let next = ServiceNextArgs {
             takes_session_ends: self.takes_session_ends,
-            deadline_us: self.deadline(kernel),
+            deadline_us,
         };
         match kernel.service_next(self.role, next.encode(), &mut self.frame, &mut self.staging) {
             0 => {
@@ -233,12 +242,30 @@ impl<D: BlockDevice> ServiceLoop<D> {
             }
             other => return Err(other),
         }
+        self.tell(kernel);
+        Ok(true)
+    }
+
+    /// Tells the kernel what the last work finished: the session ends that are done, and the
+    /// notices.
+    fn tell<K: ServiceKernel>(&mut self, kernel: &mut K) {
         for end in self.service.take_acknowledgeable() {
             self.acknowledge(end.session, kernel);
         }
         self.service
             .report_notices(self.role, |nr, args| kernel.call(nr, args));
-        Ok(true)
+    }
+
+    /// The idle steps that are due, [`IDLE_STEPS_WITHOUT_CLOCK`] at most, ahead of a call that has
+    /// no deadline and may block for ever. Without pending work none is due.
+    fn idle_without_clock<K: ServiceKernel>(&mut self, kernel: &mut K) {
+        for _ in 0..IDLE_STEPS_WITHOUT_CLOCK {
+            if !self.idle_due {
+                break;
+            }
+            self.idle_due = self.service.idle();
+        }
+        self.tell(kernel);
     }
 
     /// Ticks if it is time, and says how long the next call may wait. With no work pending there is

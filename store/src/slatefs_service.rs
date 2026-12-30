@@ -229,7 +229,7 @@ pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
 /// earlier boots' sessions, which this module never makes, have their own `MAX_SESSIONS`.)
 /// The host measurement checks the per-session figure.
 pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
-/// Served requests between two scheduled maintenance steps under sustained load
+/// Completed requests, of any kind, between two scheduled maintenance steps under sustained load
 /// ([`SlateService::after_completion`]).
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
@@ -1355,8 +1355,8 @@ pub struct SlateService<D, R> {
     turn: Side,
     /// Whether the volume was reopened since the current idle step began.
     reopened: bool,
-    /// Requests served since the last step of `after_completion` or housekeeping.
-    served_since_housekeeping: u64,
+    /// Completions since the last step of `after_completion` or housekeeping.
+    completed_since_housekeeping: u64,
     /// At most one notice of each kind waits; repeats are counted per kind.
     notices: Vec<Notice>,
     dropped_notices: Vec<(&'static str, u64)>,
@@ -1383,7 +1383,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             armed: false,
             turn: Side::Ends,
             reopened: false,
-            served_since_housekeeping: 0,
+            completed_since_housekeeping: 0,
             notices: Vec::new(),
             dropped_notices: Vec::new(),
             cleanup_reported: false,
@@ -1659,7 +1659,6 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// attested capacity. Returns the bytes written.
     pub fn serve(&mut self, request: &V2Request, input: &[u8], out: &mut [u8]) -> usize {
         self.stats.requests = self.stats.requests.saturating_add(1);
-        self.served_since_housekeeping = self.served_since_housekeeping.saturating_add(1);
         let capacity = usize::try_from(request.attested.capacity)
             .unwrap_or(usize::MAX)
             .min(out.len())
@@ -1773,16 +1772,19 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
 
     /// Called after each completion has been handed back (slice 4: after
     /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
-    /// [`HOUSEKEEPING_EVERY`] served requests, one scheduled step, chosen as in
+    /// [`HOUSEKEEPING_EVERY`] completions, one scheduled step, chosen as in
     /// [`SlateService::idle`] and on the same turn, housekeeping's armed try included. Under
     /// requests that never let the queue empty, `idle` never runs; this keeps session ends,
     /// retirement and cleanup moving, and lets housekeeping that was blocked or suspended go on
-    /// once it can. Returns whether a step was due (with nothing runnable it does nothing).
+    /// once it can. A request refused without [`SlateService::serve`] counts as any other: enough
+    /// of those hold `idle` back too. Returns whether a step was due (with nothing runnable it
+    /// does nothing).
     pub fn after_completion(&mut self) -> bool {
-        if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
+        self.completed_since_housekeeping = self.completed_since_housekeeping.saturating_add(1);
+        if self.completed_since_housekeeping < HOUSEKEEPING_EVERY {
             return false;
         }
-        self.served_since_housekeeping = 0;
+        self.completed_since_housekeeping = 0;
         match self.next_side() {
             Some(Side::Ends) => {
                 self.ends_step();
@@ -1869,7 +1871,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         if armed {
             coordinator.retry_suspended_housekeeping();
         }
-        self.served_since_housekeeping = 0;
+        self.completed_since_housekeeping = 0;
         self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
         let ran = coordinator.run_once().is_ok();
         self.check_health();
