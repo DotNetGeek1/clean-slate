@@ -514,20 +514,24 @@ fn refusals_neither_burn_nor_skip_a_number() {
     assert_eq!(sys.writes(), [1, 2, 2, 2, 2, 3]);
 }
 
-/// A capability that stops reaching its folder answers `NotFound` before the service looks for a
-/// record, so that answer to a re-send settles nothing: no other write goes out, and the write
-/// made again once the capability works gets its recorded outcome.
+/// A write that was not recorded, and whose capability then stops reaching its folder: `NotFound`
+/// to the re-send does not say that no later write was recorded, so it settles nothing. No other
+/// write goes out, and the write made again once the capability works runs, once.
 #[test]
-fn a_resend_refused_before_the_record_is_looked_for_stays_unsettled() {
+fn a_resend_refused_with_nothing_recorded_stays_unsettled() {
     let (mut sys, home, work) = start();
     let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
     let writes = WriteCounter::new();
     let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
     let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &writes).unwrap();
     let file = made(a.create_file(&mut sys, home, b"f", ANY));
-    sys.fate = Some(Fate::AnswerLost);
-    assert!(a.write_at(&mut sys, file, 0, b"data", ANY).is_err());
     let generation = sys.generation();
+    sys.fail_next_commit(false);
+    assert_eq!(
+        status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+        Ok(V2Status::UnknownOutcome)
+    );
+    assert_eq!(sys.generation(), generation, "it was not applied");
     let scope = sys.scopes.0.borrow_mut().remove(&HOME).unwrap();
     assert_eq!(
         status(a.write_at(&mut sys, file, 0, b"data", ANY)),
@@ -538,9 +542,40 @@ fn a_resend_refused_before_the_record_is_looked_for_stays_unsettled() {
 
     sys.scopes.0.borrow_mut().insert(HOME, scope);
     assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
-    assert_eq!(sys.generation(), generation, "nothing ran again");
+    assert_eq!(sys.generation(), generation + 1, "ran once");
     assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
     assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
+}
+
+/// The same with a write that was recorded (#761): the re-send gets its recorded outcome although
+/// its capability no longer reaches the folder, which settles it, and other writes go out again.
+/// The capability gives nothing else back: the next call through it is `NotFound`.
+#[test]
+fn a_recorded_write_is_settled_without_its_capability() {
+    let (mut sys, home, work) = start();
+    let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
+    let writes = WriteCounter::new();
+    let mut a = StorageV2::with_write_counter(HOME, &mut a, 0, SLICE, &writes).unwrap();
+    let mut b = StorageV2::with_write_counter(WORK, &mut b, 0, SLICE, &writes).unwrap();
+    let file = made(a.create_file(&mut sys, home, b"f", ANY));
+    sys.fate = Some(Fate::AnswerLost);
+    assert!(a.write_at(&mut sys, file, 0, b"data", ANY).is_err());
+    assert!(writes.is_unsettled());
+    let generation = sys.generation();
+    let scope = sys.scopes.0.borrow_mut().remove(&HOME).unwrap();
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), PENDING);
+    assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+    assert!(!writes.is_unsettled());
+    assert_eq!(sys.generation(), generation, "nothing ran again");
+    assert_eq!(
+        status(a.write_at(&mut sys, file, 0, b"more", ANY)),
+        Ok(V2Status::NotFound)
+    );
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+    assert_eq!(sys.generation(), generation + 1);
+    assert_eq!(sys.writes(), [1, 2, 2, 3, 3]);
+    sys.scopes.0.borrow_mut().insert(HOME, scope);
+    assert_eq!(a.read_at(&mut sys, file, 0, 16).unwrap().output, b"data");
 }
 
 /// A truncate is applied by an instance that exits before it completes it, and the next instance,
@@ -572,12 +607,12 @@ fn a_requeued_write_answered_corrupt_stays_unsettled() {
     assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
 }
 
-/// The known gap of `WriteCounter`: the instance that takes over a request already applied no
-/// longer finds what its capability reaches, and its `NotFound` is taken for a first send that
-/// did not run. No other write runs under the number, but the same call made again after one has
-/// moved the counter is applied a second time.
+/// The instance that takes over a request already applied no longer finds what its capability
+/// reaches (#761). It answers the recorded outcome, so the client's first send settles as applied:
+/// the next write of another client has the next number, and the first ran once. The same call made
+/// again is a new write, refused while the capability reaches nothing.
 #[test]
-fn a_requeued_write_answered_not_found_is_the_known_gap() {
+fn a_requeued_write_gets_its_recorded_outcome_without_its_capability() {
     let (mut sys, home, work) = start();
     let (mut a, mut b) = (buffer(&mut sys), buffer(&mut sys));
     let writes = WriteCounter::new();
@@ -587,26 +622,25 @@ fn a_requeued_write_answered_not_found_is_the_known_gap() {
     let before = sys.generation();
     let scope = sys.scopes.0.borrow()[&HOME];
     sys.fate = Some(Fate::RequeuedWithoutScope);
+    assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
+    assert_eq!(sys.generation(), before + 1, "it was applied, once");
+    assert!(!writes.is_unsettled());
     assert_eq!(
         status(a.write_at(&mut sys, file, 0, b"data", ANY)),
         Ok(V2Status::NotFound)
     );
-    assert_eq!(sys.generation(), before + 1, "it was applied");
-    assert!(!writes.is_unsettled());
-    assert_eq!(
-        status(b.create_file(&mut sys, work, b"g", ANY)),
-        Ok(V2Status::SequenceUsed)
-    );
-    assert_eq!(sys.generation(), before + 1, "nothing ran");
+    assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), OK);
+    assert_eq!(sys.generation(), before + 2, "only the other write");
     sys.scopes.0.borrow_mut().insert(HOME, scope);
     assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
-    assert_eq!(sys.generation(), before + 2, "it ran a second time");
-    assert_eq!(sys.writes(), [1, 2, 2, 2, 3]);
+    assert_eq!(sys.generation(), before + 3, "a new write");
+    assert_eq!(sys.writes(), [1, 2, 2, 3, 3, 4]);
 }
 
 /// Giving up a write whose re-send cannot be settled lets the next one out with its number,
 /// whether the abandoned one was recorded or not. A different write is refused if it was, and
-/// sent again runs under the next number; the abandoned call made again then is a new write.
+/// sent again runs under the next number; the abandoned call made again then is a new write. Before
+/// that a re-send that is refused, at submit or by the service, settles nothing.
 #[test]
 fn an_abandoned_write_leaves_its_number_to_the_next_one() {
     for recorded in [true, false] {
@@ -625,11 +659,22 @@ fn an_abandoned_write_leaves_its_number_to_the_next_one() {
         let applied = before + u64::from(recorded);
         assert_eq!(sys.generation(), applied);
         let scope = sys.scopes.0.borrow_mut().remove(&HOME).unwrap();
+        sys.fate = Some(Fate::Busy);
         assert_eq!(
             status(a.write_at(&mut sys, file, 0, b"data", ANY)),
-            Ok(V2Status::NotFound)
+            Err(Error::WouldBlock)
         );
+        assert!(writes.is_unsettled());
         assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), PENDING);
+        // The service would answer a recorded one with its outcome, which settles it.
+        if !recorded {
+            assert_eq!(
+                status(a.write_at(&mut sys, file, 0, b"data", ANY)),
+                Ok(V2Status::NotFound)
+            );
+            assert!(writes.is_unsettled());
+            assert_eq!(status(b.create_file(&mut sys, work, b"g", ANY)), PENDING);
+        }
 
         writes.abandon_unsettled();
         assert!(!writes.is_unsettled());
@@ -647,7 +692,7 @@ fn an_abandoned_write_leaves_its_number_to_the_next_one() {
         assert_eq!(status(a.write_at(&mut sys, file, 0, b"data", ANY)), OK);
         assert_eq!(sys.generation(), applied + 2, "a new write");
         let numbers: &[u64] = if recorded {
-            &[1, 2, 2, 2, 3, 4]
+            &[1, 2, 2, 3, 4]
         } else {
             &[1, 2, 2, 2, 3]
         };

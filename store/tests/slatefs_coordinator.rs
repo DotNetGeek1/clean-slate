@@ -2039,3 +2039,83 @@ fn the_outstanding_cap_refuses_begin_past_it_and_comes_back_on_every_exit() {
     assert_eq!(coord.run().unwrap()[0].disposition, Disposition::Unknown);
     assert_eq!(coord.outstanding(), 0, "unknown outcome");
 }
+
+/// #761: `recorded` returns a session's latest outcome for its own sequence only, without admitting
+/// the session or writing, also for a session not admitted since the restart.
+#[test]
+fn recorded_answers_for_the_latest_sequence_and_admits_nothing() {
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    let client = SessionId::new(1, 900);
+    coord.admit(client).unwrap();
+    tagged(&mut coord, client, 1, 0xA1, "one");
+    let latest = tagged(&mut coord, client, 2, 0xA2, "two");
+    let mut coord = restart(coord);
+    let counted = coord.sessions_counted();
+    let writes = device.write_count();
+    for (sequence, expected) in [(0, None), (1, None), (2, Some(latest)), (3, None)] {
+        assert_eq!(coord.recorded(client, sequence), Ok(expected), "{sequence}");
+    }
+    let never = SessionId::new(1, 901);
+    assert_eq!(coord.recorded(never, 2), Ok(None), "another session");
+    let later = SessionId::new(2, 900);
+    assert_eq!(coord.recorded(later, 2), Ok(None), "another boot");
+    assert!(!coord.is_admitted(&client) && !coord.is_admitted(&never));
+    assert_eq!(coord.sessions_counted(), counted);
+    assert_eq!(device.write_count(), writes, "nothing written");
+}
+
+/// #761: where a mutation is refused `recorded` is too, so its `None` never stands for a record
+/// that was not looked for: a poisoned writer, a read-only volume and a coordinator failed closed.
+#[test]
+fn recorded_is_refused_where_a_mutation_is() {
+    // Failed closed: an orphan record planted on the live, named file.
+    let device = formatted(INCOMPAT_OUTCOME_RECORDS | INCOMPAT_ORPHAN_RECORDS);
+    let mut coord = boot(device.clone(), CoordinatorOptions::default());
+    let client = SessionId::new(1, 1);
+    coord.admit(client).unwrap();
+    let dataset = Mutation::CreateDataset {
+        class: DatasetClass::User,
+        owner: 7,
+    };
+    request(&mut coord, client, 1, vec![dataset]);
+    let kept = request(&mut coord, client, 2, vec![create("kept")]);
+    assert_eq!(coord.recorded(client, 2), Ok(Some(kept.clone())));
+    let file = ResultObject::decode(&kept.result).unwrap();
+    let orphan = Orphan {
+        dataset: A,
+        object: file.id,
+        epoch: file.epoch,
+        kind: OrphanKind::Unlinked,
+        session: SessionId::from_bytes([0; 16]),
+        cursor: 0,
+    };
+    plant(coord.volume_mut(), &orphan.key(), &orphan.encode());
+    let mut coord = restart(coord);
+    assert_eq!(coord.cleanup_error(), Some(ObjectError::Corrupt));
+    assert_eq!(coord.recorded(client, 2), Err(ObjectError::Corrupt));
+
+    // Poisoned: the first selector copy's flush fails.
+    let (device, mut coord) = setup(CoordinatorOptions::default());
+    submit(&mut coord, client, 2, vec![create("maybe")]);
+    let first_copy_flush = device.flush_count() + 1;
+    device.configure(|config| {
+        config.failed_flushes = vec![FailedFlush {
+            flush: first_copy_flush,
+            error: BlockIoError::Transport(BlockTransportError::DeviceFault),
+        }];
+    });
+    assert_eq!(coord.run().unwrap()[0].disposition, Disposition::Unknown);
+    assert!(coord.is_poisoned());
+    for sequence in [1, 2] {
+        assert_eq!(
+            coord.recorded(client, sequence),
+            Err(ObjectError::UnknownOutcome)
+        );
+    }
+    drop(coord);
+
+    // Read-only: it cannot tell what is durable.
+    let volume = Volume::mount(device, MountOptions { read_only: true }).unwrap();
+    let mut coord = Coordinator::read_only(volume, Nfc).unwrap();
+    assert_eq!(coord.recorded(client, 2), Err(ObjectError::Unsupported));
+}

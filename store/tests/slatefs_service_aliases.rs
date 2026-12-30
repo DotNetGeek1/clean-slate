@@ -1093,3 +1093,355 @@ fn no_resolver_can_answer_damage_as_absence() {
         assert_closed(&mut service, 0, &format!("{says:?}"));
     }
 }
+
+// --- Already recorded (#761) ---------------------------------------------------------------------
+
+/// Answers what the test last put in it, whatever the capability, and reads nothing.
+#[derive(Clone)]
+struct Changing(Rc<Cell<ScopeLookup>>);
+
+impl CapabilityScopes for Changing {
+    fn scope(&mut self, _: u64, _: u64, _: u64, _: u64) -> Option<Scope> {
+        None
+    }
+
+    fn resolve(&mut self, _: &Attested, _: &mut dyn FnMut(u64) -> AliasLookup) -> ScopeLookup {
+        self.0.get()
+    }
+}
+
+/// Session 7 of a first instance made the file `a` in the probe folder (sequence 1) and the
+/// temporary (sequence 2), and then sent what `request` builds from the folder, the file and the
+/// temporary, as sequence 3.
+struct Recorded {
+    device: Dev,
+    epoch: u64,
+    /// The folder the first instance resolved the capability to.
+    folder: Alias,
+    header: V2Header,
+    input: Vec<u8>,
+    answer: Vec<u8>,
+}
+
+type Request = (V2Header, Vec<u8>);
+
+fn record(request: impl FnOnce(&Alias, (u64, u64), (u64, u64)) -> Request) -> Recorded {
+    let (device, made) = probe_disk();
+    let mut service = start(&device, None);
+    let probe = through(PROBE, 7);
+    let create = on(V2Op::CreateFile, 1, (PROBE, 0));
+    let file = send(&mut service, probe, create, b"a").handle();
+    let temporary = on(V2Op::CreateTemporary, 2, (PROBE, 0));
+    let temporary = send(&mut service, probe, temporary, &[]).handle();
+    let (header, input) = request(&made.probe, file, temporary);
+    let reply = send(&mut service, probe, header, &input);
+    assert_ne!(reply.completion.generation, 0, "recorded: {:?}", header.op);
+    Recorded {
+        device,
+        epoch: service.boot_epoch(),
+        folder: made.probe,
+        header,
+        input,
+        answer: reply.bytes,
+    }
+}
+
+impl Recorded {
+    /// The next instance of the same boot, whose resolver answers `says`.
+    fn restart(&self, says: ScopeLookup) -> Service<Changing> {
+        start_with(
+            &self.device,
+            Some(self.epoch),
+            Changing(Rc::new(Cell::new(says))),
+        )
+    }
+
+    /// The next instance answers the identical request as recorded, and every other one of the
+    /// session, and the same one of another session, with the plain `refusal`; none leaves a trace.
+    fn answered_only_for_itself(&self, says: ScopeLookup, refusal: V2Status, what: &str) {
+        let mut service = self.restart(says);
+        let before = traces(&service);
+        let probe = through(PROBE, 7);
+        for _ in 0..2 {
+            let again = send(&mut service, probe, self.header, &self.input);
+            assert_eq!(again.bytes, self.answer, "{what}");
+        }
+        for sequence in [0, 1, 2, 4, 9] {
+            let header = V2Header {
+                sequence,
+                ..self.header
+            };
+            let reply = send(&mut service, probe, header, &self.input);
+            refused(&reply, refusal, &format!("{what}: sequence {sequence}"));
+        }
+        // Another request under the recorded sequence, by its header alone.
+        let other = V2Header {
+            op: match self.header.op {
+                V2Op::CreateFile => V2Op::CreateFolder,
+                V2Op::CreateFolder | V2Op::Remove => V2Op::CreateFile,
+                op => op,
+            },
+            object_id: match self.header.op {
+                V2Op::Link => self.header.object_id + 1,
+                _ => self.header.object_id,
+            },
+            expected_revision: match self.header.op {
+                V2Op::Rename => 5,
+                _ => self.header.expected_revision,
+            },
+            arg: match self.header.op {
+                V2Op::WriteAt | V2Op::Truncate => self.header.arg + 1,
+                _ => self.header.arg,
+            },
+            ..self.header
+        };
+        if other != self.header {
+            let reply = send(&mut service, probe, other, &self.input);
+            refused(&reply, refusal, &format!("{what}: another header"));
+        }
+        // And by its input alone.
+        if let Some(last) = self.input.len().checked_sub(1) {
+            let mut input = self.input.clone();
+            input[last] ^= 1;
+            let reply = send(&mut service, probe, self.header, &input);
+            refused(&reply, refusal, &format!("{what}: another input"));
+        }
+        // Through another capability the same bytes are another request.
+        let elsewhere = send(
+            &mut service,
+            through(HOME_DIRECTORY_ID, 7),
+            self.header,
+            &self.input,
+        );
+        assert_eq!(elsewhere.completion.generation, 0, "{what}");
+        assert_eq!(elsewhere.output(), b"", "{what}");
+        assert_ne!(elsewhere.status(), V2Status::Ok, "{what}");
+        let session = send(&mut service, through(PROBE, 8), self.header, &self.input);
+        refused(&session, refusal, &format!("{what}: another session"));
+        assert_eq!(traces(&service), before, "{what}");
+        assert_eq!(service.take_notices(), vec![], "{what}");
+    }
+
+    /// The folder at another epoch.
+    fn moved(&self) -> ScopeLookup {
+        let Alias {
+            dataset,
+            object,
+            epoch,
+            ..
+        } = self.folder;
+        ScopeLookup::Found(Scope::folder(dataset, object, epoch + 1))
+    }
+
+    /// The folder's dataset, without the folder.
+    fn unanchored(&self) -> ScopeLookup {
+        ScopeLookup::Found(Scope::dataset(self.folder.dataset))
+    }
+}
+
+/// The capability reaches nothing: each of the eight recorded operations, two recorded failures
+/// among them, comes back as recorded with the name it was asked for under.
+#[test]
+fn a_recorded_request_is_answered_though_its_capability_reaches_nothing() {
+    let on_folder = |op, name: &'static [u8]| {
+        move |_: &Alias, _: (u64, u64), _: (u64, u64)| (on(op, 3, (PROBE, 0)), name.to_vec())
+    };
+    let all = [
+        (
+            record(on_folder(V2Op::CreateFile, b"new")),
+            V2Status::Ok,
+            &b"new"[..],
+        ),
+        (
+            record(on_folder(V2Op::CreateFolder, b"sub")),
+            V2Status::Ok,
+            b"sub",
+        ),
+        (
+            record(on_folder(V2Op::CreateTemporary, b"")),
+            V2Status::Ok,
+            b"temporary",
+        ),
+        (record(on_folder(V2Op::Remove, b"a")), V2Status::Ok, b""),
+        (
+            record(|_, _, _| rename(3, (PROBE, 0), (PROBE, 0))),
+            V2Status::Ok,
+            b"b",
+        ),
+        (
+            record(|_, _, temporary| link(3, temporary, PROBE)),
+            V2Status::Ok,
+            b"linked",
+        ),
+        (
+            record(|_, file, _| (on(V2Op::WriteAt, 3, file), b"data".to_vec())),
+            V2Status::Ok,
+            b"",
+        ),
+        (
+            record(|_, file, _| {
+                let header = V2Header {
+                    arg: 9,
+                    ..on(V2Op::Truncate, 3, file)
+                };
+                (header, Vec::new())
+            }),
+            V2Status::Ok,
+            b"",
+        ),
+        // Recorded failures: a taken name, and a name that is not there.
+        (
+            record(on_folder(V2Op::CreateFile, b"a")),
+            V2Status::Conflict,
+            b"",
+        ),
+        (
+            record(on_folder(V2Op::Remove, b"none")),
+            V2Status::NotFound,
+            b"",
+        ),
+    ];
+    for (recorded, status, name) in &all {
+        let what = format!("{:?} {status:?}", recorded.header.op);
+        let completion = V2Completion::decode(&recorded.answer).unwrap();
+        assert_eq!(completion.status, *status, "{what}");
+        let output = &recorded.answer[V2_COMPLETION_BYTES..];
+        if name.is_empty() {
+            assert_eq!(output, b"", "{what}");
+        } else {
+            assert_eq!(V2Record::decode(output).unwrap().0.name, *name, "{what}");
+        }
+        recorded.answered_only_for_itself(ScopeLookup::Absent, V2Status::NotFound, &what);
+    }
+}
+
+/// The capability's own fixed ID as the request's object no longer means its folder: at another
+/// epoch (`Stale`), or because the scope has no folder (`NotFound`).
+#[test]
+fn a_recorded_request_is_answered_though_its_object_is_refused() {
+    let recorded = [
+        record(|folder, _, _| {
+            (
+                on(V2Op::CreateFile, 3, (PROBE, folder.epoch)),
+                b"new".to_vec(),
+            )
+        }),
+        record(|folder, _, _| {
+            (
+                on(V2Op::CreateFile, 3, (PROBE, folder.epoch)),
+                b"a".to_vec(),
+            )
+        }),
+        // Out of the folder by its fixed ID, into it by its object ID: only the object is refused.
+        record(|folder, _, _| rename(3, (PROBE, folder.epoch), (folder.object, folder.epoch))),
+    ];
+    for recorded in &recorded {
+        let what = format!("{:?}", recorded.header.op);
+        recorded.answered_only_for_itself(recorded.moved(), V2Status::Stale, &what);
+        recorded.answered_only_for_itself(recorded.unanchored(), V2Status::NotFound, &what);
+    }
+}
+
+/// The same with the fixed ID only as where a rename or a link goes. A link carries no epoch for
+/// its folder, so it is never `Stale`.
+#[test]
+fn a_recorded_request_is_answered_though_its_destination_is_refused() {
+    let renamed =
+        record(|folder, _, _| rename(3, (folder.object, folder.epoch), (PROBE, folder.epoch)));
+    renamed.answered_only_for_itself(renamed.moved(), V2Status::Stale, "rename");
+    renamed.answered_only_for_itself(renamed.unanchored(), V2Status::NotFound, "rename");
+    let linked = record(|_, _, temporary| link(3, temporary, PROBE));
+    linked.answered_only_for_itself(linked.unanchored(), V2Status::NotFound, "link");
+}
+
+/// A recorded answer that does not fit the slice is `TooLarge` with the generation that recorded
+/// it, as for any re-send; one that just fits is whole.
+#[test]
+fn a_recorded_answer_without_a_capability_needs_room_for_its_record() {
+    let recorded = record(|_, _, _| (on(V2Op::CreateTemporary, 3, (PROBE, 0)), Vec::new()));
+    let generation = V2Completion::decode(&recorded.answer).unwrap().generation;
+    let mut service = recorded.restart(ScopeLookup::Absent);
+    let room = recorded.answer.len() as u64;
+    for capacity in [V2_COMPLETION_BYTES as u64, room - 1, room] {
+        let attested = Attested {
+            capacity,
+            ..through(PROBE, 7)
+        };
+        let reply = send(&mut service, attested, recorded.header, &[]);
+        if capacity == room {
+            assert_eq!(reply.bytes, recorded.answer);
+        } else {
+            assert_eq!(reply.status(), V2Status::TooLarge);
+            assert_eq!(reply.completion.generation, generation);
+            assert_eq!(reply.output(), b"");
+        }
+    }
+}
+
+/// Requests that record nothing are refused without looking: a read, a list and a `COMMIT` through
+/// a capability that reaches nothing read nothing from the device. A write does.
+#[test]
+fn only_a_write_is_looked_for_in_the_record() {
+    let recorded = record(|_, _, _| (on(V2Op::CreateFile, 3, (PROBE, 0)), b"new".to_vec()));
+    let mut service = recorded.restart(ScopeLookup::Absent);
+    empty_cache(&mut service, &recorded.device);
+    let reads = recorded.device.reads.get();
+    for op in [V2Op::Lookup, V2Op::List, V2Op::ReadAt, V2Op::Commit] {
+        let input = if op.takes_name() { &b"new"[..] } else { b"" };
+        let header = on(op, 3, (PROBE, 0));
+        let reply = send(&mut service, through(PROBE, 7), header, input);
+        refused(&reply, V2Status::NotFound, &format!("{op:?}"));
+    }
+    assert_eq!(recorded.device.reads.get(), reads);
+    let again = send(
+        &mut service,
+        through(PROBE, 7),
+        recorded.header,
+        &recorded.input,
+    );
+    assert_eq!(again.bytes, recorded.answer);
+    assert!(recorded.device.reads.get() > reads);
+}
+
+/// The record cannot be read: the answer is `Corrupt` with generation 0, which a client takes as
+/// unknown, and never the refusal; the volume stays open, and the next try finds the record.
+#[test]
+fn a_read_error_while_looking_for_the_record_is_never_the_refusal() {
+    let recorded = record(|_, _, _| (on(V2Op::CreateFile, 3, (PROBE, 0)), b"new".to_vec()));
+    for says in [ScopeLookup::Absent, recorded.unanchored()] {
+        let mut service = recorded.restart(says);
+        empty_cache(&mut service, &recorded.device);
+        let before = traces(&service);
+        recorded.device.fail_after.set(Some(0));
+        let probe = through(PROBE, 7);
+        let reply = send(&mut service, probe, recorded.header, &recorded.input);
+        assert_eq!(recorded.device.fail_after.replace(None), None, "it failed");
+        refused(&reply, V2Status::Corrupt, "read error");
+        assert_eq!(service.coordinator().unwrap().cleanup_error(), None);
+        assert_eq!(service.take_notices(), vec![]);
+        let again = send(&mut service, probe, recorded.header, &recorded.input);
+        assert_eq!(again.bytes, recorded.answer);
+        assert_eq!(traces(&service), before);
+    }
+}
+
+/// The record's leaf is corrupt, and here holds the alias records too: the volume closes to every
+/// client, and that is reported once.
+#[test]
+fn corruption_met_while_looking_for_the_record_closes_the_volume() {
+    let recorded = record(|_, _, _| (on(V2Op::CreateFile, 3, (PROBE, 0)), b"new".to_vec()));
+    let mut service = recorded.restart(ScopeLookup::Absent);
+    let coordinator = service.coordinator_mut().unwrap();
+    let key = outcome_key(&SessionId::new(coordinator.boot_epoch(), 7));
+    let volume = coordinator.volume_mut();
+    let security = volume.security().unwrap();
+    let path = security.path(&mut volume.reader().unwrap(), &key);
+    let leaf = *path.unwrap().last().unwrap();
+    empty_cache(&mut service, &recorded.device);
+    recorded.device.flip(leaf);
+    let probe = through(PROBE, 7);
+    let reply = send(&mut service, probe, recorded.header, &recorded.input);
+    refused(&reply, V2Status::Corrupt, "corrupt leaf");
+    assert_eq!(service.holder_bindings(), 0);
+    assert_closed(&mut service, 0, "corrupt leaf");
+}

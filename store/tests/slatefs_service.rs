@@ -3391,3 +3391,123 @@ fn n725r_the_tables_stay_consistent_at_their_caps_under_a_random_sequence() {
     );
     assert!(counts.iter().all(|count| *count > 0), "{counts:?}");
 }
+
+// --- #761: a request already recorded is answered before it is refused ---------------------------
+
+/// The next instance of the same boot, which finds only what `capabilities` reach (all `home`).
+fn restart_reaching(fixture: &Fixture, epoch: u64, capabilities: &[u64]) -> Service {
+    let scopes = capabilities.iter().map(|cap| (*cap, fixture.scope));
+    let mut service = SlateService::start(
+        fixture.device.clone(),
+        Some(epoch),
+        Scopes(scopes.collect()),
+    );
+    let notices = service.take_notices();
+    assert!(service.is_serving(), "{notices:?}");
+    service
+}
+
+fn n761_refused(reply: &Reply, status: V2Status, what: &str) {
+    assert_eq!(reply.status(), status, "{what}");
+    assert_eq!(reply.completion.generation, 0, "{what}");
+    assert_eq!(reply.output, b"", "{what}");
+}
+
+/// #761: with the writer table full of other sessions, a request an earlier instance recorded gets
+/// its recorded answer, byte for byte, as an unbound session and as a reader; it takes no slot and
+/// writes nothing. Any other request of that session is the plain `NoSpace`: the same body under
+/// the number before, the next one and a later one, and another body under the recorded number.
+#[test]
+fn n761_a_recorded_request_is_answered_with_the_writer_table_full() {
+    let fixture = provision();
+    let mut first = start(&fixture, None);
+    let epoch = first.boot_epoch();
+    let older = create(&mut first, 7, 1, &fixture.home, b"a");
+    assert_eq!(older.status(), V2Status::Ok);
+    let made = create(&mut first, 7, 2, &fixture.home, b"b");
+    assert_eq!(made.status(), V2Status::Ok);
+    drop(first);
+    let mut service = start(&fixture, Some(epoch));
+    for session in 1001..=1000 + MAX_SESSIONS as u64 {
+        // Refused after it is bound: out of scope, and the last by the coordinator's own bound.
+        let refused = create(&mut service, session, 1, &fixture.outside, b"x");
+        assert_ne!(refused.status(), V2Status::Ok);
+    }
+    assert_eq!(service.writer_bindings(), MAX_SESSIONS);
+    let writes = fixture.device.write_count();
+    let session = SessionId::new(epoch, 7);
+    for reader in [false, true] {
+        if reader {
+            let found = lookup(&mut service, 7, &fixture.home, b"b");
+            assert_eq!(found.status(), V2Status::Ok);
+        }
+        let bound = (reader.then_some(47), None);
+        let again = create(&mut service, 7, 2, &fixture.home, b"b");
+        assert_eq!(again.bytes, made.bytes, "reader {reader}");
+        for (sequence, name) in [(1, b"a"), (1, b"b"), (3, b"b"), (9, b"b"), (2, b"c")] {
+            let what = format!("reader {reader} {sequence} {name:?}");
+            let other = create(&mut service, 7, sequence, &fixture.home, name);
+            n761_refused(&other, V2Status::NoSpace, &what);
+        }
+        let stranger = create(&mut service, 8, 2, &fixture.home, b"b");
+        n761_refused(&stranger, V2Status::NoSpace, "another session");
+        assert_eq!(service.bindings_of(7), bound);
+        assert_eq!(service.bindings_of(8), (None, None));
+        assert_eq!(service.writer_bindings(), MAX_SESSIONS);
+        assert!(!service.coordinator().unwrap().is_admitted(&session));
+    }
+    assert_eq!(fixture.device.write_count(), writes);
+}
+
+/// #761: a number bound to its holder answers no other holder, even the exact recorded request:
+/// `Invalid`, whether its capability still reaches the folder or not.
+#[test]
+fn n761_another_holder_never_gets_a_recorded_answer() {
+    let fixture = provision();
+    let mut first = start(&fixture, None);
+    let epoch = first.boot_epoch();
+    let made = create(&mut first, 7, 1, &fixture.home, b"a");
+    assert_eq!(made.status(), V2Status::Ok);
+    drop(first);
+    let header = child(V2Op::CreateFile, 1, &fixture.home);
+    for capabilities in [&[CAP, CAP2][..], &[CAP2]] {
+        let what = format!("{capabilities:x?}");
+        let mut service = restart_reaching(&fixture, epoch, capabilities);
+        // Its holder binds the number, through the other capability.
+        let through = Attested {
+            capability: CAP2,
+            ..attested(7)
+        };
+        let bound = call_with(&mut service, through, V2Header::new(V2Op::Commit), &[]);
+        assert_eq!(bound.status(), V2Status::Ok, "{what}");
+        let other = call_with(&mut service, stranger(7), header, b"a");
+        n761_refused(&other, V2Status::Invalid, &what);
+        let again = call_with(&mut service, attested(7), header, b"a");
+        assert_eq!(again.bytes, made.bytes, "{what}");
+    }
+}
+
+/// #761: an ended session gets no answer from its record while the record waits for removal:
+/// `Invalid`, whether its capability still reaches the folder or not.
+#[test]
+fn n761_an_ended_session_never_gets_its_recorded_answer() {
+    for capabilities in [&[CAP][..], &[]] {
+        let what = format!("{capabilities:x?}");
+        let fixture = provision();
+        let mut first = start(&fixture, None);
+        let epoch = first.boot_epoch();
+        let made = create(&mut first, 7, 1, &fixture.home, b"a");
+        assert_eq!(made.status(), V2Status::Ok);
+        drop(first);
+        let mut service = restart_reaching(&fixture, epoch, capabilities);
+        service.session_ended(47, 7);
+        let recorded = service
+            .coordinator_mut()
+            .unwrap()
+            .recorded(SessionId::new(epoch, 7), 1)
+            .unwrap();
+        assert!(recorded.is_some(), "the record still waits: {what}");
+        let again = create(&mut service, 7, 1, &fixture.home, b"a");
+        n761_refused(&again, V2Status::Invalid, &what);
+    }
+}

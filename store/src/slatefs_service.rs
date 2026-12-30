@@ -55,26 +55,39 @@
 //! `NotFound` with the same status, generation and length as absence; the time taken can
 //! differ (an out-of-scope object costs an ancestry walk).
 //!
+//! **Already recorded** (#761). A mutation about to be refused because its capability reaches
+//! nothing, a fixed ID in its header is refused, or the writer table is full is first looked for in
+//! its session's record: an earlier instance may have applied it and exited before completing it.
+//! If the session's latest record has its sequence and its tag, the recorded outcome is the
+//! answer, whole, with nothing run, bound or written. This is the one exception to the `NotFound`,
+//! `Stale` and `NoSpace` of those three (owner decision 2026-12-30); every other request gets the
+//! plain refusal, which says nothing of the record. If the record cannot be read the answer is
+//! that error, never the refusal.
+//!
 //! **Permissions** (#706). The capability becomes the engine scope it reaches through
 //! [`CapabilityScopes::resolve`], before the session is bound: [`AliasScopes`] reads the alias
-//! record of its fixed ID ([`NoAliases`] resolves nothing). Absent is `NotFound`: no session slot
-//! is taken, nothing is written and no outcome is recorded. Damaged, a read the device failed
-//! included, closes the volume to every client ([`Notice::AliasesDamaged`]) and is never answered
-//! as absent. The same capability's fixed ID in the header, as the object or as the folder a rename
-//! or link goes to, means that folder, with epoch 0 or the folder's own (else `Stale`); any other
-//! fixed ID is `NotFound`, whether or not it has an alias; an object ID goes to the scope check
-//! unchanged (`named_object`). Nothing here names a fixed launch ID or maps one by name.
+//! record of its fixed ID ([`NoAliases`] resolves nothing). Absent is `NotFound`, but for a request
+//! already recorded (above): no session slot is taken, nothing is written and no outcome is
+//! recorded. Damaged, a read the device failed included, closes the volume to every client
+//! ([`Notice::AliasesDamaged`]) and is never answered as absent. The same capability's fixed ID in
+//! the header, as the object or as the folder a rename or link goes to, means that folder, with
+//! epoch 0 or the folder's own (else `Stale`); any other fixed ID is `NotFound`, whether or not it
+//! has an alias (both with the same exception); an object ID goes to the scope check unchanged
+//! (`named_object`). Nothing here names a fixed launch ID or maps one by name.
 //!
 //! **Sequences and re-sends** (owner ruling 2026-12-08). Reads and `COMMIT` echo their
 //! sequence. A mutation's sequence is its session's mutation sequence (the latest recorded
 //! plus one), and its outcome is recorded with the request's tag. The completion's generation
-//! is the one that recorded the outcome, or 0 when nothing was recorded and the sequence is
-//! still free: a non-zero generation means the sequence is used, without exception. The same
-//! sequence with the identical request (through the same capability) returns the recorded
-//! outcome (or, if nothing was recorded, runs once); with a different request, or for an older
-//! sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2 has
-//! no inquiry operation: after `UnknownOutcome` the client re-sends the
-//! identical request with the same sequence, and that re-send is the inquiry.
+//! is the one that recorded the outcome, or 0 when the answer is not from a record: a non-zero
+//! generation means the sequence is used, without exception. Generation 0 does not say that the
+//! sequence is free: a `NotFound`, `Stale` or `NoSpace` given before `begin` says only that the
+//! session's latest record is not this request (another request, or a later one, may have used the
+//! sequence), and `Corrupt`, `UnknownOutcome` and an `Invalid` without a latest number say nothing
+//! of it. The same sequence with the identical request (through the same capability) returns the
+//! recorded outcome (or, if nothing was recorded, runs once); with a different request, or for an
+//! older sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2
+//! has no inquiry operation: after `UnknownOutcome` the client re-sends the identical request with
+//! the same sequence, and that re-send is the inquiry.
 //!
 //! **Unknown outcomes.** Answered [`V2Status::UnknownOutcome`]; the volume is reopened and the
 //! coordinator resumed with the same boot epoch. The service never runs the operation again
@@ -2043,6 +2056,43 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         }
     }
 
+    /// The answer to a request refused before its session's record is looked for: `refusal`, unless
+    /// the record is this very request's (its session's latest sequence, with the same tag), which
+    /// is then answered as recorded (#761). An earlier instance can have applied a request the
+    /// kernel queued again, so [`SlateService::answer`] refuses nothing that can differ from one
+    /// instance to the next, from resolving the capability on, without coming here. The caller has
+    /// checked the session and its holder. Nothing is bound, admitted or written, and any other
+    /// request is told nothing of the record.
+    fn refuse(
+        &mut self,
+        request: &V2Request,
+        input: &[u8],
+        refusal: Answer,
+        out: &mut [u8],
+    ) -> Result<(u64, usize), Answer> {
+        let (header, attested) = (&request.header, &request.attested);
+        // The name the record goes back under, as `mutation_of` gives it.
+        let name = match header.op {
+            V2Op::Commit | V2Op::Lookup | V2Op::List | V2Op::ReadAt => return Err(refusal),
+            V2Op::CreateFile | V2Op::CreateFolder | V2Op::Link => input,
+            V2Op::Rename => decode_v2_rename(input).map_or(&[][..], |(_, to)| to),
+            V2Op::CreateTemporary => TEMPORARY_NAME,
+            V2Op::Remove | V2Op::WriteAt | V2Op::Truncate | V2Op::OpenFolder => &[],
+        };
+        let State::Serving(coordinator) = &mut self.state else {
+            return Err(refusal);
+        };
+        let session = SessionId::new(coordinator.boot_epoch(), attested.session);
+        match coordinator.recorded(session, header.sequence) {
+            Ok(Some(outcome)) if outcome.tag == request_tag(header, input, attested.capability) => {
+                answer_outcome(&outcome, name, out)
+            }
+            Ok(_) => Err(refusal),
+            // Whether it was recorded is not known: never the refusal.
+            Err(error) => Err(Answer::error(error)),
+        }
+    }
+
     fn answer(
         &mut self,
         request: &V2Request,
@@ -2084,8 +2134,12 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             return Err(Answer::status(V2Status::Invalid));
         }
         // The scope is resolved before the session is bound (#725): a request whose capability
-        // reaches nothing binds nothing and takes no slot in either table.
-        let scope = self.resolve(attested)?;
+        // reaches nothing binds nothing and takes no slot in either table. From here to the tables
+        // a refusal goes through `refuse` (#761).
+        let scope = match self.resolve(attested) {
+            Ok(scope) => scope,
+            Err(refusal) => return self.refuse(request, input, refusal, out),
+        };
         // What the header's fixed IDs mean through the capability (#706). The request's tag is of
         // the header as the client sent it.
         let sent = header;
@@ -2093,10 +2147,16 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let named = |id, epoch| {
             named_object(id, epoch, attested.capability, &scope).map_err(Answer::status)
         };
-        (header.object_id, header.epoch) = named(header.object_id, header.epoch)?;
+        match named(header.object_id, header.epoch) {
+            Ok(object) => (header.object_id, header.epoch) = object,
+            Err(refusal) => return self.refuse(request, input, refusal, out),
+        }
         // Of every other op `arg` is no object.
         if matches!(header.op, V2Op::Rename | V2Op::Link) {
-            (header.arg, header.destination_epoch) = named(header.arg, header.destination_epoch)?;
+            match named(header.arg, header.destination_epoch) {
+                Ok(folder) => (header.arg, header.destination_epoch) = folder,
+                Err(refusal) => return self.refuse(request, input, refusal, out),
+            }
         }
         let header = &header;
         // An authorised request of any kind (a read and a `COMMIT` included) binds its session
@@ -2105,7 +2165,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         // new or a reader, takes a writer slot here, before the coordinator is asked, so a
         // mutation the coordinator or the operation then refuses still holds that slot until
         // the session ends, as a new session's first mutation always has. A reader moves:
-        // with the writer table full it stays a bound reader and the mutation is `NoSpace`;
+        // with the writer table full it stays a bound reader and the mutation is `NoSpace`
+        // (or its own recorded outcome, which binds nothing either);
         // otherwise its entry leaves the reader table and enters the writer table in this one
         // step, so the number is never in neither or both. Reads and `COMMIT` bind a session
         // that is in neither table in the reader table, at most `MAX_READER_SESSIONS`: a full
@@ -2119,7 +2180,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         if mutation {
             if !self.holders.contains_key(&session_number) {
                 if self.holders.len() >= MAX_SESSIONS {
-                    return Err(Answer::status(V2Status::NoSpace));
+                    let refusal = Answer::status(V2Status::NoSpace);
+                    return self.refuse(request, input, refusal, out);
                 }
                 self.readers.remove(&session_number);
                 self.holders.insert(session_number, attested.holder);
