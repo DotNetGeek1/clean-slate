@@ -30,6 +30,37 @@ pub struct FreeListHeap {
     head: *mut FreeBlock,
     start: usize,
     end: usize,
+    stats: HeapStats,
+}
+
+/// What a heap has done since [`FreeListHeap::init`] (#550). Sizes are whole blocks: headers and
+/// rounding included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HeapStats {
+    /// Allocations served; a refused one is not counted.
+    pub allocations: u64,
+    /// Bytes in blocks handed out and not freed.
+    pub in_use: usize,
+    /// The most `in_use` has been.
+    pub peak: usize,
+    /// The furthest byte ever used: the end of the highest block handed out, as an offset from
+    /// the region's start. It never falls, and it includes fragmentation, which `peak` does not.
+    ///
+    /// It can be checked without the heap's help. In a region that was zero at `init`, the end of
+    /// the last non-zero word lies between `high_water` and `high_water + 16`, because splitting
+    /// a block leaves a free block's header just above it. The exception is a heap whose highest
+    /// block once reached the region's end without a split: `high_water` is then the capacity,
+    /// nothing is above it, and the last non-zero word can be anywhere below.
+    pub high_water: usize,
+}
+
+impl HeapStats {
+    const ZERO: Self = Self {
+        allocations: 0,
+        in_use: 0,
+        peak: 0,
+        high_water: 0,
+    };
 }
 
 impl FreeListHeap {
@@ -39,6 +70,7 @@ impl FreeListHeap {
             head: ptr::null_mut(),
             start: 0,
             end: 0,
+            stats: HeapStats::ZERO,
         }
     }
 
@@ -110,6 +142,11 @@ impl FreeListHeap {
                 let size = block.size;
                 let header = current as *mut usize;
                 unsafe { header.write(size) };
+                let stats = &mut self.stats;
+                stats.allocations += 1;
+                stats.in_use += size;
+                stats.peak = stats.peak.max(stats.in_use);
+                stats.high_water = stats.high_water.max(current as usize + size - self.start);
                 return NonNull::new((current as usize + HEADER) as *mut u8);
             }
             previous = current;
@@ -126,6 +163,7 @@ impl FreeListHeap {
         let block_addr = ptr.as_ptr() as usize - HEADER;
         let size = unsafe { (block_addr as *const usize).read() };
         debug_assert!(block_addr >= self.start && block_addr + size <= self.end);
+        self.stats.in_use -= size;
 
         let mut previous: *mut FreeBlock = ptr::null_mut();
         let mut next = self.head;
@@ -154,6 +192,11 @@ impl FreeListHeap {
         } else {
             unsafe { (*previous).next = block };
         }
+    }
+
+    /// The heap's counters.
+    pub fn stats(&self) -> HeapStats {
+        self.stats
     }
 
     /// Bytes on the free list, headers included.
@@ -272,5 +315,217 @@ mod tests {
         assert!(heap.allocate(layout(1)).is_none());
         unsafe { heap.free(whole) };
         assert!(heap.allocate(layout(1)).is_some());
+    }
+
+    // --- The counters (#550) ---------------------------------------------------------------
+
+    const LARGE: usize = 64 * 1024;
+
+    #[repr(align(16))]
+    struct LargeRegion([u8; LARGE]);
+
+    /// SplitMix64.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, bound: usize) -> usize {
+            (self.next() % bound as u64) as usize
+        }
+    }
+
+    /// First fit worked out from the live blocks alone, sharing nothing with the heap: it says
+    /// where each block must be, so it also fixes where allocations go.
+    struct Model {
+        capacity: usize,
+        /// `(offset, size)` of the live blocks, by offset.
+        live: Vec<(usize, usize)>,
+        stats: HeapStats,
+    }
+
+    impl Model {
+        fn new(capacity: usize) -> Self {
+            Self {
+                capacity,
+                live: Vec::new(),
+                stats: HeapStats::ZERO,
+            }
+        }
+
+        /// The offset of the block for `bytes`.
+        fn allocate(&mut self, bytes: usize) -> Option<usize> {
+            let need = (bytes.max(1).div_ceil(16) * 16 + 16).max(32);
+            let mut gap = 0;
+            for at in 0..=self.live.len() {
+                let end = self.live.get(at).map_or(self.capacity, |block| block.0);
+                if end - gap >= need {
+                    // A remainder too small to be a block stays with this one.
+                    let size = if end - gap - need < 32 {
+                        end - gap
+                    } else {
+                        need
+                    };
+                    self.live.insert(at, (gap, size));
+                    let live = self.live.iter().map(|block| block.1).sum::<usize>();
+                    self.stats.allocations += 1;
+                    self.stats.in_use = live;
+                    self.stats.peak = self.stats.peak.max(live);
+                    self.stats.high_water = self.stats.high_water.max(gap + size);
+                    return Some(gap);
+                }
+                gap = self.live.get(at).map_or(0, |block| block.0 + block.1);
+            }
+            None
+        }
+
+        fn free(&mut self, offset: usize) {
+            self.live.retain(|block| block.0 != offset);
+            self.stats.in_use = self.live.iter().map(|block| block.1).sum();
+        }
+    }
+
+    /// The end of the last non-zero word of `bytes` from `base`, as the kernel's scan finds it.
+    fn scan(base: *const u8, bytes: usize) -> usize {
+        let words = unsafe { core::slice::from_raw_parts(base.cast::<u64>(), bytes / 8) };
+        words
+            .iter()
+            .rposition(|word| *word != 0)
+            .map_or(0, |at| (at + 1) * 8)
+    }
+
+    /// Random allocations and frees against the model, and the scan rule after every step. Blocks
+    /// are filled with non-zero bytes or left as they are, so the rule does not rest on their
+    /// contents.
+    #[test]
+    fn the_counters_match_a_model_and_a_scan_finds_the_high_water() {
+        let mut region = alloc::boxed::Box::new(LargeRegion([0; LARGE]));
+        let base = region.0.as_mut_ptr();
+        let (mut under, mut reached, mut refused, mut fell_short) = (0, 0, 0, 0);
+        for seed in 0..300u64 {
+            let mut rng = Rng(seed);
+            // From a few blocks to more than the run uses.
+            let bytes = (1024 << rng.below(7)) - 16 * rng.below(4);
+            let largest = 1 + rng.below(bytes / 4);
+            unsafe { ptr::write_bytes(base, 0, LARGE) };
+            let mut heap = FreeListHeap::empty();
+            unsafe { heap.init(base, bytes) };
+            let mut model = Model::new(bytes);
+            let mut live: Vec<NonNull<u8>> = Vec::new();
+            for _ in 0..400 {
+                if !live.is_empty() && rng.below(5) < 2 {
+                    let block = live.swap_remove(rng.below(live.len()));
+                    model.free(block.as_ptr() as usize - base as usize - HEADER);
+                    unsafe { heap.free(block) };
+                } else {
+                    let size = rng.below(largest + 1);
+                    let got = heap.allocate(layout(size));
+                    let at = got.map(|block| block.as_ptr() as usize - base as usize - HEADER);
+                    assert_eq!(at, model.allocate(size), "seed {seed}");
+                    match got {
+                        Some(block) => {
+                            if rng.below(2) == 0 {
+                                unsafe { ptr::write_bytes(block.as_ptr(), 0xFF, size) };
+                            }
+                            live.push(block);
+                        }
+                        None => refused += 1,
+                    }
+                }
+                let stats = heap.stats();
+                assert_eq!(stats, model.stats, "seed {seed}");
+                assert_eq!(stats.in_use, heap.capacity() - heap.free_bytes());
+                let end = scan(base, bytes);
+                if stats.high_water < heap.capacity() {
+                    assert!(
+                        (stats.high_water..=stats.high_water + 16).contains(&end),
+                        "seed {seed}: the scan ends at {end}: {stats:?}"
+                    );
+                    under += 1;
+                } else {
+                    assert!(end <= stats.high_water);
+                    reached += 1;
+                    fell_short += usize::from(end < stats.high_water);
+                }
+            }
+            for block in live {
+                unsafe { heap.free(block) };
+            }
+            assert_eq!(heap.stats().in_use, 0);
+            assert_eq!(heap.free_blocks(), 1);
+        }
+        // Every case the rule names was met.
+        assert!(under > 10_000 && reached > 10_000 && refused > 1_000 && fell_short > 0);
+    }
+
+    /// The exception to the scan rule: a last block that takes the rest of the region, exactly or
+    /// with a remainder too small to split, leaves no header above it.
+    #[test]
+    fn a_last_block_that_reaches_the_end_reads_low() {
+        for spare in [0, 16] {
+            let mut region = Region([0; 4096]);
+            let base = region.0.as_ptr();
+            let mut heap = heap(&mut region);
+            // 32 more left over is a block of its own, and the rule holds.
+            let split = heap.allocate(layout(4096 - HEADER - 32)).unwrap();
+            assert_eq!(heap.stats().high_water, 4096 - 32);
+            assert_eq!(scan(base, 4096), 4096 - 32 + 8);
+            unsafe { heap.free(split) };
+            unsafe { ptr::write_bytes(base.cast_mut().add(16), 0, 4096 - 16) };
+
+            let last = heap.allocate(layout(4096 - HEADER - spare)).unwrap();
+            assert_eq!(heap.stats().high_water, heap.capacity());
+            assert_eq!(heap.stats().in_use, heap.capacity());
+            // Only the block's own header: nothing says how far the block went.
+            assert!(scan(base, 4096) <= HEADER);
+            unsafe { heap.free(last) };
+            assert_eq!(heap.stats().high_water, heap.capacity());
+        }
+    }
+
+    /// P8's memory gate compares bytes in use at a clean stop after a short and a full run, so
+    /// churn must return them exactly, whatever the order of the frees; a block kept by each
+    /// round shows as that block's bytes.
+    #[test]
+    fn bytes_in_use_return_after_churn_and_show_a_leak() {
+        let mut region = alloc::boxed::Box::new(LargeRegion([0; LARGE]));
+        let mut heap = FreeListHeap::empty();
+        unsafe { heap.init(region.0.as_mut_ptr(), LARGE) };
+        let kept = (0..20)
+            .map(|n| heap.allocate(layout(100 + n * 31)).unwrap())
+            .collect::<Vec<_>>();
+        let before = heap.stats();
+        let mut rng = Rng(550);
+        let mut churn = |heap: &mut FreeListHeap, rounds: usize| {
+            for _ in 0..rounds {
+                let mut blocks = (0..12)
+                    .map(|_| heap.allocate(layout(rng.below(2000))).unwrap())
+                    .collect::<Vec<_>>();
+                while !blocks.is_empty() {
+                    let block = blocks.swap_remove(rng.below(blocks.len()));
+                    unsafe { heap.free(block) };
+                }
+            }
+        };
+        churn(&mut heap, 16);
+        let short = heap.stats();
+        assert_eq!(short.in_use, before.in_use);
+        churn(&mut heap, 4096);
+        let full = heap.stats();
+        assert_eq!(full.in_use, before.in_use);
+        assert_eq!(full.allocations, 20 + 12 * (16 + 4096));
+        assert!(full.peak > before.in_use && full.high_water >= full.peak);
+        heap.allocate(layout(1)).unwrap();
+        assert_eq!(heap.stats().in_use, before.in_use + MIN_BLOCK);
+        for block in kept {
+            unsafe { heap.free(block) };
+        }
+        assert_eq!(heap.stats().in_use, MIN_BLOCK);
     }
 }
