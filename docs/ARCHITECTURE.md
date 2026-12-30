@@ -396,6 +396,8 @@ M1 keeps paging and physical-memory policy inside the kernel. The current kernel
 
 ## M2 interrupt and scheduling direction
 
+The [SlateSched proposal](SCHEDULER.md) builds on these mechanisms. It distributes CPU time across application accounts, bounds interactive priority and attributes service work to its caller. The existing round-robin scheduler remains the reference for comparison. [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) tracks the work.
+
 M2 extends the kernel beyond the M1 page-fault-only path with a reusable IDT/exception foundation, a post-`ExitBootServices` timer source, and a minimal preemptive scheduler.
 
 Keep interrupt entry/exit stubs, timer acknowledgement, and context-restore assembly narrowly scoped to the x86-64 architectural boundary. Task state, run-queue policy, and completion bookkeeping should remain ordinary Rust data structures so they can evolve independently of the interrupt ABI details.

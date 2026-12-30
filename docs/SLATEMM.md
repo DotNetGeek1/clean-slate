@@ -165,6 +165,8 @@ A proposed notification carries an epoch, severity, suggested reclaim target and
 
 ### MM5 — readiness for multiple CPUs
 
+[SlateSched SCH6](SCHEDULER.md#8-sch6--multicore-ownership) and [MM5](https://github.com/DotNetGeek1/clean-slate/issues/784) share an enablement gate. Test migration and invalidation together on secondary CPUs before ordinary processes can run in parallel. A queue handoff cannot release a frame or replace an acknowledgement from a CPU that might still cache the mapping.
+
 Before enabling parallel mutation, replace single-CPU assumptions in user copies, current-address-space lookup, shared windows, frame allocation and global tables. Document the protection mechanism for each shared object. Order account locks by identity, then address spaces by identity, then backing objects by key. Prepare frames outside these locks. Revalidate state at commit. Defer callbacks, blocking IPC, cross-core waits and physical freeing until after unlocking.
 
 A user copy needs mapping stability from validation through completion. Use a bounded read-side guard that excludes remap and protection changes, or hold references to validated frames and copy through a stable kernel mapping with equivalent access checks. Resolve faults before entering that window. The guard does not make concurrently edited data coherent. Continue to snapshot and validate the descriptor.

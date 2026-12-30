@@ -199,6 +199,12 @@ Start with [resource accounting and forced-exit tests](RESOURCE-OWNERSHIP.md#fir
 
 This proposal leaves the numbered milestones and current acceptance gates unchanged. Coordinate the multicore work with SlateMM's user-copy and translation invalidation requirements before enabling concurrent page-table mutation.
 
+### Proposed parallel work on SlateSched
+
+[SlateSched](SCHEDULER.md) ([#787](https://github.com/DotNetGeek1/clean-slate/issues/787)) starts with scheduler measurements alongside SlateMM MM0. The first release covers application-level fairness, CPU budgets, responsive input, service accounting and overload recovery. Its [desktop acceptance workload](SCHEDULER.md#integrated-desktop-workload) saves a document under CPU contention and checks both interactive delay and background progress.
+
+Keep the existing milestone gates. Multicore execution shares an enablement gate with SlateMM MM5. Admitted deadlines and tickless idle follow separate tests. See the [delivery sequence](SCHEDULER.md#12-implementation-order-and-rollback).
+
 ## M11 — Can it run Doom? (Linux)
 
 **Goal:** Run a real Linux Doom port/binary through generic Linux compatibility infrastructure.
