@@ -2367,6 +2367,20 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         }
     }
 
+    /// The outcome of `session`'s request `sequence` if that is the session's latest recorded one,
+    /// else `None`: for a caller about to refuse the request before [`Coordinator::admit`]. It
+    /// admits and writes nothing. Refused where a mutation is (read-only, failed closed, or a
+    /// poisoned writer), so `None` always means that the record was looked for.
+    pub fn recorded(
+        &mut self,
+        session: SessionId,
+        sequence: u64,
+    ) -> Result<Option<Outcome>, ObjectError> {
+        self.check_live()?;
+        let outcome = self.read_outcome(&session)?;
+        Ok(outcome.filter(|outcome| outcome.sequence == sequence))
+    }
+
     /// One consistent read of the current generation for a client; no commit runs while it
     /// does. Refused once the coordinator failed closed ([`Coordinator::cleanup_error`]:
     /// [`ObjectError::Corrupt`], owner ruling 2026-12-08: nothing of the volume is served to
