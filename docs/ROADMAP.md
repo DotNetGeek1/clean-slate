@@ -195,7 +195,7 @@ M11 onwards resume once this acceptance is met. The remaining Linux personality 
 
 ### Proposed parallel work on resource ownership and SlateMM
 
-Start with [resource accounting and forced-exit tests](RESOURCE-OWNERSHIP.md#first-implementation-slices) on the native platform. Follow the [SlateMM delivery sequence](SLATEMM.md#7-delivery-sequence) for bounded buffer access, scalable mapping metadata and recovery under pressure. The first integrated demonstration saves a document while another application exhausts its budget and exits with outstanding work.
+[SlateMM epic #767](https://github.com/DotNetGeek1/clean-slate/issues/767) starts with #769, measuring ownership, reclaimable memory and mapping costs. [Milestone #22](https://github.com/DotNetGeek1/clean-slate/milestone/22) tracks delivery. Follow the [direct dependencies](SLATEMM.md#7-delivery-sequence). Frame tracking, the sixth address space and buffer safety can proceed independently after their own prerequisites. [#789](https://github.com/DotNetGeek1/clean-slate/issues/789) provides the shared application account to MM2 and SlateSched SCH1.
 
 This proposal leaves the numbered milestones and current acceptance gates unchanged. Coordinate the multicore work with SlateMM's user-copy and translation invalidation requirements before enabling concurrent page-table mutation.
 
