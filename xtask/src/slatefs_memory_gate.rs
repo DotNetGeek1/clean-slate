@@ -45,9 +45,9 @@ use crate::{
 
 const USAGE: &str = "usage: cargo xtask slatefs-memory-gate --run shipped|real-programs|labelled";
 
-/// Longer than a run takes: a guest that hangs ends here. MEASURED on a loaded developer PC: 20
-/// minutes for the shipped program's full run; the labelled one, whose heap counts every allocation
-/// by its owner, needs several times that.
+/// Longer than a run takes: a guest that hangs ends here. MEASURED on a loaded developer PC: 14 to 20
+/// minutes for the shipped program's full run, 95 for the labelled one, which makes four times the
+/// allocations.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 
 /// Nothing the feeder does changes the folder for good, so every listing has the disk's names.
@@ -91,9 +91,9 @@ impl Kind {
 
 /// The high-water mark a full run of each kind measured in a guest, and how far below it a later one
 /// may stay. `None`: never measured, and the run cannot pass. The mark follows from the allocations
-/// alone, which the script fixes: both churns of the shipped program gave the same one. Real
-/// programs take turns as they come, and two runs were 8,352 bytes apart, of which this is the lower.
-/// [`TOLERANCE`] is for that and for another compiler's or program's small differences.
+/// alone, which the script fixes: every full run of a build gave the same one. Real programs take
+/// turns as they come, and five runs lay within 12 KiB. [`TOLERANCE`] is for that and for another
+/// compiler's or program's small differences.
 const fn measured(kind: Kind) -> Option<(u64, u64)> {
     match kind {
         Kind::Shipped => Some((5_033_232, TOLERANCE)),
