@@ -56,12 +56,14 @@ pub(crate) enum LaneDisk {
 /// A disk's bytes and the IDs of what was put on it, before any damage.
 pub(crate) struct ProbeImage {
     pub bytes: Vec<u8>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests only"))]
     pub made: ProbeDisk,
 }
 
 /// The memory gate's disk.
 pub(crate) struct MemoryImage {
     pub bytes: Vec<u8>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "read by the tests only"))]
     pub loaded: LoadedDisk,
     /// The names in the probe's folder: the loaded files and one of each session of the earlier
     /// boots. A full listing of the folder returns this many.
@@ -208,12 +210,17 @@ pub(crate) struct ScrubFigures {
 }
 
 /// The host's scrub of a disk after a boot. Mounts it read-only on a device that refuses writes, and
-/// fails on a page leaked or claimed twice, on counters that disagree with the pages found, and on
-/// any namespace, outcome or orphan record that is wrong.
+/// fails on a selector copy that is lost, on a page leaked or claimed twice, on counters that
+/// disagree with the pages found, and on any namespace, outcome or orphan record that is wrong.
 pub(crate) fn scrub(bytes: Vec<u8>) -> Result<ScrubFigures, String> {
     let options = MountOptions { read_only: true };
     let mut volume = Volume::mount(Ram::new(bytes, true)?, options)
         .map_err(|refused| format!("scrub: the volume does not mount: {:?}", refused.error))?;
+    // A mount goes on with one copy of a selector, and a boot that ends cleanly leaves both.
+    let mount = volume.mount_report();
+    if !mount.is_fully_redundant() {
+        return Err(format!("scrub: a selector copy is lost: {mount:?}"));
+    }
     let space = volume.allocator().counters();
     let report = volume.scrub().map_err(engine)?;
     if !report.is_clean() {
@@ -248,6 +255,7 @@ pub(crate) fn scrub(bytes: Vec<u8>) -> Result<ScrubFigures, String> {
 /// The page of a sound volume that holds the alias record of the fixed ID `fixed`: what Q8c's block
 /// hook must damage. A commit writes the security tree's leaf to a new page, so the hook has to
 /// know the page by its content: it holds [`alias_forward_key`] of `fixed`.
+#[cfg_attr(not(test), expect(dead_code, reason = "read by the tests only"))]
 pub(crate) fn alias_page(bytes: Vec<u8>, fixed: u64) -> Result<u64, String> {
     let options = MountOptions { read_only: true };
     let mut volume = Volume::mount(Ram::new(bytes, true)?, options)
@@ -640,6 +648,21 @@ mod tests {
         assert!(scrub(bytes).is_err());
         assert!(scrub(LaneDisk::NewestSelectorLost.image().unwrap()).is_err());
         assert!(scrub(vec![0; DISK_BYTES]).is_err());
+    }
+
+    /// The volume still mounts without either copy of either slot.
+    #[test]
+    fn the_scrub_fails_on_one_lost_selector_copy() {
+        let clean = clean().unwrap().bytes;
+        for (slot, copy) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let mut bytes = clean.clone();
+            bytes[selector_range(slot, copy).unwrap()].fill(0);
+            assert_eq!(seen(&bytes).0, DiskKind::SlateFs);
+            let service = Service::start(Watched::new(bytes.clone()), None, AliasScopes);
+            assert!(service.is_open(), "slot {slot} copy {copy}");
+            let refused = scrub(bytes).unwrap_err();
+            assert!(refused.contains("a selector copy is lost"), "{refused}");
+        }
     }
 
     /// The gate's disk: the folder lists as many names as the image says, after two boots.

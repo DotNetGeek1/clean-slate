@@ -870,51 +870,31 @@ impl<S: Syscalls> Lane<'_, S> {
         let folder = self
             .create(client, root, SLATE_RESTART_FOLDER, FOLDER)?
             .target;
+        // The boot's first instance serves until a hold is reached. The first one reached on the way
+        // down is after a create's last block write, so the resumed instance must know a request
+        // that the first one made durable by the tag they both give it.
+        let mut created = 0;
+        let mut first = SLATE_HOLD_NOT_REACHED;
+        for at in (1..=SLATE_FIRST_HOLD).rev() {
+            created += 1;
+            first = self.held_create(client, second, handle, root, folder, (created, at))?;
+            if first != SLATE_HOLD_NOT_REACHED {
+                break;
+            }
+        }
+        if first != SLATE_HOLD_DURABLE {
+            self.enter(SlateStep::BothOutcomes);
+            return Err(self.wrong(4));
+        }
         let (mut durable, mut redone) = (0, 0);
-        for round in 1..=SLATE_HOLDS_MAX {
-            let mut name = [0; 16];
-            let name = slate_numbered(SLATE_HELD_PREFIX, round, &mut name);
-            self.quiet()?;
-            self.enter(SlateStep::Hold);
-            self.ask(SlateAsk::HoldWrite, round)?;
-            self.enter(SlateStep::HeldCreate);
-            let made = self.create(client, folder, name, FILE)?;
-            self.enter(SlateStep::Hold);
-            let held = self.ask(SlateAsk::HoldResult, 0)?;
-
-            // The identical request again, under the number it had: the folder's create took the
-            // first, and each round's create one. A client without the counter numbers reads and
-            // writes alike, so reads bring it there.
-            self.enter(SlateStep::ResentCreate);
-            let len = second.len();
-            let mut again =
-                StorageV2::new(handle, second, 0, len).map_err(|error| self.failed(error))?;
-            for _ in 0..round {
-                self.done(|sys| again.commit(sys, root).map(Answer::of))?;
-            }
-            // Not through `create`: its record is right, and its generation must be the first's.
-            let resent = self.record((name, FILE, 0), |sys, take| {
-                again.create_file(sys, folder, name, ANY).map(take)
-            })?;
-            if resent != made {
-                return Err(self.wrong(resent.generation));
-            }
-            self.enter(SlateStep::FoundOnce);
-            let count = self.list(client, folder, V2_LIST_MAX_RESULTS, |at, record| {
-                let mut wanted = [0; 16];
-                record.name == slate_numbered(SLATE_HELD_PREFIX, at + 1, &mut wanted)
-                    && (record.id == made.target.id) == (at + 1 == round)
-            })?;
-            if count != round {
-                return Err(self.wrong(count));
-            }
-
-            match held {
+        for at in 1..=SLATE_HOLDS_MAX {
+            created += 1;
+            match self.held_create(client, second, handle, root, folder, (created, at))? {
                 SLATE_HOLD_DURABLE => durable += 1,
                 SLATE_HOLD_REDONE => redone += 1,
                 SLATE_HOLD_NOT_REACHED => {
-                    self.figure(SlateFigure::Restarts, durable + redone);
-                    self.figure(SlateFigure::DurableAtRestart, durable);
+                    self.figure(SlateFigure::Restarts, 1 + durable + redone);
+                    self.figure(SlateFigure::DurableAtRestart, 1 + durable);
                     self.enter(SlateStep::BothOutcomes);
                     return match (durable, redone) {
                         (0, _) => Err(self.wrong(1)),
@@ -927,6 +907,59 @@ impl<S: Syscalls> Lane<'_, S> {
         }
         self.enter(SlateStep::BothOutcomes);
         Err(self.wrong(3))
+    }
+
+    /// Makes file `number` with the service held after block write `at` of its create, and sends the
+    /// create again: what became of the hold.
+    fn held_create(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        second: &mut SharedBuffer,
+        handle: u64,
+        root: V2Target,
+        folder: V2Target,
+        (number, at): (u64, u64),
+    ) -> Checked<u64> {
+        let mut name = [0; 16];
+        let name = slate_numbered(SLATE_HELD_PREFIX, number, &mut name);
+        self.quiet()?;
+        self.enter(SlateStep::Hold);
+        self.ask(SlateAsk::HoldWrite, at)?;
+        self.enter(SlateStep::HeldCreate);
+        let made = self.create(client, folder, name, FILE)?;
+        self.enter(SlateStep::Hold);
+        let held = self.ask(SlateAsk::HoldResult, 0)?;
+
+        // The identical request again, under the number it had: the folder's create took the
+        // first, and each of these one. A client without the counter numbers reads and writes
+        // alike, so reads bring it there.
+        self.enter(SlateStep::ResentCreate);
+        let len = second.len();
+        let mut again =
+            StorageV2::new(handle, second, 0, len).map_err(|error| self.failed(error))?;
+        for _ in 0..number {
+            self.done(|sys| again.commit(sys, root).map(Answer::of))?;
+        }
+        // Not through `create`: its record is right, and its generation must be the first's. No
+        // change came between the two, so the recorded generation is also the volume's here. That
+        // the recorded one is answered is shown on the host:
+        // `r544_1_distinct_kernel_session_numbers_are_distinct_sessions` (store/tests).
+        let resent = self.record((name, FILE, 0), |sys, take| {
+            again.create_file(sys, folder, name, ANY).map(take)
+        })?;
+        if resent != made {
+            return Err(self.wrong(resent.generation));
+        }
+        self.enter(SlateStep::FoundOnce);
+        let count = self.list(client, folder, V2_LIST_MAX_RESULTS, |at, record| {
+            let mut wanted = [0; 16];
+            record.name == slate_numbered(SLATE_HELD_PREFIX, at + 1, &mut wanted)
+                && (record.id == made.target.id) == (at + 1 == number)
+        })?;
+        if count != number {
+            return Err(self.wrong(count));
+        }
+        Ok(held)
     }
 
     fn changed_disk(&mut self, client: &mut StorageV2<'_>, root: V2Target) -> Checked {
@@ -1090,7 +1123,7 @@ impl<S: Syscalls> Lane<'_, S> {
             failed += 1;
             let average = (self.now()? - start) / failed;
             self.enter(SlateStep::ReportsDropped);
-            if self.ask(SlateAsk::ReportsDropped, 0)? != 0 {
+            if self.ask(SlateAsk::ReportsDropped, 0)? >= SLATE_REPORTS_DROPPED {
                 self.figure(SlateFigure::FailureMicros, average / 1_000);
                 break;
             }

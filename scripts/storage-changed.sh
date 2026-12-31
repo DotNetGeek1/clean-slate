@@ -2,9 +2,12 @@
 # Says whether a pull request or a push changes anything the storage memory runs depend on
 # (.github/workflows/storage-memory.yml, #550, #719).
 #
-#   storage-changed.sh pull_request BASE HEAD   HEAD against its merge base with BASE
+#   storage-changed.sh pull_request MAIN HEAD   HEAD against its merge base with MAIN
 #   storage-changed.sh push BEFORE AFTER        the two commits against each other
 #   storage-changed.sh ANYTHING-ELSE            always changed (a manual run)
+#
+# MAIN is main's commit whatever the pull request's own base is: one stacked on a storage branch
+# brings that branch's changes to main too, and is not looked at again when its base changes.
 #
 # Prints one line, `changed=true` or `changed=false`, for $GITHUB_OUTPUT; the reason goes to stderr.
 # Everything counts as storage except the short list below, so a new crate or file counts until

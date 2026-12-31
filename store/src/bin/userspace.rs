@@ -358,13 +358,7 @@ impl ServiceKernel for SyscallKernel {
 
     fn heap_figures(&self) -> HeapFigures {
         // SAFETY: one thread, and nothing allocates while the figures are copied.
-        let stats = unsafe { (*ALLOCATOR.0.get()).stats() };
-        HeapFigures {
-            allocations: stats.allocations,
-            in_use: stats.live_bytes as u64,
-            peak: stats.peak_block_bytes as u64,
-            high_water: stats.high_water as u64,
-        }
+        unsafe { (*ALLOCATOR.0.get()).stats() }.into()
     }
 }
 

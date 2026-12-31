@@ -713,7 +713,7 @@ fn answer(ask: SlateAsk, argument: u64) -> u64 {
             });
             0
         }
-        SlateAsk::ReportsDropped => u64::from(lane.reports.dropped > 0),
+        SlateAsk::ReportsDropped => lane.reports.dropped,
         SlateAsk::LimitHeld => {
             let (reports, failed) = (lane.reports, lane.counts.failed_writes);
             kernel_log_fmt(format_args!(
@@ -1305,6 +1305,9 @@ mod tests {
         assert!(!send(&[Some(0), None, None, Some(1)]).add_up(4), "one lost");
         assert!(!send(&[Some(0), None, Some(1), None]).add_up(4));
         assert!(!send(&[Some(0), Some(0)]).add_up(2), "none dropped");
+        // A token came back between the drops.
+        assert!(send(&[Some(0), None, Some(1), None, Some(1)]).add_up(5));
+        assert_eq!(answer(SlateAsk::ReportsDropped, 0), 2);
     }
 
     #[test]

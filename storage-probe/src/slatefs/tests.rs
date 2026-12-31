@@ -51,7 +51,11 @@ enum Wrong {
     /// A held create is durable at every restart, at none, or never finishes first.
     AlwaysDurable,
     NeverDurable,
+    /// Only the first held create is durable at its restart.
+    DurableOnce,
     NeverFinishes,
+    /// A create that the boot's first instance made durable is refused as used by the next one.
+    FirstRecordUnknown,
     /// A disk that is not the volume any more, or a refused or damaged one, is served.
     Served,
     /// A closed volume answers `NotFound`.
@@ -67,7 +71,8 @@ enum Wrong {
     /// Report tokens never come back, or are never used up.
     NoRefill,
     NothingDropped,
-    /// A failed write takes 1.5 s.
+    /// A failed write takes 0.7 s, or 1.5 s.
+    SlowerFaults,
     SlowFaults,
     /// A failed block write is not noticed.
     FaultUnseen,
@@ -107,13 +112,13 @@ struct World {
     window: (u64, u64),
     hold: Option<u64>,
     held: u64,
+    restarts: u64,
     damaged: bool,
     fail_next: bool,
     reopens: u64,
     tokens: u64,
     refilled_at: u64,
     dropped: u64,
-    dropping: bool,
     last_printed: bool,
     calls: Vec<SlateCall>,
 }
@@ -153,13 +158,13 @@ impl World {
             window: (0, 0),
             hold: None,
             held: 0,
+            restarts: 0,
             damaged: false,
             fail_next: false,
             reopens: 0,
             tokens: 16,
             refilled_at: 0,
             dropped: 0,
-            dropping: false,
             last_printed: false,
             calls: Vec::new(),
         }
@@ -204,9 +209,10 @@ impl World {
             }
         } else if !reads && core::mem::take(&mut self.fail_next) && !self.is(Wrong::FaultUnseen) {
             self.reopens += 1;
-            self.now += match self.is(Wrong::SlowFaults) {
-                true => 1_500_000_000,
-                false => 20_000_000,
+            self.now += match self.wrong {
+                Some(Wrong::SlowFaults) => 1_500_000_000,
+                Some(Wrong::SlowerFaults) => 700_000_000,
+                _ => 20_000_000,
             };
             self.reopened_report();
             refused(V2Status::UnknownOutcome, &[])
@@ -221,6 +227,13 @@ impl World {
                         self.commit();
                     }
                     match ran {
+                        Ok(_)
+                            if self.is(Wrong::FirstRecordUnknown)
+                                && self.restarts == 1
+                                && self.held == SLATE_HOLD_DURABLE =>
+                        {
+                            refused(V2Status::SequenceUsed, &header.sequence.to_le_bytes())
+                        }
                         Ok(output) => (V2Status::Ok, self.generation, output),
                         Err(status) => (status, self.generation, Vec::new()),
                     }
@@ -248,11 +261,13 @@ impl World {
         if let Some(at) = self.hold {
             if at <= COMMIT_WRITES || self.is(Wrong::NeverFinishes) {
                 let durable = (at >= DURABLE_FROM || self.is(Wrong::AlwaysDurable))
-                    && !self.is(Wrong::NeverDurable);
+                    && !self.is(Wrong::NeverDurable)
+                    && !(self.is(Wrong::DurableOnce) && self.restarts > 0);
                 self.held = match durable {
                     true => SLATE_HOLD_DURABLE,
                     false => SLATE_HOLD_REDONE,
                 };
+                self.restarts += 1;
             }
         }
         // The damaged record's page is read again after a commit wrote it.
@@ -479,7 +494,6 @@ impl World {
             }
         } else {
             self.dropped += 1;
-            self.dropping = true;
         }
     }
 
@@ -535,7 +549,7 @@ impl World {
                 self.fail_next = true;
                 0
             }
-            SlateAsk::ReportsDropped => u64::from(self.dropping),
+            SlateAsk::ReportsDropped => self.dropped,
             SlateAsk::LimitHeld => match self.reopens == argument && self.last_printed {
                 true => 0,
                 false => STATUS_EIO,
@@ -837,11 +851,21 @@ fn scope_fails_if_its_own_root_was_not_among_the_ids() {
 fn restart_passes_with_both_outcomes_and_finds_each_file_once() {
     fresh(None);
     assert_eq!(verdict(SlateRole::Restart), Ok(()));
-    assert_eq!(figure(SlateFigure::Restarts), Some(COMMIT_WRITES));
+    // The first instance's, after the last write, and one after each.
+    assert_eq!(figure(SlateFigure::Restarts), Some(1 + COMMIT_WRITES));
     assert_eq!(
         figure(SlateFigure::DurableAtRestart),
-        Some(COMMIT_WRITES + 1 - DURABLE_FROM)
+        Some(1 + COMMIT_WRITES + 1 - DURABLE_FROM)
     );
+    let holds: Vec<u64> = world(|world| {
+        let asked = world.calls.iter().filter_map(|call| match call {
+            SlateCall::Ask(SlateAsk::HoldWrite, at) => Some(*at),
+            _ => None,
+        });
+        asked.collect()
+    });
+    let down = (COMMIT_WRITES..=SLATE_FIRST_HOLD).rev();
+    assert!(holds.into_iter().eq(down.chain(1..=COMMIT_WRITES + 1)));
 }
 
 #[test]
@@ -852,8 +876,13 @@ fn restart_fails_without_the_record_or_one_of_the_outcomes() {
         forgotten,
         answered(SlateStep::ResentCreate, V2Status::Invalid, V2Status::Ok)
     );
+    assert_eq!(
+        fails(SlateRole::Restart, Wrong::FirstRecordUnknown),
+        answered(SlateStep::HeldCreate, V2Status::SequenceUsed, V2Status::Ok)
+    );
     for (wrong, what) in [
-        (Wrong::NeverDurable, 1),
+        (Wrong::NeverDurable, 4),
+        (Wrong::DurableOnce, 1),
         (Wrong::AlwaysDurable, 2),
         (Wrong::NeverFinishes, 3),
     ] {
@@ -983,14 +1012,23 @@ fn v1_fails_on_any_answer_but_eio_and_on_any_change() {
 fn faults_pass_when_the_limit_drops_and_then_prints_again() {
     fresh(None);
     assert_eq!(verdict(SlateRole::Faults), Ok(()));
-    // 16 tokens, one failure of 20 ms each, and the last.
+    // 16 tokens, one failure of 20 ms each, two dropped, and the last.
     let failed = figure(SlateFigure::FailedWrites).unwrap();
-    assert_eq!(failed, 18);
+    assert_eq!(failed, 19);
     world(|world| {
         assert_eq!(world.reopens, failed);
-        assert_eq!(world.dropped, 1);
+        assert_eq!(world.dropped, 2);
     });
     assert!((20_000..30_000).contains(&figure(SlateFigure::FailureMicros).unwrap()));
+}
+
+/// At 0.7 s a failure no two drops come in a row, and correct code still passes.
+#[test]
+fn faults_pass_on_a_slow_machine() {
+    fresh(Wrong::SlowerFaults);
+    assert_eq!(verdict(SlateRole::Faults), Ok(()));
+    assert_eq!(world(|world| world.dropped), SLATE_REPORTS_DROPPED);
+    assert!(figure(SlateFigure::FailureMicros).unwrap() > 700_000);
 }
 
 #[test]

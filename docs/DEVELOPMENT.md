@@ -1362,22 +1362,22 @@ The store builds at `opt-level = "s"` (root `Cargo.toml`); its extent crypto is 
 
 ### SlateFS service lane and memory gate (#550, #719)
 
-Both boot the storage service on a SlateFS disk that the host makes, with test kernels of their own (`slatefs-service-self-test` and the two memory features that imply it). Neither uses the network or a display.
+Both boot the storage service on a SlateFS disk that the host makes, with test kernels of their own (`slatefs-service-self-test` and the two memory features that imply it) and without a network. The one exception is the lane's Q12, below. Neither command uses a display.
 
-**`cargo xtask test-slatefs-service`** (`xtask/src/slatefs_service_lane.rs`) checks what the shipped storage program does. One release kernel is built and booted once or more for each case, on a fresh 64 MiB disk unless the case is a reboot. The storage probe plays the client in the roles the case names. The host then scrubs the disk, or compares its hash where nothing may have been written.
+**`cargo xtask test-slatefs-service`** (`xtask/src/slatefs_service_lane.rs`) checks what the shipped storage program does. There are 13 boots, each on a fresh 64 MiB disk unless the case is a reboot. Twelve share one release test kernel and use no network; Q1, Q2 and Q11 are one of them. Q12 builds and boots the default debug image, with the network fixture peer on a local port of the host. The storage probe plays the client in the roles the case names. The host then scrubs the disk, or compares its hash where nothing may have been written.
 
 | Cases | What they show |
 |---|---|
 | Q1, Q11 | every v2 operation; v1 requests are refused and change nothing |
-| Q2 | nothing outside the program's folder can be reached or told apart |
-| Q4, Q4b | a service restarted after each block write of a create; one restarted on a disk that changed under it |
+| Q2 | nothing of another dataset, and no other fixed ID, can be reached or told apart. The program's folder is the root of its dataset on this disk, so objects of the same dataset outside the folder are checked on the host only (`store/tests/slatefs_service_aliases.rs`) |
+| Q4, Q4b | a service restarted after each block write of a create, and the boot's first instance after the last one, so that the next instance has to recognise a request the first made durable; one restarted on a disk that changed under it |
 | Q5 | a reboot: the next boot epoch, and the same names and bytes |
 | Q8a, Q8b, Q8c | disks that are not recognised, refused, or damaged while they are served |
 | Q10 | clean-up after a program, with block writes that fail, on the service's own timer |
 | Q12 | the ordinary system image on a disk the service refuses |
 | Q13 | the limit on the service's reports |
 
-It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number.
+It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number. The shard uploads the transcripts, without the disk, as `slatefs-service-<shard>`.
 
 **`cargo xtask slatefs-memory-gate --run shipped|real-programs|labelled`** checks that the service stays within its 8 MiB heap and leaks nothing, at full length. It is no `test-*` command and in no suite: on a developer PC `real-programs` takes about a minute, `shipped` 20 to 25 and `labelled` about 95 once built, so start it in the background.
 
@@ -1394,7 +1394,7 @@ The rules are in `xtask/src/slatefs_gate_rules.rs`: at least 1 MiB of the heap n
 - **`no verdict, the transcript is incomplete`:** QEMU ended or its time ran out before the kernel's last line. Look at the end of the transcript: a fault, a hang (the last `[SLATE]` or `[GATE]` line says where), or a QEMU that died (see "Known Windows host problems"). It says nothing about the rules. The same case without a verdict twice is a finding, not bad luck.
 - **`rule failed`:** the text names the rule and the line that broke it. A guest that sees a fault itself says so on a line that begins `[SLATE] FAIL` or `[GATE] FAIL`. Do not run it again until it passes: keep the transcript and find the cause. When memory in use has moved, find who owns the bytes.
 
-**In CI** the memory gate is `.github/workflows/storage-memory.yml`, one job for each run. The job `storage-changes` asks `scripts/storage-changed.sh` whether the change counts as storage. Everything does, except the files on the short list in that script, and a comparison that cannot be made counts too. The job `storage-memory` gives the verdict (`scripts/storage-memory-result.sh`): it passes if nothing counted, or if all three runs succeeded. Transcripts and figures are uploaded after every run, passed or failed, as `storage-memory-<run>-attempt-<n>`. "Re-run failed jobs" repeats only the run that failed. To start all three by hand, use "Run workflow" on the Actions page.
+**In CI** the memory gate is `.github/workflows/storage-memory.yml`, one job for each run. The job `storage-changes` asks `scripts/storage-changed.sh` whether the change counts as storage. A pull request is compared with main whatever its base is: one stacked on a storage branch would bring that branch's changes too, and giving it main as its base starts no new run. Everything does, except the files on the short list in that script, and a comparison that cannot be made counts too. The job `storage-memory` gives the verdict (`scripts/storage-memory-result.sh`): it passes if nothing counted, or if all three runs succeeded. Transcripts and figures are uploaded after every run, passed or failed, as `storage-memory-<run>-attempt-<n>`. "Re-run failed jobs" repeats only the run that failed. To start all three by hand, use "Run workflow" on the Actions page.
 
 `storage-memory` is the check to require on main; the jobs of `pr.yml` are not, because a pull request that changes only documentation never starts that workflow and would wait for them for ever.
 

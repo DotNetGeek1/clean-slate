@@ -48,9 +48,7 @@ mod slatefs_deps;
 mod slatefs_memory_gate;
 // #550: no test code of the two below in a shipped image.
 mod slatefs_test_code;
-// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate. Some disks
-// wait for the lane's other cases.
-#[cfg_attr(not(test), expect(dead_code))]
+// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate.
 mod slatefs_disks;
 mod slatefs_gate_rules;
 // #550: test-slatefs-service, the storage service on a SlateFS disk in real guests.

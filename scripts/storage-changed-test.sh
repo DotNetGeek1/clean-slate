@@ -118,6 +118,18 @@ expect "main moved in storage" false pull_request "$main" "$head"
 # A push that takes a storage commit back changes storage.
 expect "main set back" true push "$main" "$base"
 
+# A pull request with only documentation, stacked on a storage branch and given main as its base
+# before that branch has landed: against main the storage change counts, against its first base it
+# does not, so the workflow must never ask with that one.
+git checkout -q --detach "$base"
+put store/src/stacked.rs
+stack=$(commit "the storage branch")
+put docs/on-top.txt
+top=$(commit "docs on the storage branch")
+expect "a stacked pull request against main" true pull_request "$base" "$top"
+grep -qF 'store/src/stacked.rs' "$work/err" || fail "the storage branch's file was not named"
+expect "a stacked pull request against its first base" false pull_request "$stack" "$top"
+
 # A comparison that cannot be made.
 missing=1111111111111111111111111111111111111111
 expect "an unknown base" true pull_request "$missing" "$head"

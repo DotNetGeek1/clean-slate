@@ -41,13 +41,21 @@ jobs:
           # The merge base can be any number of commits back.
           fetch-depth: 0
 
-      - name: Compare with the merge base, or with main before the push
+      # A pull request is compared with main whatever its base is. The check is for main, and GitHub
+      # starts no new run when a stacked pull request is given main as its base.
+      - name: Compare with the merge base with main, or with main before the push
         id: compare
         env:
           EVENT: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          BEFORE: ${{ github.event.before }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-        run: bash scripts/storage-changed.sh "$EVENT" "$BASE_SHA" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
+        run: |
+          base=$BEFORE
+          if [ "$EVENT" = pull_request ]; then
+            # None found leaves it empty, which counts as changed.
+            base=$(git rev-parse --verify -q origin/main || true)
+          fi
+          bash scripts/storage-changed.sh "$EVENT" "$base" "$HEAD_SHA" >> "$GITHUB_OUTPUT"
 
   # Each run is a job of its own, so "Re-run failed jobs" repeats only the one that failed.
   storage-memory-run:
