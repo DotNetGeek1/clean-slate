@@ -93,6 +93,8 @@ fn build_embedded_userspace() -> Result<(), XtaskError> {
         "clean-slate-storage-probe",
         "clean-slate-storage-probe-userspace",
     )?;
+    // #719: the memory gate's labelled kernel.
+    crate::slatefs_memory_gate::build_labelled_storage()?;
     build_native_userspace_bin("clean-slate-net-probe", "clean-slate-net-probe-userspace")?;
     build_native_userspace_bin("clean-slate-programs", "clean-slate-spawn-probe-userspace")
 }

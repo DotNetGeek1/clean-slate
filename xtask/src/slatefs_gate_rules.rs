@@ -46,9 +46,12 @@ pub(crate) const MOST_STACK: u64 = 48 * 1024;
 /// cache's index moves by itself, by 8 KiB at most in what was measured (P7b). One smallest block
 /// leaked by each further session is 122,880 bytes.
 const SHIPPED_ALLOWANCE: u64 = 32 * 1024;
-/// The fewest ended sessions whose records wait at every measured moment of M2. To be raised to
-/// just below the first guest measurement, and never lowered.
-const WAITING_FLOOR: u64 = 256;
+/// The fewest ended sessions whose records wait at every measured moment of M2. The design asks for
+/// 256. MEASURED in the first full guest runs of both builds: 383 of the 959 that ended before the
+/// folder is listed. The count falls by 64, a retirement step, so one step more in between fails.
+/// Never to be lowered.
+const WAITING_FLOOR: u64 = 352;
+const _: () = assert!(WAITING_FLOOR >= 256);
 /// The fewest sessions of real programs.
 const PROGRAM_SESSIONS: u64 = 60;
 /// More groups than the search for the largest one can take: it halves a range of 448.
@@ -1632,8 +1635,8 @@ mod tests {
             (
                 "at=m2 before=request number=7",
                 "waiting=830",
-                "waiting=255",
-                "fewer than 256",
+                "waiting=351",
+                "fewer than 352",
             ),
             (
                 "progress sessions=2048",
@@ -1683,7 +1686,7 @@ mod tests {
             assert_each(verdict, &lines, faults);
             let floor = "at=m2 before=request number=7";
             assert_eq!(
-                verdict(&planted(&lines, floor, "waiting=830", "waiting=256")),
+                verdict(&planted(&lines, floor, "waiting=830", "waiting=352")),
                 Ok(())
             );
         }
@@ -1820,8 +1823,8 @@ mod tests {
                 (
                     "before=group number=3",
                     "waiting=830",
-                    "waiting=255",
-                    "fewer than 256",
+                    "waiting=351",
+                    "fewer than 352",
                 ),
                 (
                     "[GATE] groups",

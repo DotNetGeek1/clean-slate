@@ -45,7 +45,7 @@ const FEATURE: &str = "slatefs-service-self-test";
 /// Longer than a role waits for anything it asked, so a role's own failure is seen.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 /// QEMU's status when the kernel ends a boot that passed: `QEMU_EXIT_SUCCESS << 1 | 1`.
-const PASSED_STATUS: i32 = 0x10 << 1 | 1;
+pub(crate) const PASSED_STATUS: i32 = 0x10 << 1 | 1;
 
 const EPOCH_LINE: &str = "[CAP ] storage boot epoch reported ";
 const SERVING_TEXT: &str = "SlateFS volume serving, ";
@@ -204,7 +204,7 @@ fn boot(case: &Case, disk: &Path) -> Result<Guest, XtaskError> {
     })
 }
 
-fn run_to_its_end(
+pub(crate) fn run_to_its_end(
     command: &mut Command,
     timeout: Duration,
 ) -> Result<(String, Option<ExitStatus>), XtaskError> {
