@@ -39,6 +39,8 @@ use clean_slate_store::home_migration::start;
 use clean_slate_store::service::{
     answer_v2, flush_on_stop, is_v2_frame, serve_recorded, StopFlush,
 };
+use clean_slate_store::slatefs_loop::{self, choose_engine, Engine, ServiceKernel};
+use clean_slate_store::slatefs_service::HeapFigures;
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
 use core::ptr;
@@ -189,7 +191,27 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     if role_handle == 0 {
         return Err(0);
     }
-    let (store, opened) = open_store(bootstrap)?;
+    let handed_over = bootstrap.boot_epoch();
+    let engine = choose_engine(SyscallBlockDevice::attach(bootstrap)?, handed_over);
+    let opened = match engine {
+        Ok(Engine::SlateFs(device)) => {
+            slatefs_loop::run(device, handed_over, role_handle, &mut SyscallKernel)?;
+            return Ok(STORAGE_SERVICE_RESULT_OK);
+        }
+        Ok(Engine::V4(store, opened)) => Ok((store, opened)),
+        Err(error) => Err(error),
+    };
+    let (store, opened) = record_opened(bootstrap, opened)?;
+    serve_v4(bootstrap, role_handle, store, opened)
+}
+
+/// The object service on the v4 store.
+fn serve_v4(
+    bootstrap: &mut StorageServiceBootstrap,
+    role_handle: u64,
+    store: ObjectStore<SyscallBlockDevice>,
+    opened: Opened,
+) -> Result<u64, u64> {
     let formatted = opened == Opened::Formatted;
     bootstrap.mounted_generation = store.committed_generation();
     // #509: a store from before folders has home and Documents as name tables; they move
@@ -237,7 +259,8 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
         }
         let request = ObjectServiceRequest::decode(&request_buf).map_err(|_| 0u64)?;
         // #537: a v2 request is answered `Unsupported` from its frame alone, before any v1
-        // rule, the store or the ledger sees it; its staged input is never read. #550 serves it.
+        // rule, the store or the ledger sees it; its staged input is never read. Only a SlateFS
+        // disk serves it (#550).
         if is_v2_frame(&request) {
             let completion = answer_v2(&request);
             object_service_complete_or_abandon(
@@ -286,6 +309,56 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
         );
         let payload = read.as_deref().unwrap_or(&[]);
         object_service_complete_or_abandon(role_handle, request.request_id, status, payload)?;
+    }
+}
+
+/// The kernel for the SlateFS service loop.
+struct SyscallKernel;
+
+impl ServiceKernel for SyscallKernel {
+    fn call(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        raw_syscall(nr, args)
+    }
+
+    fn service_next(&mut self, role: u64, r9: u64, frame: &mut [u8], staging: &mut [u8]) -> u64 {
+        // The kernel writes this much at `frame`, whose length it is not told.
+        assert!(frame.len() >= OBJECT_SERVICE_REQUEST_BYTES);
+        raw_syscall(
+            SYSCALL_NR_CAP_OBJECT,
+            [
+                OBJECT_SUBOP_SERVICE_NEXT,
+                role,
+                frame.as_mut_ptr() as u64,
+                staging.as_mut_ptr() as u64,
+                staging.len() as u64,
+                r9,
+            ],
+        )
+    }
+
+    fn service_complete(&mut self, role: u64, request: u64, status: u64, output: &[u8]) -> u64 {
+        raw_syscall(
+            SYSCALL_NR_CAP_OBJECT,
+            [
+                OBJECT_SUBOP_SERVICE_COMPLETE,
+                role,
+                request,
+                status,
+                output.as_ptr() as u64,
+                output.len() as u64,
+            ],
+        )
+    }
+
+    fn heap_figures(&self) -> HeapFigures {
+        // SAFETY: one thread, and nothing allocates while the figures are copied.
+        let stats = unsafe { (*ALLOCATOR.0.get()).stats() };
+        HeapFigures {
+            allocations: stats.allocations,
+            in_use: stats.live_bytes as u64,
+            peak: stats.peak_block_bytes as u64,
+            high_water: stats.high_water as u64,
+        }
     }
 }
 
@@ -724,12 +797,21 @@ fn record_churn_checks<D: BlockDevice>(
     };
 }
 
-/// Opens the data disk's store. A refused disk is left untouched and its reason recorded in
-/// the bootstrap page, which the kernel reports when the service exits.
+/// Opens the data disk's store for a fixture mode, formatting a blank disk.
 fn open_store(
     bootstrap: &mut StorageServiceBootstrap,
 ) -> Result<(ObjectStore<SyscallBlockDevice>, Opened), u64> {
-    match ObjectStore::open(SyscallBlockDevice::attach(bootstrap)?) {
+    let opened = ObjectStore::open(SyscallBlockDevice::attach(bootstrap)?);
+    record_opened(bootstrap, opened)
+}
+
+/// Records how the data disk's store opened. A refused disk is left untouched and its reason
+/// recorded in the bootstrap page, which the kernel reports when the service exits.
+fn record_opened(
+    bootstrap: &mut StorageServiceBootstrap,
+    opened: Result<(ObjectStore<SyscallBlockDevice>, Opened), OpenError>,
+) -> Result<(ObjectStore<SyscallBlockDevice>, Opened), u64> {
+    match opened {
         Ok((store, opened)) => {
             if opened == Opened::Formatted {
                 bootstrap.formatted = 1;

@@ -1,10 +1,9 @@
 //! The storage service on a SlateFS volume, slice 1 of FS3 (#550): `docs/SLATEFS-CORE.md`
 //! section 7 and the #550 slice 1 entry of its amendment log.
 //!
-//! Everything here runs on the host and is tested against the real engine; nothing here is
-//! linked into the storage service binary. The module exists only with the store's
-//! `slatefs-service` feature, which the binary does not turn on, so the shipped image is
-//! unchanged (slice 4 wires it in, after the size pass of #711). It lives outside the engine
+//! Everything here runs on the host too and is tested against the real engine; the storage
+//! service program runs it through `slatefs_loop`. The module exists only with the store's
+//! `slatefs-service` feature, which the program turns on. It lives outside the engine
 //! (`slatefs/`), so it may use the native ABI's v2 types; the engine is reached only through
 //! its public API.
 //!

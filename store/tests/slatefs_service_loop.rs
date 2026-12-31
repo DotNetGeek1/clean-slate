@@ -1574,3 +1574,31 @@ fn a_stop_leaves_an_unfinished_end_to_the_next_instance() {
     assert_eq!(kernel.acknowledged(), [7]);
     assert_eq!(durable_records(&device), 1, "session 8's");
 }
+
+/// A clean stop ends with the page cache's bytes, after the heap's figures: 0 where no volume is
+/// served.
+#[test]
+fn a_clean_stop_reports_the_page_cache_last() {
+    for (device, serves) in [(probe_disk().0, true), (blank(), false)] {
+        let epoch = (!serves).then_some(1);
+        let mut kernel = Kernel::new(epoch);
+        if serves {
+            kernel.request(7, list(), b"");
+        }
+        kernel.stop = true;
+        run(device, epoch, ROLE, &mut kernel).unwrap();
+        let reports = kernel.reports();
+        let (code, held, second) = reports[reports.len() - 1];
+        assert_eq!((code, second), (StorageReportCode::PageCacheHeld, 0));
+        assert_eq!(held > 0, serves);
+        assert_eq!(
+            reports[reports.len() - 5..reports.len() - 1],
+            [
+                (StorageReportCode::HeapAllocations, 11, 0),
+                (StorageReportCode::HeapInUse, 22, 0),
+                (StorageReportCode::HeapPeak, 33, 0),
+                (StorageReportCode::HeapHighWater, 44, 0),
+            ]
+        );
+    }
+}

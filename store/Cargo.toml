@@ -10,7 +10,8 @@ description = "M5 minimal persistent object store with an explicit versioned on-
 path = "src/lib.rs"
 
 [features]
-userspace = []
+# The storage service program (src/bin/userspace.rs): it serves a v4 or a SlateFS disk (#550).
+userspace = ["slatefs-service"]
 # Test-only key material: `slatefs::crypto::FixtureKeyProvider`, `ExtentKey::from_bytes` and
 # the single-step encrypt and wrap calls (#536). Only the store's own tests turn it on (the
 # dev-dependency on this package below); no production build may.
@@ -20,8 +21,7 @@ test-hooks = []
 # The offline v4-to-SlateFS migration (#548): `slatefs_migrate` and the engine's identity-keeping
 # `ObjectWriter::import_object`. Off in the storage service; the store's own tests turn it on.
 slatefs-migration = ["dep:sha2"]
-# The storage service's SlateFS side, slice 1 of #550 (`slatefs_service`): host-tested and not
-# wired into the service binary, which does not turn it on, so the shipped image is unchanged.
+# The storage service's SlateFS side (#550: `slatefs_service`, `slatefs_loop`).
 slatefs-service = ["dep:clean-slate-names"]
 
 [[bin]]

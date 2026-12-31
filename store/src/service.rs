@@ -683,8 +683,8 @@ pub fn is_v2_frame(request: &ObjectServiceRequest) -> bool {
     request.op == OBJECT_OP_V2_REQUEST || request.flags == OBJECT_REQUEST_V2
 }
 
-/// The storage service's answer to a v2 request (#537) until it is served on SlateFS (#550):
-/// [`V2Status::Unsupported`] for the request's sequence, nothing returned, generation 0. It
+/// The storage service's answer to a v2 request (#537) on a v4 disk (a SlateFS disk serves it,
+/// #550): [`V2Status::Unsupported`] for the request's sequence, nothing returned, generation 0. It
 /// takes the frame alone, not the store or the ledger: a v2 request reads, changes and records
 /// nothing. A header the kernel would never forward (it checked it at submit) is answered
 /// [`V2Status::Invalid`].

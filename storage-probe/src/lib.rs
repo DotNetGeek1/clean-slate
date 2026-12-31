@@ -127,7 +127,7 @@ pub const V2_BUFFER_BYTES: usize = 4096;
 
 /// Checks the v2 storage request path in a boot (#656, #537). Through `folder`, the probe's
 /// folder directory, one `lookup` of `a` from a [`V2_BUFFER_BYTES`] shared buffer must come
-/// back `Unsupported` (what the storage service answers every v2 request until #550), for its
+/// back `Unsupported` (what the storage service answers every v2 request on a v4 disk), for its
 /// own sequence (the client checks the completion answers the request it sent), with no
 /// output: the kernel's submit, slice pin, attestation, input copy at `SERVICE_NEXT` and
 /// checked completion all ran. Then one request through `directory`, a table directory, must
