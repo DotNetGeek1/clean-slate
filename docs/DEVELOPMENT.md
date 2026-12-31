@@ -1379,7 +1379,7 @@ Both boot the storage service on a SlateFS disk that the host makes, with test k
 
 It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number.
 
-**`cargo xtask slatefs-memory-gate --run shipped|real-programs|labelled`** checks that the service stays within its 8 MiB heap and leaks nothing, at full length. It is no `test-*` command and in no suite: one run takes many minutes, so start it in the background.
+**`cargo xtask slatefs-memory-gate --run shipped|real-programs|labelled`** checks that the service stays within its 8 MiB heap and leaks nothing, at full length. It is no `test-*` command and in no suite: on a developer PC `real-programs` takes about a minute, `shipped` 20 to 25 and `labelled` about 95 once built, so start it in the background.
 
 | Run | Storage program | What happens |
 |---|---|---|
@@ -1387,7 +1387,7 @@ It is an entry of both suite scripts, so CI runs it in one of the acceptance sha
 | `labelled` | a build with the store's `memory-gate` feature, in `target/memory-gate` | The same script with 4,096, plus the largest groups of 64 operations. The program reports its memory by owner, so its leak rule is exact to the byte. At the end it leaks one byte, and the same rule must see it |
 | `real-programs` | the shipped one | As many real programs as the kernel admits, in rounds |
 
-The rules are in `xtask/src/slatefs_gate_rules.rs`: at least 1 MiB of the heap never used; memory in use after the long churn within 32 KiB of the short one's (labelled: equal at five readings); a full page cache, full tables and at least 256 sessions waiting for removal at the same moment; every session end acknowledged once; the expected number of names and operations; a stack of at most 48 KiB; a clean scrub. None of them is loosened to make a run pass.
+The rules are in `xtask/src/slatefs_gate_rules.rs`: at least 1 MiB of the heap never used; memory in use after the long churn within 32 KiB of the short one's (labelled: equal at five readings); a full page cache, full tables and at least 352 sessions waiting for removal at the same moment (383 measured; the design asks for 256); a heap that was used as far as when the run was measured, less 64 KiB, so a run that skips work cannot pass; every session end acknowledged once; the expected number of names and operations; a stack of at most 48 KiB; a clean scrub. None of them is loosened to make a run pass.
 
 **Reading a failure.** Both commands keep the serial transcripts, in `target/slatefs-service/` and `target/slatefs-memory-gate/`, and say which kind of failure it is. Both kinds are red and neither is retried.
 

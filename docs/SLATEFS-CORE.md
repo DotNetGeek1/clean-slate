@@ -1956,8 +1956,24 @@ FS3 storage service: SlateFS in the shipped storage program (#550, piece P8, PR 
    `cargo xtask check-slatefs-test-code --image` finds none of the four texts in the kernel `cargo xtask build` makes. The lane and the memory gate look for theirs in their own kernels, so a search that has gone blind fails too. The labelled program is built into a target folder of its own, `target/memory-gate`, because it has the shipped one's file name.
 8. **The lane,** `cargo xtask test-slatefs-service`: the shipped storage program on host-made disks of 64 MiB, and the host scrubs or hashes the disk after each boot. **The memory gate,** `cargo xtask slatefs-memory-gate`: the shipped program under the feeder's script, the labelled one under the same script, and the shipped one with real programs. `docs/DEVELOPMENT.md`, "SlateFS service lane and memory gate", has the cases, the rules and how to read a failure.
 9. **In CI** the lane is part of the acceptance shards. The memory gate has a workflow of its own, whose check `storage-memory` always reports, so that it can be required on main. It starts for every change except those on a short list in `scripts/storage-changed.sh`; tests hold that list against the crates and sources the gate is built from. `network` and `graphics` are not on the list, because the storage service links both.
-10. **What the memory gate cannot see.** A leak on a path its churn does not use, and up to about 50 KiB inside the page cache's index. In the shipped build alone, a leak below 32 KiB over 3,840 sessions; the labelled build is exact there. Its feeder does not go through the kernel's request queue, the pinned client buffers or the 48-session table: only the run with real programs does, for as many as can live at once.
-11. **Not covered here.** Other programs' progress during a large write, clean-up on a full disk, and many programs ending during a write: the cases Q3, Q6 and Q7 (P9). The known limit in item 8 of the PR A entry: a service that restarted, served, and only then found its volume damaged keeps its session ends until a reboot. No shipped client uses v2, and no app has run on a SlateFS disk.
+10. **What the memory gate cannot see.** A leak on a path its churn does not use, and up to about 50 KiB inside the page cache's index. In the shipped build alone, a leak below 32 KiB over 3,840 sessions; the labelled build is exact there. Its feeder does not go through the kernel's request queue, the pinned client buffers or the 48-session table: only the run with real programs does, for as many as can live at once, which does not fill that table.
+11. **Measured** (Windows development host, release kernels, CI's `RUSTFLAGS`; nothing here is an estimate, and CI's times are not in it yet).
+   - The lane: 13 boots, 140 to 160 s once built. Deepest stack 28,184 bytes of the 48 KiB allowed. A clean-up after a program makes 17 block writes; each was failed once, and the longest recovery took 1.03 s. The restart case held the service at 7 writes: 5 creates were redone, 2 were already durable.
+   - The memory gate at full length, all three runs passed:
+
+| | shipped, 256 sessions | shipped, 4,096 | labelled, 4,096 | real programs |
+|---|---|---|---|---|
+| Heap never used, of 8,388,608 (at least 1 MiB) | 3,355,376 | 3,355,376 | 2,183,488 | 3,512,352 at least |
+| High-water mark | 5,033,232 | 5,033,232 | 6,205,120 | 4,876,256 at most |
+| Memory in use at the stop | 4,577,952 | 4,579,072 | 4,580,304 | 4,578,624 at most |
+| Deepest stack, of 48 KiB | 26,984 | 26,984 | 27,704 | 26,944 |
+
+   - #719's conditions held together in both builds: a full 4 MiB cache, 1,024 writers and 1,024 readers, and 383 ended sessions waiting during each of the largest requests. 383, not the 830 the plan expected: a page of a listing holds at most 64 names, so filling the cache takes 283 requests, and the clean-up gets on in between. The gate requires 352.
+   - No leak: 1,120 bytes between 256 and 4,096 sessions in the shipped build (32,768 allowed), and 285,368 bytes at each of the five readings of the labelled one, which then sees the one byte it leaks on purpose. A block leaked for each ended session, and one for each abandoned temporary, were planted in the shipped program and each failed the gate.
+   - The largest single request took 228,830 bytes. The largest group reached 179,829 of the 196,608 bytes of transaction working memory.
+   - Real programs: 23 alive at once, with at most 28 of the 48 tracked sessions in use.
+12. **Programs can wait long for a turn.** The kernel takes two requests of ordinary programs at a time and keeps no place for one it told to try again. With 23 programs asking at once, and with four that were replaced as they ended, one program got no turn in 10 s. The gate's launcher starts its programs in groups of three to stay clear of it. No shipped program uses v2, so nobody meets this today.
+13. **Not covered here.** Other programs' progress during a large write, clean-up on a full disk, and many programs ending during a write: the cases Q3, Q6 and Q7 (P9). The known limit in item 8 of the PR A entry: a service that restarted, served, and only then found its volume damaged keeps its session ends until a reboot. No shipped client uses v2, and no app has run on a SlateFS disk.
 
 ## References
 

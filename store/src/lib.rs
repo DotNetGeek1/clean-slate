@@ -180,7 +180,8 @@ pub use clean_slate_service_fixtures::DiskRefusal as Refusal;
 /// What a device holds, as far as deciding between mount, format, and refusal goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Probe {
-    /// Both superblock slots are entirely zero: nothing to lose, safe to format.
+    /// Both superblock slots are entirely zero. That says nothing of the rest of the disk: the storage
+    /// service formats one only if its first 1 MiB is zero as well (#550).
     Blank,
     /// [`ObjectStore::mount`] succeeds.
     Mountable,
