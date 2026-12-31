@@ -517,16 +517,16 @@ pub(crate) fn handle_harness_subop(frame: &mut SyscallContext) -> bool {
     if frame.rdi != SLATE_SUBOP_LANE_CHECK {
         return false;
     }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_programs::handle_call(frame) {
+        return true;
+    }
     frame.rax = lane_check(frame.rsi, frame.rdx);
     true
 }
 
 fn lane_check(check: u64, argument: u64) -> u64 {
     let caller = current_process_id().ok();
-    #[cfg(feature = "slatefs-memory-self-test")]
-    if let Some(answer) = crate::selftest::slatefs_programs::lane_check(caller, check, argument) {
-        return answer;
-    }
     let Some(running) = lane().running.filter(|running| Some(running.pid) == caller) else {
         return STATUS_EINVAL;
     };

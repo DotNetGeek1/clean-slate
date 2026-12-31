@@ -8,10 +8,15 @@
 //! ([`SlateAsk::Release`]), and starts the next when all are gone, whatever the service still has to
 //! clean up after them.
 //!
-//! [`WORKING`] programs work at once, and the others of the round wait. The kernel admits two client
-//! requests at a time and keeps no turn for the rest, which are told to try again. MEASURED: with all
-//! 23 working at once on a loaded PC, one was told so for 10 seconds, which is the most a role takes
-//! (`SLATE_RETRY_LIMIT_NS`), and failed.
+//! The programs of a round start in groups of [`GROUP`], the next once the last one's have done their
+//! work. The kernel admits two client requests at a time and keeps no turn for the rest, which are
+//! told to try again. So more than two compete, but never with new ones without end. MEASURED on a
+//! loaded PC: with all 23 working at once, or four with each replaced as it finished, one was told to
+//! try again for 10 seconds, the most a role takes (`SLATE_RETRY_LIMIT_NS`), and failed.
+//!
+//! A program that waits for its release sleeps in the kernel ([`handle_call`]). The kernel has 16
+//! work sets to sleep on, so with more waiting the others would look at the clock for their whole
+//! time slice, and the service would hardly run.
 //!
 //! The requests are counted as the service answers them, not as the programs say.
 
@@ -21,13 +26,18 @@ use crate::diagnostics::log::kernel_log_fmt;
 use crate::diagnostics::qemu::fatal_kernel_error;
 use crate::limits::PROCESS_REGISTRY_CAPACITY;
 use crate::mm::user_access::copy_from_user;
-use crate::process::process_registry_mut;
+use crate::process::{current_process_id, process_registry_mut};
+use crate::sched::wait::{
+    block_current_thread_with_resume, wake_all_registered, BlockedResume, Deadline, WaitKey,
+};
 use crate::selftest::slatefs_feeder::say;
 use crate::selftest::slatefs_service::{allocator, end_boot};
 use crate::service::control::ServiceLifecycleController;
 use crate::service::service_lifecycle_controller_mut;
 use crate::service::spawn::launch_slatefs_probe;
 use crate::sync::global_cell::GlobalCell;
+use crate::time::monotonic_ns;
+use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_GRANT;
 use clean_slate_native_abi::object::OBJECT_STATUS_OK;
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EINVAL};
 use clean_slate_native_abi::storage_v2::{
@@ -182,7 +192,11 @@ impl Rounds {
 /// The programs of a round: the storage service has the one other process.
 const ROUND: u64 = PROCESS_REGISTRY_CAPACITY as u64 - 1;
 /// More than the kernel admits, so that some are told to try again.
-const WORKING: usize = 4;
+const GROUP: u64 = 3;
+
+/// The programs that wait for their release sleep on this, for so long at a time.
+const RELEASE_KEY: WaitKey = WaitKey(0x53 << 56 | 0x719);
+const RELEASE_WAIT_NS: u64 = 30_000_000_000;
 /// As many whole rounds as it takes, and the two that list.
 const SESSIONS: u64 = (SLATE_SESSIONS_MIN as u64).div_ceil(ROUND) * ROUND + PROGRAM_LISTINGS;
 /// All but the one that lists last.
@@ -239,9 +253,12 @@ pub(crate) fn on_idle(quiet: bool) -> bool {
     false
 }
 
-/// Starts the round's next programs, as many as may work.
+/// Starts the round's next group once none of the last one's works.
 fn fill(rounds: &mut Rounds) {
-    while rounds.round < ROUND && rounds.working() < WORKING {
+    if rounds.working() > 0 {
+        return;
+    }
+    for _ in 0..GROUP.min(ROUND - rounds.round) {
         rounds.started(start(SlateRole::Session), SlateRole::Session);
         rounds.round += 1;
         if rounds.round == ROUND {
@@ -269,8 +286,34 @@ fn start(role: SlateRole) -> u64 {
         .pid
 }
 
+/// Serves a call of one of these programs; `false` if the caller is none. One that may not go yet is
+/// put to sleep until its round is released, or told to ask again after [`RELEASE_WAIT_NS`].
+pub(crate) fn handle_call(frame: &mut SyscallContext) -> bool {
+    let caller = current_process_id().ok();
+    let Some(answer) = lane_check(caller, frame.rsi, frame.rdx) else {
+        return false;
+    };
+    frame.rax = answer;
+    if answer == STATUS_EAGAIN {
+        let asked = block_current_thread_with_resume(
+            frame,
+            RELEASE_KEY,
+            Some(Deadline::MonotonicNs(monotonic_ns() + RELEASE_WAIT_NS)),
+            BlockedResume::RestartSyscall {
+                nr: SYSCALL_NR_CAP_GRANT,
+                timeout_rax: STATUS_EAGAIN,
+            },
+        );
+        // It comes back only if it did not sleep: the program asks again.
+        if let Err(message) = asked {
+            fatal_kernel_error(message);
+        }
+    }
+    true
+}
+
 /// A call of the program `caller` (`slatefs_lane::SlateCall`); `None` if it is none of these.
-pub(crate) fn lane_check(caller: Option<u64>, check: u64, argument: u64) -> Option<u64> {
+fn lane_check(caller: Option<u64>, check: u64, argument: u64) -> Option<u64> {
     let rounds = rounds();
     let mut probes = rounds.probes.iter_mut().flatten();
     let probe = probes.find(|probe| Some(probe.pid) == caller)?;
@@ -282,10 +325,8 @@ pub(crate) fn lane_check(caller: Option<u64>, check: u64, argument: u64) -> Opti
             let tracked = session::tracked_sessions() as u64;
             rounds.programs.most_tracked = rounds.programs.most_tracked.max(tracked);
             let answer = rounds.release(caller?);
-            // Here and not at idle: the kernel has 16 work sets to sleep on, so with more programs
-            // waiting the others look at the clock, and the idle thread does not run.
-            if rounds.round > 0 {
-                fill(rounds);
+            if answer == 0 {
+                wake_all_registered(RELEASE_KEY);
             }
             return Some(answer);
         }

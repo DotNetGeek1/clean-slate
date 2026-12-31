@@ -36,7 +36,8 @@
 //! # What a role asks
 //!
 //! A [`SlateAsk`] is the same call, and the role goes on once it is answered. The kernel must not
-//! block in it. It answers:
+//! block in it, but for [`SlateAsk::Release`], where it may keep the caller for less than
+//! [`SLATE_ASK_LIMIT_NS`]. It answers:
 //!
 //! - `EAGAIN` while what was asked is not done yet: the role sleeps [`SLATE_ASK_PAUSE_NS`] and asks again
 //!   with the same argument, for [`SLATE_ASK_LIMIT_NS`] at most. So the kernel starts the work at
