@@ -40,10 +40,18 @@ pub(crate) const IA32_EFER_SCE: u64 = 1;
 /// entry takes a reserved-bit #PF instead of enforcing no-execute.
 pub(crate) const IA32_EFER_NXE: u64 = 1 << 11;
 /// CPUID leaf 1: feature bits. ECX bit 31 is set when any hypervisor is present.
-#[cfg(any(test, clean_slate_system_init))]
+#[cfg(any(
+    test,
+    clean_slate_system_init,
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 pub(crate) const CPUID_FEATURES_LEAF: u32 = 1;
 /// CPUID leaf 1 ECX bit 31. QEMU sets it under TCG and under KVM/WHPX.
-#[cfg(any(test, clean_slate_system_init))]
+#[cfg(any(
+    test,
+    clean_slate_system_init,
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 pub(crate) const CPUID_FEATURES_ECX_HYPERVISOR: u32 = 1 << 31;
 pub(crate) const CPUID_EXTENDED_MAX_LEAF: u32 = 0x8000_0000;
 pub(crate) const CPUID_EXTENDED_FEATURES_LEAF: u32 = 0x8000_0001;
@@ -89,7 +97,11 @@ pub(crate) const fn bit(value: u64, index: u32) -> u8 {
 }
 
 /// `feature_ecx` is CPUID leaf 1 ECX. The bit names a hypervisor, not which one.
-#[cfg(any(test, clean_slate_system_init))]
+#[cfg(any(
+    test,
+    clean_slate_system_init,
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 pub(crate) const fn hypervisor_present_from_cpuid(feature_ecx: u32) -> bool {
     feature_ecx & CPUID_FEATURES_ECX_HYPERVISOR != 0
 }

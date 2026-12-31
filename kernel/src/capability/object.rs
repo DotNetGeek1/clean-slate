@@ -3163,6 +3163,8 @@ fn handle_service_next(frame: &mut SyscallContext) {
             None => block_until_service_work(frame, deadline_ns),
         },
     }
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_next(holder.0, frame.rax);
 }
 
 /// Whether init has asked the instance `holder` to stop (#374).
@@ -3285,6 +3287,8 @@ const fn service_wait_resume(deadline_ns: Option<u64>) -> BlockedResume {
 /// the block. The deadline lives in the waiter's own entry, which a wake, the expiry and the
 /// service's teardown each free, so none outlasts the wait.
 fn block_until_service_work(frame: &mut SyscallContext, deadline_ns: Option<u64>) {
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_wait(deadline_ns);
     match block_current_thread_with_resume(
         frame as *mut SyscallContext,
         OBJECT_SERVICE_WORK_KEY,
@@ -3294,6 +3298,13 @@ fn block_until_service_work(frame: &mut SyscallContext, deadline_ns: Option<u64>
         Ok(_) => handle_service_next(frame),
         Err(message) => fatal_kernel_error(message),
     }
+}
+
+/// Whether the storage service `pid` waits in `SERVICE_NEXT` now: not one that was woken and has
+/// not run yet.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn service_waits_for_work(pid: u64) -> bool {
+    crate::sched::wait::has_waiter_where(pid, |key| key == OBJECT_SERVICE_WORK_KEY)
 }
 
 fn handle_service_complete(frame: &mut SyscallContext) {
@@ -3315,6 +3326,8 @@ fn handle_service_complete(frame: &mut SyscallContext) {
         return;
     }
     queue_mut().sessions.request_done(request_id);
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_complete();
     let len = match usize::try_from(frame.r9) {
         Ok(len) => len,
         Err(_) => {

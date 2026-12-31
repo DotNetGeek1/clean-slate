@@ -42,6 +42,11 @@ m10-clock-self-test = ["m3-entry-self-test"]
 # #312: a native app writes, reads back and truncates a 1 MiB directory entry across reboots,
 # through the storage service the object lane launches.
 m10-storage-self-test = ["m3-entry-self-test", "m6-object-self-test", "dep:clean-slate-store"]
+# #550: the shipped storage service on a SlateFS disk, under a script of the storage probe's roles
+# (`cargo xtask test-slatefs-service`): block writes that fail or hold the service, restarts, and
+# counts of what the service was handed and wrote. Never with `system-test-hooks` or
+# `linux-personality` (a compile error).
+slatefs-service-self-test = ["m3-entry-self-test"]
 # #353: a native app with only the network client grant resolves a name, fetches over TCP and
 # TLS, and is refused a destination its policy does not name, through the network service.
 m10-net-client-self-test = ["m3-entry-self-test", "clean-slate-network/fixture"]

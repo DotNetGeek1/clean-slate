@@ -369,6 +369,16 @@ extern "C" fn clean_slate_interrupt_dispatch(context: *mut InterruptContext) -> 
         return handle_faulted_userspace_exception(context);
     }
 
+    // #550: the same for the SlateFS lane's storage service and probes. The service's heap is
+    // looked at first, while its address space is active.
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    if context.vector as usize == USER_TEST_VECTOR && selector_rpl(context.cs) == 3 {
+        if let Ok(pid) = crate::process::current_process_id() {
+            crate::selftest::slatefs_service::on_exit_trap(pid);
+        }
+        return handle_faulted_userspace_exception(context);
+    }
+
     #[cfg(feature = "m3-entry-self-test")]
     if context.vector as usize == USER_TEST_VECTOR {
         return match handle_userspace_entry_trap(context) {

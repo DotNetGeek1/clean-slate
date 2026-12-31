@@ -13,8 +13,13 @@
 //! read back through a handle opened on `a`, which reaches nothing outside `a`. Then
 //! [`check_v2`] (#656) sends one v2 request through the folder directory, which must be
 //! answered `Unsupported`, and one through the table directory, which must be refused.
+//!
+//! On a SlateFS volume the same image runs one role of [`slatefs`] instead (#550), when its
+//! launcher names one.
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod slatefs;
 
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::object::FolderRecord;

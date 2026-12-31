@@ -197,7 +197,16 @@ fn service_report(
         return error.syscall_status();
     }
     let code = StorageReportCode::from_u64(number);
-    match report_limit().decide(holder, code, now) {
+    let decision = report_limit().decide(holder, code, now);
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_report(
+        code,
+        match decision {
+            Decision::Print { dropped } => Some(dropped),
+            Decision::Drop { .. } => None,
+        },
+    );
+    match decision {
         Decision::Print { dropped } => {
             log_dropped(dropped);
             let text = ReportText { code, values };
