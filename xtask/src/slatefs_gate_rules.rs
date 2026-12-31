@@ -32,16 +32,16 @@ use clean_slate_store::slatefs_service::{
 use crate::marker_spec::guest_failure;
 use crate::storage_stack::{stack_used, ENDED, EXITED};
 
-const HEAP: u64 = SERVICE_HEAP_BYTES as u64;
-const HEADROOM: u64 = HEADROOM_FLOOR_BYTES as u64;
+pub(crate) const HEAP: u64 = SERVICE_HEAP_BYTES as u64;
+pub(crate) const HEADROOM: u64 = HEADROOM_FLOOR_BYTES as u64;
 const FULL_CACHE: u64 = SERVICE_CACHE_BYTES as u64;
 /// The most the cache's index may take when the cache is full: 163,840 bytes.
 const MOST_INDEX: u64 = (SERVICE_CACHE_BYTES / PAGE_SIZE * CACHE_INDEX_BYTES_PER_PAGE) as u64;
 const MOST_WORKING: u64 = TRANSACTION_WORKING_BYTES as u64;
 /// How far past the high-water mark the last non-zero word of the heap may end (`HeapStats`).
-const SCAN_SLACK: u64 = 16;
+pub(crate) const SCAN_SLACK: u64 = 16;
 /// The most of its 64 KiB stack the service may have used.
-const MOST_STACK: u64 = 48 * 1024;
+pub(crate) const MOST_STACK: u64 = 48 * 1024;
 /// How much `in_use` of the shipped program may differ between the short and the full churn: the
 /// cache's index moves by itself, by 8 KiB at most in what was measured (P7b). One smallest block
 /// leaked by each further session is 122,880 bytes.
@@ -755,28 +755,28 @@ fn check_blocks(lines: &Transcript<'_>, found: &mut Findings) -> Option<BlockCou
 
 /// What was found wrong with a run.
 #[derive(Debug, Default)]
-struct Findings {
+pub(crate) struct Findings {
     broken: Vec<String>,
     missing: Vec<String>,
 }
 
 impl Findings {
-    fn broken(&mut self, what: String) {
+    pub(crate) fn broken(&mut self, what: String) {
         self.broken.push(what);
     }
 
-    fn missing(&mut self, what: String) {
+    pub(crate) fn missing(&mut self, what: String) {
         self.missing.push(what);
     }
 
-    fn require(&mut self, holds: bool, otherwise: impl FnOnce() -> String) {
+    pub(crate) fn require(&mut self, holds: bool, otherwise: impl FnOnce() -> String) {
         if !holds {
             self.broken(otherwise());
         }
     }
 
     /// `what` was printed `count` times, and must have been once.
-    fn once(&mut self, what: &str, count: usize) {
+    pub(crate) fn once(&mut self, what: &str, count: usize) {
         match count {
             0 => self.missing(what.to_owned()),
             1 => {}
@@ -805,7 +805,7 @@ impl Findings {
     }
 
     /// `figures` if nothing was found; `None` of it always comes with a finding.
-    fn finish<T>(self, figures: Option<T>) -> Result<T, GateFailure> {
+    pub(crate) fn finish<T>(self, figures: Option<T>) -> Result<T, GateFailure> {
         let Self {
             broken,
             mut missing,
