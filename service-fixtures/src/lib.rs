@@ -34,6 +34,8 @@ pub mod object_capability;
 pub mod object_churn;
 /// #218 `SERVICE_READY` detail words of the system services.
 pub mod ready_detail;
+/// #550 the lines of the SlateFS memory gate's test kernel, and the feeder script's numbers.
+pub mod slatefs_gate_lines;
 /// #389 native spawn probe row, bootstrap page and lane checks.
 pub mod spawn_probe;
 /// #312 native storage probe bootstrap page and lane checks.

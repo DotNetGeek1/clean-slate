@@ -13,7 +13,7 @@ pub(crate) const EXITED: &str = "[STOR] storage service exited ";
 const STACK_BYTES: u64 = 16 * 4096;
 
 /// The bytes used, from the one `stack>=USED/SIZE` field of `line`.
-fn stack_used(line: &str) -> Result<u64, String> {
+pub(crate) fn stack_used(line: &str) -> Result<u64, String> {
     let mut fields = line
         .split_whitespace()
         .filter(|field| field.starts_with("stack"));
