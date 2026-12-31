@@ -27,6 +27,8 @@ use crate::device::virtio::block::{VirtioBlockDevice, BLOCK_COMPLETION_TIMEOUT_N
 use crate::device::virtio::block_queue::{DeviceBlockQueue, QueueHardware, VirtioBlockHardware};
 use crate::diagnostics::log::kernel_log_fmt;
 use crate::sched::wait::{wake_all_registered, WaitKey};
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+use crate::selftest::slatefs_service;
 use crate::sync::global_cell::GlobalCell;
 use crate::time::{monotonic_ns, tsc_hz};
 use clean_slate_block::queue::{
@@ -300,7 +302,17 @@ pub(crate) fn step_kernel_block_request(
             BlockTransportStatus::DeviceFault,
         ));
     }
-    step_request(
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    match slatefs_service::before_block_request(caller.pid, request, resuming) {
+        slatefs_service::BlockFault::None => {}
+        slatefs_service::BlockFault::Fail => {
+            let geometry = publish_contract_geometry(queue.geometry());
+            let status = BlockTransportStatus::DeviceFault;
+            return BlockRequestStep::Complete(block_response(request, geometry, status));
+        }
+        slatefs_service::BlockFault::Hold => return slatefs_service::HELD,
+    }
+    let step = step_request(
         &mut backend.in_flight,
         queue,
         caller,
@@ -308,7 +320,10 @@ pub(crate) fn step_kernel_block_request(
         payload,
         monotonic_ns(),
         |owner| crate::process::live_instance_generation(owner.pid) == Some(owner.generation),
-    )
+    );
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    let step = slatefs_service::after_block_step(caller.pid, request, payload, step);
+    step
 }
 
 fn step_request<H: QueueHardware>(

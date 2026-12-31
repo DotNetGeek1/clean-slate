@@ -77,12 +77,13 @@ pub struct StorageServiceBootstrap {
 /// had no layout word.
 pub const STORAGE_SERVICE_BOOTSTRAP_LAYOUT: u64 = 2;
 
-/// Why the store refuses a data disk it can neither mount nor safely format. Only a disk whose
-/// superblock slots are entirely zero is blank; any other unmountable disk is refused, so a
-/// disk that held data is never reformatted automatically.
+/// Why the store refuses a data disk it can neither mount nor safely format. A disk whose
+/// superblock slots are not entirely zero is never formatted, and the object service formats one
+/// only if the rest of its first 1 MiB is zero too (#550): data found there is not erased.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskRefusal {
-    /// Neither superblock slot holds the store magic, and they are not all zero.
+    /// Neither superblock slot holds the store magic, and the start of the disk is not blank:
+    /// the slots are not all zero, or the object service found data behind them (#550).
     NotAStore,
     /// A superblock slot with the store magic and a checksum valid under its own version's rules
     /// records a format version this build does not read. A slot whose checksum fails is
@@ -139,9 +140,9 @@ impl DiskRefusal {
 impl core::fmt::Display for DiskRefusal {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NotAStore => {
-                f.write_str("not a store (no superblock magic, and the slots are not blank)")
-            }
+            Self::NotAStore => f.write_str(
+                "not a store (no superblock magic, and the start of the disk is not blank)",
+            ),
             Self::UnsupportedVersion(version) => write!(f, "incompatible format v{version}"),
             Self::SuperblocksInvalid => f.write_str("corrupt (both superblock slots invalid)"),
             Self::PayloadInvalid => {

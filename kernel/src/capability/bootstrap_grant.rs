@@ -121,6 +121,10 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
     if crate::selftest::m10_net::handle_harness_subop(frame) {
         return;
     }
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    if crate::selftest::slatefs_service::handle_harness_subop(frame) {
+        return;
+    }
     #[cfg(clean_slate_userspace_selftest = "m10-spawn")]
     if crate::selftest::m10_spawn::handle_harness_subop(frame) {
         return;

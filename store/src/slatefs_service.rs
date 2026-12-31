@@ -1,10 +1,9 @@
 //! The storage service on a SlateFS volume, slice 1 of FS3 (#550): `docs/SLATEFS-CORE.md`
 //! section 7 and the #550 slice 1 entry of its amendment log.
 //!
-//! Everything here runs on the host and is tested against the real engine; nothing here is
-//! linked into the storage service binary. The module exists only with the store's
-//! `slatefs-service` feature, which the binary does not turn on, so the shipped image is
-//! unchanged (slice 4 wires it in, after the size pass of #711). It lives outside the engine
+//! Everything here runs on the host too and is tested against the real engine; the storage
+//! service program runs it through `slatefs_loop`. The module exists only with the store's
+//! `slatefs-service` feature, which the program turns on. It lives outside the engine
 //! (`slatefs/`), so it may use the native ABI's v2 types; the engine is reached only through
 //! its public API.
 //!
@@ -186,6 +185,7 @@ use clean_slate_service_fixtures::{
     STORAGE_SERVICE_HEAP_BYTES,
 };
 
+use crate::heap::HeapStats;
 use crate::slatefs::crypto::CryptoError;
 use crate::slatefs::BACKLOG_NOTICE_RECORDS;
 use crate::slatefs::{
@@ -1104,6 +1104,17 @@ pub struct HeapFigures {
     pub peak: u64,
     /// The furthest byte of the heap ever used.
     pub high_water: u64,
+}
+
+impl From<HeapStats> for HeapFigures {
+    fn from(stats: HeapStats) -> Self {
+        Self {
+            allocations: stats.allocations,
+            in_use: stats.live_bytes as u64,
+            peak: stats.peak_block_bytes as u64,
+            high_water: stats.high_water as u64,
+        }
+    }
 }
 
 impl HeapFigures {
@@ -2658,8 +2669,28 @@ fn answer_outcome(outcome: &Outcome, name: &[u8], out: &mut [u8]) -> Result<(u64
 
 #[cfg(test)]
 mod tests {
-    //! The budget's arithmetic with the transaction working-memory line (#719).
+    //! The budget's arithmetic with the transaction working-memory line (#719), and the heap's
+    //! figures.
     use super::*;
+
+    /// The memory gate's leak rule for the shipped program rests on `in_use` being `live_bytes`.
+    #[test]
+    fn each_heap_figure_is_its_own_field_of_the_heap() {
+        let stats = HeapStats {
+            allocations: 1,
+            live_bytes: 2,
+            block_bytes: 3,
+            peak_block_bytes: 4,
+            high_water: 5,
+        };
+        let figures = HeapFigures {
+            allocations: 1,
+            in_use: 2,
+            peak: 4,
+            high_water: 5,
+        };
+        assert_eq!(HeapFigures::from(stats), figures);
+    }
 
     /// The new line is taken from the remainder, nothing else moves, and every line plus the
     /// remainder is still the whole heap.

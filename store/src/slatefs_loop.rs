@@ -1,6 +1,6 @@
 //! The storage service on a SlateFS volume as a program (#550): which engine serves the disk
-//! ([`choose_engine`]) and the loop that runs [`SlateService`] against the kernel ([`run`]). The
-//! service binary does not use it yet; to wire it in, the binary implements [`ServiceKernel`].
+//! ([`choose_engine`]) and the loop that runs [`SlateService`] against the kernel ([`run`]), which
+//! the service binary implements as [`ServiceKernel`].
 //!
 //! The loop decides nothing about a request: [`SlateService::serve`] does. Its own rules are what
 //! may be formatted, the start order, when the service wakes by itself, which session ends a closed
@@ -19,6 +19,7 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::service_ready::SYSCALL_NR_SERVICE_READY;
 use clean_slate_native_abi::status::{is_status, STATUS_EINVAL};
+use clean_slate_native_abi::storage_report::{StorageReport, StorageReportCode};
 use clean_slate_native_abi::storage_session::{
     ServiceNextArgs, OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_TIMED_OUT,
     OBJECT_SUBOP_REPORT_BOOT_EPOCH, OBJECT_SUBOP_SESSION_END_DONE,
@@ -141,6 +142,7 @@ pub fn run<D: BlockDevice, K: ServiceKernel>(
 ) -> Result<(), u64> {
     let mut service = ServiceLoop::start(device, handed_over, role, kernel)?;
     while service.pass(kernel)? {}
+    service.report_page_cache(kernel);
     Ok(())
 }
 
@@ -245,6 +247,16 @@ impl<D: BlockDevice> ServiceLoop<D> {
         }
         self.tell(kernel);
         Ok(true)
+    }
+
+    /// Reports the bytes the page cache holds, 0 without a volume: the last thing a clean stop
+    /// sends, after the heap's figures, which count those bytes too.
+    pub fn report_page_cache<K: ServiceKernel>(&self, kernel: &mut K) {
+        let held = self.service.coordinator().map_or(0, |coordinator| {
+            coordinator.volume().cache_stats().resident_bytes
+        });
+        let report = StorageReport::new(StorageReportCode::PageCacheHeld, held as u64, 0);
+        send_reports(self.role, [report], |nr, args| kernel.call(nr, args));
     }
 
     /// Tells the kernel what the last work finished: the session ends that are done, and the

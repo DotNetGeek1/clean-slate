@@ -705,7 +705,8 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        // #537: a v2 request records nothing until #550 defines its accesses.
+        // #537: a v2 request records nothing yet, not even where it is served, on a SlateFS disk
+        // (#550). The privacy ledger's part is #552.
         if slot.directory == OBJECT_NO_DIRECTORY
             || slot.unledgered
             || slot.op == OBJECT_OP_V2_REQUEST
@@ -3152,6 +3153,10 @@ fn handle_service_next(frame: &mut SyscallContext) {
             return;
         }
     };
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_feeder::service_next(holder.0, frame) {
+        return;
+    }
     // #710: `r9` says whether it takes session ends too; the frame (`rdx`, checked above)
     // and the staging area (`r10`, `r8`) are written by `session::serve_next`, which gives
     // back what it could not write.
@@ -3162,6 +3167,10 @@ fn handle_service_next(frame: &mut SyscallContext) {
             None => block_until_service_work(frame, deadline_ns),
         },
     }
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_next(holder.0, frame.rax);
+    #[cfg(feature = "slatefs-memory-self-test")]
+    crate::selftest::slatefs_programs::on_service_next(frame);
 }
 
 /// Whether init has asked the instance `holder` to stop (#374).
@@ -3284,6 +3293,8 @@ const fn service_wait_resume(deadline_ns: Option<u64>) -> BlockedResume {
 /// the block. The deadline lives in the waiter's own entry, which a wake, the expiry and the
 /// service's teardown each free, so none outlasts the wait.
 fn block_until_service_work(frame: &mut SyscallContext, deadline_ns: Option<u64>) {
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_wait(deadline_ns);
     match block_current_thread_with_resume(
         frame as *mut SyscallContext,
         OBJECT_SERVICE_WORK_KEY,
@@ -3293,6 +3304,13 @@ fn block_until_service_work(frame: &mut SyscallContext, deadline_ns: Option<u64>
         Ok(_) => handle_service_next(frame),
         Err(message) => fatal_kernel_error(message),
     }
+}
+
+/// Whether the storage service `pid` waits in `SERVICE_NEXT` now: not one that was woken and has
+/// not run yet.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn service_waits_for_work(pid: u64) -> bool {
+    crate::sched::wait::has_waiter_where(pid, |key| key == OBJECT_SERVICE_WORK_KEY)
 }
 
 fn handle_service_complete(frame: &mut SyscallContext) {
@@ -3313,7 +3331,13 @@ fn handle_service_complete(frame: &mut SyscallContext) {
         frame.rax = error.syscall_status();
         return;
     }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_feeder::service_complete(frame) {
+        return;
+    }
     queue_mut().sessions.request_done(request_id);
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_service_complete();
     let len = match usize::try_from(frame.r9) {
         Ok(len) => len,
         Err(_) => {

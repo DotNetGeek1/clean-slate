@@ -26,7 +26,7 @@
 //!
 //! **Unstable:** [`StorageV2`] (#537), the client of the v2 storage service protocol: one
 //! request at a time through a slice of a shared buffer, names up to 255 bytes. The storage
-//! service answers every v2 request `Unsupported` until it runs on SlateFS (#550). A client made
+//! service answers every v2 request on a v4 disk `Unsupported` (#550). A client made
 //! with [`StorageV2::with_write_counter`] numbers its writes from the process's one
 //! [`WriteCounter`], as the SlateFS service requires.
 

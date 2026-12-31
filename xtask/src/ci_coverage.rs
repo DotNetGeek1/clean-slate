@@ -16,7 +16,7 @@ use crate::workspace_root;
 use crate::kernel_host_tests::{linted_feature_sets, FeatureSet, KERNEL_CLIPPY};
 
 /// `kernel/Cargo.toml` features, each with the kernel features it enables directly.
-fn kernel_features(manifest: &str) -> BTreeMap<String, Vec<String>> {
+pub(crate) fn kernel_features(manifest: &str) -> BTreeMap<String, Vec<String>> {
     let manifest = manifest.replace("\r\n", "\n");
     let section = manifest
         .split("\n[features]\n")

@@ -107,6 +107,7 @@ const USERSPACE_DISPATCH_ARMS: &[(&str, &[&str])] = &[
     ("m10-port", &["m10-port-self-test"]),
     ("m10-native-memory", &["m10-native-memory-self-test"]),
     ("m10-clock", &["m10-clock-self-test"]),
+    ("slatefs-service", &["slatefs-service-self-test"]),
     // Before `m6-object`: the storage lane enables the object feature for its storage service.
     ("m10-storage", &["m10-storage-self-test"]),
     ("m10-net", &["m10-net-client-self-test"]),
@@ -789,12 +790,18 @@ fn main() {
         );
     }
     // Storage and network ship in every kernel. The fixture image stays behind its self-tests.
-    embed_userspace_image(
+    let labelled = any_feature_enabled(&["slatefs-memory-labelled-self-test"]);
+    embed_userspace_image_from(
+        if labelled {
+            "target/memory-gate"
+        } else {
+            "target"
+        },
         "storage_userspace.bin",
         "clean-slate-storage-userspace",
         true,
     );
-    if env::var("CARGO_FEATURE_M10_STORAGE_SELF_TEST").is_ok() {
+    if any_feature_enabled(&["m10-storage-self-test", "slatefs-service-self-test"]) {
         embed_userspace_image(
             "storage_probe_userspace.bin",
             "clean-slate-storage-probe-userspace",
@@ -1117,7 +1124,17 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
 }
 
 fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bool) {
-    let target_dir = "target";
+    embed_userspace_image_from("target", raw_name, bin_name, record_entry_offset);
+}
+
+/// #719: the memory gate's labelled storage program has a target folder of its own, so that it can
+/// never take the shipped one's place.
+fn embed_userspace_image_from(
+    target_dir: &str,
+    raw_name: &str,
+    bin_name: &str,
+    record_entry_offset: bool,
+) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let profile = env::var("PROFILE").expect("PROFILE");
     let elf = userspace_elf(&manifest_dir, target_dir, &profile, bin_name);
@@ -1128,6 +1145,8 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
         let (package, build_std) = userspace_embed_recipe(bin_name);
         let features = if bin_name == "clean-slate-supervisor-init-linux" {
             "userspace,linux-personality"
+        } else if target_dir != "target" {
+            "memory-gate --target-dir target/memory-gate"
         } else {
             "userspace"
         };

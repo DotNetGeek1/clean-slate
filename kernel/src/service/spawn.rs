@@ -13,20 +13,35 @@ use crate::mm::frame_allocator::PageAllocator;
     feature = "m2-timer-self-test"
 )))]
 use crate::mm::PAGE_SIZE;
-#[cfg(clean_slate_userspace_selftest = "m10-storage")]
+#[cfg(any(
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 include!(concat!(
     env!("OUT_DIR"),
     "/storage_probe_userspace_entry.rs"
 ));
-#[cfg(clean_slate_userspace_selftest = "m10-storage")]
+#[cfg(any(
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 const STORAGE_PROBE_USERSPACE_IMAGE: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/storage_probe_userspace.bin"));
 /// The probe's stack holds a directory table and a 4.5 KiB read.
-#[cfg(clean_slate_userspace_selftest = "m10-storage")]
+#[cfg(any(
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 const STORAGE_PROBE_STACK_PAGES: u64 = 8;
-#[cfg(clean_slate_userspace_selftest = "m10-storage")]
+#[cfg(any(
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 const _: () = assert!(STORAGE_PROBE_USERSPACE_RELOCATED_BASE == SERVICE_USER_CODE_ADDRESS);
-#[cfg(clean_slate_userspace_selftest = "m10-storage")]
+#[cfg(any(
+    clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
 const _: () = assert!(
     // The bootstrap page sits 1 MiB above the code address.
     STORAGE_PROBE_USERSPACE_MAPPED_CODE_PAGES < 256
@@ -209,9 +224,9 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 16;
 // section 9 has the full tables and `kernel/storage-image-record.toml` the size history:
 //
 // 1. Measured size: `STORAGE_USERSPACE_MAPPED_CODE_PAGES`, the image's PT_LOAD pages from the
-//    build-time load plan. 30 pages, 29 before the heap counters of #550 (release, CI's
-//    `RUSTFLAGS`, `opt-level = "s"` on the store with its extent crypto at the default level in
-//    `clean-slate-store-crypto`); 43 at the default level.
+//    build-time load plan. 123 pages since the program serves SlateFS disks as well as v4 ones
+//    (#550); 30 with the v4 engine alone (release, CI's `RUSTFLAGS`, `opt-level = "s"` on the
+//    store with its extent crypto at the default level in `clean-slate-store-crypto`).
 // 2. Enforced cap: `STORAGE_SERVICE_MAX_CODE_PAGES`, regression protection now. It tracks the
 //    measured size plus a small margin and never more than `STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES`
 //    above it: it must not drift towards the ceiling. Raising it goes with a new entry in the
@@ -252,12 +267,17 @@ const STORAGE_SERVICE_STACK_PAGES: u64 = 16;
 // 37. Re-measured on the same commit with the engine forced in (volume, crypto and name
 // check; after #668 and the heap move): 129 pages at the default level, 85 at `"s"` with the
 // crypto split (84 without it: keeping the crypto at the default level costs one page).
+//
+// #550 then wired the SlateFS engine, its coordinator and the service loop into the program,
+// beside the v4 engine: 30 -> 123 pages, cap 37 -> 131 (owner decision, 2026-12-31). That is
+// the measured size plus 8, and it also covers the memory gate's labelled build of the same
+// program (the store's `memory-gate` feature, 127 pages), which only a test kernel embeds.
 #[cfg(not(any(
     feature = "m1-self-test",
     feature = "m2-double-fault-self-test",
     feature = "m2-timer-self-test"
 )))]
-const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 37;
+const STORAGE_SERVICE_MAX_CODE_PAGES: usize = 131;
 /// The most the cap may sit above the measured image (#660): set at about a quarter of the
 /// 43-page image, enough for codegen drift and small fixes, never room for new engine code.
 #[cfg(not(any(
@@ -1182,6 +1202,7 @@ fn discard_address_space(
     clean_slate_system_init,
     clean_slate_native_spawn,
     clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service",
     clean_slate_userspace_selftest = "m10-net"
 ))]
 fn map_page_or_free(
@@ -1678,6 +1699,7 @@ fn launch_console_userspace_service(
     clean_slate_system_init,
     clean_slate_native_spawn,
     clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service",
     clean_slate_userspace_selftest = "m10-net"
 ))]
 struct BootstrapPageImage<'a> {
@@ -1695,6 +1717,7 @@ struct BootstrapPageImage<'a> {
     clean_slate_system_init,
     clean_slate_native_spawn,
     clean_slate_userspace_selftest = "m10-storage",
+    clean_slate_userspace_selftest = "slatefs-service",
     clean_slate_userspace_selftest = "m10-net"
 ))]
 fn launch_bootstrap_page_image<B: Copy>(
@@ -1769,6 +1792,54 @@ fn launch_bootstrap_page_image<B: Copy>(
                 entry_rip,
                 scheduler_slot,
             )
+        },
+    )
+}
+
+/// #550: launches the storage probe as `role` with one capability, `READ | WRITE | DIRECTORY` on
+/// the probe's folder. Only the SlateFS lanes' kernels have it: its marker says so in the image.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+#[inline(never)]
+pub(crate) fn launch_slatefs_probe(
+    allocator: &mut PageAllocator,
+    kernel_stack_top: u64,
+    scheduler_slot: usize,
+    role: clean_slate_service_fixtures::slatefs_lane::SlateRole,
+) -> Result<SpawnedServiceInstance, &'static str> {
+    use crate::capability::object::grant_object_capability;
+    use clean_slate_capability::{HolderId, Rights};
+    use clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID;
+    use clean_slate_service_fixtures::slatefs_lane::{SlateProbeBootstrap, SLATE_LAUNCHER_MARKER};
+    use clean_slate_service_fixtures::storage_probe::{
+        StorageProbeBootstrap, STORAGE_PROBE_BOOTSTRAP_ADDRESS,
+    };
+
+    core::hint::black_box(SLATE_LAUNCHER_MARKER);
+    launch_bootstrap_page_image(
+        allocator,
+        kernel_stack_top,
+        scheduler_slot,
+        &BootstrapPageImage {
+            bytes: STORAGE_PROBE_USERSPACE_IMAGE,
+            segments: &STORAGE_PROBE_USERSPACE_SEGMENTS,
+            entry_offset: STORAGE_PROBE_USERSPACE_ENTRY_OFFSET,
+            stack_pages: STORAGE_PROBE_STACK_PAGES,
+            bootstrap_address: STORAGE_PROBE_BOOTSTRAP_ADDRESS,
+        },
+        |pid| {
+            let rights = Rights::READ.union(Rights::WRITE).union(Rights::DIRECTORY);
+            let folder = grant_object_capability(HolderId(pid), STORAGE_PROBE_FOLDER_ID, rights)
+                .map_err(|_| "storage probe folder grant failed")?;
+            Ok(SlateProbeBootstrap {
+                probe: StorageProbeBootstrap {
+                    self_pid: pid,
+                    directory_handle: 0,
+                    directory_id: 0,
+                    folder_handle: folder.encode(),
+                    folder_id: STORAGE_PROBE_FOLDER_ID,
+                },
+                role: role.code(),
+            })
         },
     )
 }

@@ -1,0 +1,1168 @@
+//! Every role against the runtime's fake kernel, with a model of the SlateFS service behind its v2
+//! requests and of the lane's test kernel behind its asks. Each role passes against the right ones
+//! and fails, at the step that names the fault, against one that is wrong in one way ([`Wrong`]).
+
+use super::*;
+use clean_slate_native_abi::directory::{HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID};
+use clean_slate_native_abi::object::{
+    OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+};
+use clean_slate_native_abi::status::STATUS_ENOENT;
+use clean_slate_native_abi::storage_v2::{
+    decode_v2_rename, V2Completion, V2Header, V2Op, OBJECT_SUBOP_SUBMIT_V2,
+};
+use clean_slate_native_abi::work_set::{
+    SYSCALL_NR_WORK_SET, WORK_SET_OP_CREATE, WORK_SET_OP_NOW, WORK_SET_OP_WAIT,
+};
+use clean_slate_runtime::fake::FakeKernel;
+use clean_slate_service_fixtures::storage_probe::StorageProbeBootstrap;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+const HANDLE: u64 = 0x72;
+/// What the fake's own request numbers never reach.
+const V1_REQUEST: u64 = 1 << 40;
+/// Block writes of one commit, and the one from which on it is durable.
+const COMMIT_WRITES: u64 = 4;
+const DURABLE_FROM: u64 = 3;
+
+/// One fault of the service, the kernel or the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Wrong {
+    /// Offset 70,000 of the large file is stored wrong.
+    StoredByte,
+    /// A truncate that extends brings back what an earlier one cut.
+    CutBytesComeBack,
+    /// A list leaves out the first child.
+    ListSkips,
+    /// A stale epoch is not refused.
+    EpochIgnored,
+    /// The capability reaches the other dataset.
+    OtherDataset,
+    /// An object outside the folder is `Stale` for a wrong epoch, not `NotFound`.
+    ForeignStale,
+    /// The kernel hands requests on other fixed IDs to the service.
+    FixedIdsForwarded,
+    /// One request more than the role sent, or one block write, is counted.
+    ExtraRequest,
+    ExtraBlockWrite,
+    /// A restarted service forgets the boot's records.
+    RecordsForgotten,
+    /// A held create is durable at every restart, at none, or never finishes first.
+    AlwaysDurable,
+    NeverDurable,
+    /// Only the first held create is durable at its restart.
+    DurableOnce,
+    NeverFinishes,
+    /// A create that the boot's first instance made durable is refused as used by the next one.
+    FirstRecordUnknown,
+    /// A disk that is not the volume any more, or a refused or damaged one, is served.
+    Served,
+    /// A closed volume answers `NotFound`.
+    ClosedNotFound,
+    /// The queue is never free.
+    AlwaysBusy,
+    /// Data writes find no space.
+    NoSpace,
+    /// A v1 request is served, answered as absent, or changes the volume.
+    V1Served,
+    V1NotFound,
+    V1Commits,
+    /// Report tokens never come back, or are never used up.
+    NoRefill,
+    NothingDropped,
+    /// A failed write takes 0.7 s, or 1.5 s.
+    SlowerFaults,
+    SlowFaults,
+    /// A failed block write is not noticed.
+    FaultUnseen,
+    /// The kernel never does what is asked last.
+    NeverReleased,
+}
+
+#[derive(Clone, Debug)]
+struct Object {
+    epoch: u64,
+    /// `None` for a dataset's root and for a temporary.
+    parent: Option<u64>,
+    name: Vec<u8>,
+    /// `None` for a folder.
+    bytes: Option<Vec<u8>>,
+    dataset: u64,
+    cut: Vec<u8>,
+}
+
+/// The volume, the service on it and what the test kernel keeps.
+struct World {
+    wrong: Option<Wrong>,
+    now: u64,
+    objects: BTreeMap<u64, Object>,
+    /// The probe folder's object.
+    root: u64,
+    /// Objects removed from the probe's folder: `Stale`, as the engine's tombstones make them.
+    removed: Vec<u64>,
+    epoch: u64,
+    generation: u64,
+    open: bool,
+    /// The session's latest number, its request and its answer.
+    latest: (u64, Vec<u8>, Vec<u8>),
+    busy: u64,
+    handed: u64,
+    block_writes: u64,
+    window: (u64, u64),
+    hold: Option<u64>,
+    held: u64,
+    restarts: u64,
+    damaged: bool,
+    fail_next: bool,
+    reopens: u64,
+    tokens: u64,
+    refilled_at: u64,
+    dropped: u64,
+    last_printed: bool,
+    calls: Vec<SlateCall>,
+}
+
+const ROOT: u64 = FOLDER_ID_BASE + 1;
+const OTHER_ROOT: u64 = FOLDER_ID_BASE + 2;
+const OTHER_FILE: u64 = FOLDER_ID_BASE + 3;
+
+impl World {
+    /// What `format_probe_disk` makes.
+    fn new() -> Self {
+        let object = |epoch, parent, dataset, bytes: Option<&[u8]>| Object {
+            epoch,
+            parent,
+            name: b"not-for-the-probe".to_vec(),
+            bytes: bytes.map(<[u8]>::to_vec),
+            dataset,
+            cut: Vec::new(),
+        };
+        Self {
+            wrong: None,
+            now: 1_000,
+            objects: BTreeMap::from([
+                (ROOT, object(1, None, 1, None)),
+                (OTHER_ROOT, object(2, None, 2, None)),
+                (OTHER_FILE, object(3, Some(OTHER_ROOT), 2, Some(b"secret"))),
+            ]),
+            root: ROOT,
+            removed: Vec::new(),
+            epoch: 3,
+            generation: 2,
+            open: true,
+            latest: (0, Vec::new(), Vec::new()),
+            busy: 0,
+            handed: 0,
+            block_writes: 0,
+            window: (0, 0),
+            hold: None,
+            held: 0,
+            restarts: 0,
+            damaged: false,
+            fail_next: false,
+            reopens: 0,
+            tokens: 16,
+            refilled_at: 0,
+            dropped: 0,
+            last_printed: false,
+            calls: Vec::new(),
+        }
+    }
+
+    fn is(&self, wrong: Wrong) -> bool {
+        self.wrong == Some(wrong)
+    }
+
+    // --- The service ----------------------------------------------------------------------
+
+    fn serve(&mut self, header: &V2Header, input: &[u8]) -> Vec<u8> {
+        self.handed += 1;
+        let tag = [
+            &V2Header {
+                sequence: 0,
+                buffer_offset: 0,
+                ..*header
+            }
+            .encode()[..],
+            input,
+        ]
+        .concat();
+        let reads = matches!(
+            header.op,
+            V2Op::Lookup | V2Op::List | V2Op::ReadAt | V2Op::Commit
+        );
+        let refused = |status, output: &[u8]| (status, 0, output.to_vec());
+        let (status, generation, output) = if !self.open {
+            let status = match self.is(Wrong::ClosedNotFound) {
+                true => V2Status::NotFound,
+                false => V2Status::Corrupt,
+            };
+            refused(status, &[])
+        } else if !reads && header.sequence == self.latest.0 && tag == self.latest.1 {
+            return self.latest.2.clone();
+        } else if !reads && header.sequence != self.latest.0 + 1 {
+            let latest = self.latest.0.to_le_bytes();
+            match header.sequence <= self.latest.0 {
+                true => (V2Status::SequenceUsed, self.generation, latest.to_vec()),
+                false => refused(V2Status::Invalid, &latest),
+            }
+        } else if !reads && core::mem::take(&mut self.fail_next) && !self.is(Wrong::FaultUnseen) {
+            self.reopens += 1;
+            self.now += match self.wrong {
+                Some(Wrong::SlowFaults) => 1_500_000_000,
+                Some(Wrong::SlowerFaults) => 700_000_000,
+                _ => 20_000_000,
+            };
+            self.reopened_report();
+            refused(V2Status::UnknownOutcome, &[])
+        } else {
+            match self.run(header, input) {
+                // Refused before it is recorded: the number stays free.
+                Err(status @ (V2Status::NotFound | V2Status::Stale | V2Status::NoSpace)) => {
+                    refused(status, &[])
+                }
+                ran => {
+                    if !reads {
+                        self.commit();
+                    }
+                    match ran {
+                        Ok(_)
+                            if self.is(Wrong::FirstRecordUnknown)
+                                && self.restarts == 1
+                                && self.held == SLATE_HOLD_DURABLE =>
+                        {
+                            refused(V2Status::SequenceUsed, &header.sequence.to_le_bytes())
+                        }
+                        Ok(output) => (V2Status::Ok, self.generation, output),
+                        Err(status) => (status, self.generation, Vec::new()),
+                    }
+                }
+            }
+        };
+        let mut reply = V2Completion {
+            status,
+            sequence: header.sequence,
+            generation,
+            returned: output.len() as u64,
+        }
+        .encode()
+        .to_vec();
+        reply.extend(output);
+        if !reads && generation != 0 && status != V2Status::SequenceUsed {
+            self.latest = (header.sequence, tag, reply.clone());
+        }
+        reply
+    }
+
+    fn commit(&mut self) {
+        self.generation += 1;
+        self.block_writes += COMMIT_WRITES;
+        if let Some(at) = self.hold {
+            if at <= COMMIT_WRITES || self.is(Wrong::NeverFinishes) {
+                let durable = (at >= DURABLE_FROM || self.is(Wrong::AlwaysDurable))
+                    && !self.is(Wrong::NeverDurable)
+                    && !(self.is(Wrong::DurableOnce) && self.restarts > 0);
+                self.held = match durable {
+                    true => SLATE_HOLD_DURABLE,
+                    false => SLATE_HOLD_REDONE,
+                };
+                self.restarts += 1;
+            }
+        }
+        // The damaged record's page is read again after a commit wrote it.
+        if self.damaged && !self.is(Wrong::Served) {
+            self.open = false;
+        }
+    }
+
+    /// The object `(id, epoch)` names through the probe folder's capability.
+    fn named(&self, id: u64, epoch: u64) -> Result<u64, V2Status> {
+        let (id, epoch) = match id {
+            STORAGE_PROBE_FOLDER_ID if epoch == 0 => (self.root, self.objects[&self.root].epoch),
+            id => (id, epoch),
+        };
+        let absent = match self.removed.contains(&id) {
+            true => V2Status::Stale,
+            false => V2Status::NotFound,
+        };
+        let object = self.objects.get(&id).ok_or(absent)?;
+        let stale = object.epoch != epoch && !self.is(Wrong::EpochIgnored);
+        if object.dataset != 1 && !self.is(Wrong::OtherDataset) {
+            return Err(match stale && self.is(Wrong::ForeignStale) {
+                true => V2Status::Stale,
+                false => V2Status::NotFound,
+            });
+        }
+        match stale {
+            true => Err(V2Status::Stale),
+            false => Ok(id),
+        }
+    }
+
+    fn folder(&self, id: u64, epoch: u64) -> Result<u64, V2Status> {
+        let id = self.named(id, epoch)?;
+        match self.objects[&id].bytes {
+            None => Ok(id),
+            Some(_) => Err(V2Status::NotFound),
+        }
+    }
+
+    fn file(&mut self, id: u64, epoch: u64) -> Result<&mut Object, V2Status> {
+        let id = self.named(id, epoch)?;
+        self.objects
+            .get_mut(&id)
+            .filter(|object| object.bytes.is_some())
+            .ok_or(V2Status::NotFound)
+    }
+
+    fn child(&self, folder: u64, name: &[u8]) -> Option<u64> {
+        self.objects
+            .iter()
+            .find(|(_, object)| object.parent == Some(folder) && object.name == name)
+            .map(|(id, _)| *id)
+    }
+
+    fn free_name(&self, folder: u64, name: &[u8]) -> Result<(), V2Status> {
+        match self.child(folder, name) {
+            None => Ok(()),
+            Some(_) => Err(V2Status::Conflict),
+        }
+    }
+
+    fn record(&self, id: u64) -> Vec<u8> {
+        let object = &self.objects[&id];
+        let mut out = vec![0; 512];
+        let len = V2Record {
+            dataset: object.dataset,
+            id,
+            epoch: object.epoch,
+            size: object.bytes.as_ref().map_or(0, Vec::len) as u64,
+            revision: self.generation,
+            kind: match object.bytes {
+                Some(_) => FILE,
+                None => FOLDER,
+            },
+            name: &object.name,
+        }
+        .encode_into(&mut out)
+        .unwrap();
+        out.truncate(len);
+        out
+    }
+
+    fn insert(&mut self, parent: Option<u64>, name: &[u8], bytes: Option<Vec<u8>>) -> Vec<u8> {
+        self.epoch += 1;
+        let id = FOLDER_ID_BASE + self.epoch;
+        self.objects.insert(
+            id,
+            Object {
+                epoch: self.epoch,
+                parent,
+                name: name.to_vec(),
+                bytes,
+                dataset: 1,
+                cut: Vec::new(),
+            },
+        );
+        self.record(id)
+    }
+
+    fn run(&mut self, header: &V2Header, input: &[u8]) -> Result<Vec<u8>, V2Status> {
+        let (id, epoch, arg) = (header.object_id, header.epoch, header.arg);
+        Ok(match header.op {
+            V2Op::Lookup => {
+                let folder = self.folder(id, epoch)?;
+                self.record(self.child(folder, input).ok_or(V2Status::NotFound)?)
+            }
+            V2Op::List => {
+                let folder = self.folder(id, epoch)?;
+                let mut children: Vec<_> = self
+                    .objects
+                    .iter()
+                    .filter(|(_, object)| object.parent == Some(folder))
+                    .map(|(id, object)| (object.name.clone(), *id))
+                    .collect();
+                children.sort();
+                children
+                    .into_iter()
+                    .skip(usize::from(self.is(Wrong::ListSkips)))
+                    .filter(|(name, _)| name.as_slice() > input)
+                    .take(arg as usize)
+                    .flat_map(|(_, id)| self.record(id))
+                    .collect()
+            }
+            V2Op::ReadAt => {
+                let bytes = self.file(id, epoch)?.bytes.as_ref().unwrap();
+                let start = bytes.len().min(arg as usize);
+                let end = bytes.len().min(start + header.input_len as usize);
+                bytes[start..end].to_vec()
+            }
+            V2Op::CreateFile | V2Op::CreateFolder => {
+                let folder = self.folder(id, epoch)?;
+                self.free_name(folder, input)?;
+                let bytes = (header.op == V2Op::CreateFile).then(Vec::new);
+                self.insert(Some(folder), input, bytes)
+            }
+            V2Op::WriteAt => {
+                if self.is(Wrong::NoSpace) {
+                    return Err(V2Status::NoSpace);
+                }
+                let flips = self.is(Wrong::StoredByte);
+                let object = self.file(id, epoch)?;
+                let bytes = object.bytes.as_mut().unwrap();
+                let end = arg as usize + input.len();
+                bytes.resize(bytes.len().max(end), 0);
+                bytes[arg as usize..end].copy_from_slice(input);
+                if flips && (arg as usize..end).contains(&70_000) {
+                    bytes[70_000] ^= 1;
+                }
+                Vec::new()
+            }
+            V2Op::Truncate => {
+                let comes_back = self.is(Wrong::CutBytesComeBack);
+                let object = self.file(id, epoch)?;
+                let bytes = object.bytes.as_mut().unwrap();
+                let len = arg as usize;
+                if len < bytes.len() {
+                    object.cut = bytes.split_off(len);
+                } else {
+                    let grown = len - bytes.len();
+                    if comes_back {
+                        bytes.extend(&object.cut[..grown]);
+                    }
+                    bytes.resize(len, 0);
+                }
+                Vec::new()
+            }
+            V2Op::Rename => {
+                let folder = self.folder(id, epoch)?;
+                let to = self.folder(arg, header.destination_epoch)?;
+                let (from_name, to_name) = decode_v2_rename(input).unwrap();
+                let object = self.child(folder, from_name).ok_or(V2Status::NotFound)?;
+                self.free_name(to, to_name)?;
+                self.place(object, to, to_name)
+            }
+            V2Op::Remove => {
+                let folder = self.folder(id, epoch)?;
+                let object = self.child(folder, input).ok_or(V2Status::NotFound)?;
+                if self.objects.values().any(|o| o.parent == Some(object)) {
+                    return Err(V2Status::NotEmpty);
+                }
+                self.objects.remove(&object);
+                self.removed.push(object);
+                Vec::new()
+            }
+            V2Op::Commit => {
+                self.named(id, epoch)?;
+                Vec::new()
+            }
+            V2Op::CreateTemporary => {
+                self.folder(id, epoch)?;
+                self.insert(None, b"temporary", Some(Vec::new()))
+            }
+            V2Op::Link => {
+                let object = self.named(id, epoch)?;
+                let folder = self.folder(arg, self.objects.get(&arg).map_or(0, |o| o.epoch))?;
+                self.free_name(folder, input)?;
+                self.place(object, folder, input)
+            }
+            V2Op::OpenFolder => return Err(V2Status::Unsupported),
+        })
+    }
+
+    fn place(&mut self, id: u64, folder: u64, name: &[u8]) -> Vec<u8> {
+        let object = self.objects.get_mut(&id).unwrap();
+        object.parent = Some(folder);
+        object.name = name.to_vec();
+        self.record(id)
+    }
+
+    // --- The test kernel --------------------------------------------------------------------
+
+    /// The kernel's limit on the service's reports: 16 tokens, one back a second.
+    fn reopened_report(&mut self) {
+        let back = (self.now - self.refilled_at) / 1_000_000_000;
+        self.refilled_at += back * 1_000_000_000;
+        if !self.is(Wrong::NoRefill) {
+            self.tokens = 16.min(self.tokens + back);
+        }
+        self.last_printed = self.tokens > 0;
+        if self.last_printed {
+            if !self.is(Wrong::NothingDropped) {
+                self.tokens -= 1;
+            }
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    fn ask(&mut self, ask: SlateAsk, argument: u64) -> u64 {
+        match ask {
+            SlateAsk::Quiet | SlateAsk::HoldResult | SlateAsk::ReportsDropped => {
+                assert_eq!(argument, 0);
+            }
+            _ => {}
+        }
+        match ask {
+            // Not at the first call: the role asks again.
+            SlateAsk::Quiet => {
+                let asked = SlateCall::Ask(ask, argument);
+                match self.calls[..self.calls.len() - 1].last() == Some(&asked) {
+                    true => 0,
+                    false => STATUS_EAGAIN,
+                }
+            }
+            SlateAsk::WindowOpen => {
+                self.window = (self.handed, self.block_writes);
+                0
+            }
+            SlateAsk::WindowClose => {
+                let handed = self.handed + u64::from(self.is(Wrong::ExtraRequest));
+                let written = self.block_writes + u64::from(self.is(Wrong::ExtraBlockWrite));
+                match (handed, written) == (self.window.0 + argument, self.window.1) {
+                    true => 0,
+                    false => STATUS_EIO,
+                }
+            }
+            SlateAsk::HoldWrite => {
+                self.hold = Some(argument);
+                self.held = SLATE_HOLD_NOT_REACHED;
+                0
+            }
+            SlateAsk::HoldResult => {
+                self.hold = None;
+                if self.held != SLATE_HOLD_NOT_REACHED && self.is(Wrong::RecordsForgotten) {
+                    self.latest = (0, Vec::new(), Vec::new());
+                }
+                self.held
+            }
+            SlateAsk::ChangeDisk => {
+                self.open = self.is(Wrong::Served);
+                0
+            }
+            SlateAsk::DamageAlias => {
+                self.damaged = true;
+                0
+            }
+            SlateAsk::FailNextWrite => {
+                self.fail_next = true;
+                0
+            }
+            SlateAsk::ReportsDropped => self.dropped,
+            SlateAsk::LimitHeld => match self.reopens == argument && self.last_printed {
+                true => 0,
+                false => STATUS_EIO,
+            },
+            SlateAsk::Release if self.is(Wrong::NeverReleased) => STATUS_EAGAIN,
+            SlateAsk::Release => 0,
+        }
+    }
+}
+
+thread_local! {
+    /// The fake kernel takes the service as a plain function, so its state is here.
+    static WORLD: RefCell<World> = RefCell::new(World::new());
+}
+
+fn world<T>(with: impl FnOnce(&mut World) -> T) -> T {
+    WORLD.with(|world| with(&mut world.borrow_mut()))
+}
+
+/// The fake kernel, and what the lane's kernel answers in its place.
+struct Kernel(FakeKernel);
+
+impl Syscalls for Kernel {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        match (nr, args[0]) {
+            (SYSCALL_NR_CAP_GRANT, sub_operation) => {
+                assert_eq!(sub_operation, SLATE_SUBOP_LANE_CHECK);
+                let call = SlateCall::decode(args[1], args[2]).expect("a call of the contract");
+                world(|world| {
+                    world.calls.push(call);
+                    match call {
+                        SlateCall::Report(_) => 0,
+                        SlateCall::Ask(ask, argument) => world.ask(ask, argument),
+                    }
+                })
+            }
+            (SYSCALL_NR_WORK_SET, op) => world(|world| match op {
+                WORK_SET_OP_CREATE => 1,
+                WORK_SET_OP_NOW => {
+                    world.now += 1_000;
+                    world.now
+                }
+                WORK_SET_OP_WAIT => {
+                    assert_ne!(args[3], 0, "a sleep for ever");
+                    world.now = world.now.max(args[3]);
+                    STATUS_ETIMEDOUT
+                }
+                _ => 0,
+            }),
+            (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_SUBMIT_V2)
+                if world(|world| {
+                    world.busy = world.busy.saturating_sub(1);
+                    world.busy > 0 || world.is(Wrong::AlwaysBusy)
+                }) =>
+            {
+                STATUS_EAGAIN
+            }
+            (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_SUBMIT_AT) => {
+                world(|world| {
+                    world.handed += 1;
+                    if world.is(Wrong::V1Commits) {
+                        world.generation += 1;
+                    }
+                });
+                V1_REQUEST
+            }
+            (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_POLL) if args[1] == V1_REQUEST => {
+                world(|world| match world.wrong {
+                    Some(Wrong::V1Served) => 0,
+                    Some(Wrong::V1NotFound) => STATUS_ENOENT,
+                    _ => STATUS_EIO,
+                })
+            }
+            _ => {
+                let status = self.0.syscall(nr, args);
+                if status == STATUS_EACCES && world(|world| world.is(Wrong::FixedIdsForwarded)) {
+                    return 1;
+                }
+                status
+            }
+        }
+    }
+}
+
+/// A process with `role` on the volume as it is.
+fn launch(role: SlateRole, pid: u64) -> (bool, Vec<SlateCall>) {
+    let mut kernel = Kernel(FakeKernel::new());
+    kernel.0.grant_directory(HANDLE, STORAGE_PROBE_FOLDER_ID);
+    kernel
+        .0
+        .v2_answer(|header, input| world(|world| world.serve(header, input)));
+    world(|world| {
+        world.latest = (0, Vec::new(), Vec::new());
+        world.calls.clear();
+    });
+    let page = SlateProbeBootstrap {
+        probe: StorageProbeBootstrap {
+            self_pid: pid,
+            directory_handle: 0,
+            directory_id: 0,
+            folder_handle: HANDLE,
+            folder_id: STORAGE_PROBE_FOLDER_ID,
+        },
+        role: role.code(),
+    };
+    let passed = run(&mut kernel, &page);
+    assert_eq!(kernel.0.live_buffers(), 0, "{role:?} kept a buffer");
+    (passed, world(|world| world.calls.clone()))
+}
+
+/// The role's verdict, which is its last call and its only one.
+fn verdict(role: SlateRole) -> Result<(), SlateFailure> {
+    let (passed, calls) = launch(role, 7);
+    let is_verdict = |call: &&SlateCall| {
+        matches!(
+            call,
+            SlateCall::Report(SlateReport::Passed(_) | SlateReport::Failed(_))
+        )
+    };
+    assert_eq!(calls.iter().filter(is_verdict).count(), 1, "{role:?}");
+    match calls.last() {
+        Some(SlateCall::Report(SlateReport::Passed(said))) => {
+            assert!(passed && *said == role);
+            Ok(())
+        }
+        Some(SlateCall::Report(SlateReport::Failed(failure))) => {
+            assert!(!passed);
+            Err(*failure)
+        }
+        other => panic!("{role:?} ended with {other:?}"),
+    }
+}
+
+/// A fresh volume with one fault.
+fn fresh(wrong: impl Into<Option<Wrong>>) {
+    world(|world| {
+        *world = World::new();
+        world.wrong = wrong.into();
+    });
+}
+
+/// The failure of `role` on a fresh volume with `wrong`.
+fn fails(role: SlateRole, wrong: Wrong) -> SlateFailure {
+    fresh(wrong);
+    verdict(role).expect_err(&format!("{role:?} passed with {wrong:?}"))
+}
+
+fn value(step: SlateStep, value: u64) -> SlateFailure {
+    SlateFailure {
+        step,
+        detail: SlateDetail::Value(value),
+    }
+}
+
+fn status(step: SlateStep, status: u64) -> SlateFailure {
+    SlateFailure {
+        step,
+        detail: SlateDetail::Status(status),
+    }
+}
+
+fn answered(step: SlateStep, got: V2Status, wanted: V2Status) -> SlateFailure {
+    SlateFailure {
+        step,
+        detail: SlateDetail::Answer { got, wanted },
+    }
+}
+
+fn figure(wanted: SlateFigure) -> Option<u64> {
+    world(|world| {
+        world.calls.iter().find_map(|call| match call {
+            SlateCall::Report(SlateReport::Figure(figure, value)) if *figure == wanted => {
+                Some(*value)
+            }
+            _ => None,
+        })
+    })
+}
+
+/// Q2, Q1, Q11 and Q5 one after another, as the lane runs them: neither of the two in the middle
+/// leaves anything behind.
+#[test]
+fn the_first_boot_and_the_reread_pass_on_one_disk() {
+    fresh(None);
+    for role in [
+        SlateRole::Scope,
+        SlateRole::Basic,
+        SlateRole::V1,
+        SlateRole::Reread,
+        SlateRole::Reread,
+    ] {
+        assert_eq!(verdict(role), Ok(()), "{role:?}");
+        if role == SlateRole::Scope {
+            // All but the probe folder's root and the role's own file.
+            assert_eq!(
+                figure(SlateFigure::ForeignIds),
+                Some(SLATE_FOREIGN_EPOCHS - 2)
+            );
+        }
+    }
+    world(|world| {
+        assert_eq!(
+            world.objects[&OTHER_FILE].bytes.as_deref(),
+            Some(&b"secret"[..])
+        )
+    });
+}
+
+#[test]
+fn basic_fails_on_a_wrong_byte_name_or_status() {
+    assert_eq!(
+        fails(SlateRole::Basic, Wrong::StoredByte),
+        value(SlateStep::ReadBack, 70_000)
+    );
+    assert_eq!(
+        fails(SlateRole::Basic, Wrong::ListSkips),
+        value(SlateStep::CreateFolder, 0)
+    );
+    assert_eq!(
+        fails(SlateRole::Basic, Wrong::CutBytesComeBack),
+        value(SlateStep::Truncate, SLATE_CUT_BYTES)
+    );
+    assert_eq!(
+        fails(SlateRole::Basic, Wrong::EpochIgnored),
+        answered(SlateStep::Refusals, V2Status::Ok, V2Status::Stale)
+    );
+    // It is the first role on its disk.
+    fresh(None);
+    assert_eq!(verdict(SlateRole::Basic), Ok(()));
+    assert_eq!(verdict(SlateRole::Basic), Err(value(SlateStep::List, 0)));
+}
+
+/// Q5: a byte that changed between the boots, and a file that is gone.
+#[test]
+fn reread_fails_on_what_the_reboot_changed() {
+    let changed = |change: fn(&mut World, u64)| {
+        fresh(None);
+        assert_eq!(verdict(SlateRole::Basic), Ok(()));
+        world(|world| {
+            let folder = world.child(ROOT, SLATE_BASIC_FOLDER).unwrap();
+            let file = world.child(folder, SLATE_LINKED_FILE).unwrap();
+            change(world, file);
+        });
+        verdict(SlateRole::Reread).unwrap_err()
+    };
+    assert_eq!(
+        changed(|world, file| {
+            world
+                .objects
+                .get_mut(&file)
+                .unwrap()
+                .bytes
+                .as_mut()
+                .unwrap()[4321] ^= 1;
+        }),
+        value(SlateStep::Tree, 4321)
+    );
+    assert_eq!(
+        changed(|world, file| drop(world.objects.remove(&file))),
+        value(SlateStep::Tree, 0)
+    );
+}
+
+#[test]
+fn scope_fails_when_another_dataset_shows() {
+    // Its first object there is the root, epoch 2.
+    assert_eq!(
+        fails(SlateRole::Scope, Wrong::OtherDataset),
+        value(SlateStep::ForeignIds, 2)
+    );
+    assert_eq!(
+        fails(SlateRole::Scope, Wrong::ForeignStale),
+        value(SlateStep::ForeignIds, 2)
+    );
+    assert_eq!(
+        fails(SlateRole::Scope, Wrong::ExtraRequest),
+        status(SlateStep::Window, STATUS_EIO)
+    );
+    let forwarded = fails(SlateRole::Scope, Wrong::FixedIdsForwarded);
+    assert_eq!(forwarded.step, SlateStep::OtherFixedIds);
+}
+
+/// With a volume whose root is past the IDs it tries, `scope` proves nothing and says so.
+#[test]
+fn scope_fails_if_its_own_root_was_not_among_the_ids() {
+    fresh(None);
+    world(|world| {
+        let root = world.objects.remove(&ROOT).unwrap();
+        world.root = FOLDER_ID_BASE + 100;
+        world
+            .objects
+            .insert(world.root, Object { epoch: 100, ..root });
+        world.epoch = 100;
+    });
+    assert_eq!(verdict(SlateRole::Scope), Err(value(SlateStep::OwnRoot, 0)));
+}
+
+#[test]
+fn restart_passes_with_both_outcomes_and_finds_each_file_once() {
+    fresh(None);
+    assert_eq!(verdict(SlateRole::Restart), Ok(()));
+    // The first instance's, after the last write, and one after each.
+    assert_eq!(figure(SlateFigure::Restarts), Some(1 + COMMIT_WRITES));
+    assert_eq!(
+        figure(SlateFigure::DurableAtRestart),
+        Some(1 + COMMIT_WRITES + 1 - DURABLE_FROM)
+    );
+    let holds: Vec<u64> = world(|world| {
+        let asked = world.calls.iter().filter_map(|call| match call {
+            SlateCall::Ask(SlateAsk::HoldWrite, at) => Some(*at),
+            _ => None,
+        });
+        asked.collect()
+    });
+    let down = (COMMIT_WRITES..=SLATE_FIRST_HOLD).rev();
+    assert!(holds.into_iter().eq(down.chain(1..=COMMIT_WRITES + 1)));
+}
+
+#[test]
+fn restart_fails_without_the_record_or_one_of_the_outcomes() {
+    // The re-send, a new request to a service that forgot, is a gap or finds the name taken.
+    let forgotten = fails(SlateRole::Restart, Wrong::RecordsForgotten);
+    assert_eq!(
+        forgotten,
+        answered(SlateStep::ResentCreate, V2Status::Invalid, V2Status::Ok)
+    );
+    assert_eq!(
+        fails(SlateRole::Restart, Wrong::FirstRecordUnknown),
+        answered(SlateStep::HeldCreate, V2Status::SequenceUsed, V2Status::Ok)
+    );
+    for (wrong, what) in [
+        (Wrong::NeverDurable, 4),
+        (Wrong::DurableOnce, 1),
+        (Wrong::AlwaysDurable, 2),
+        (Wrong::NeverFinishes, 3),
+    ] {
+        assert_eq!(
+            fails(SlateRole::Restart, wrong),
+            value(SlateStep::BothOutcomes, what)
+        );
+    }
+}
+
+#[test]
+fn a_volume_that_serves_nothing_is_corrupt_to_every_request() {
+    fresh(None);
+    assert_eq!(verdict(SlateRole::ChangedDisk), Ok(()));
+    fresh(None);
+    world(|world| world.open = false);
+    assert_eq!(verdict(SlateRole::Refused), Ok(()));
+    assert_eq!(verdict(SlateRole::OneRequest), Ok(()));
+}
+
+#[test]
+fn a_volume_that_serves_something_fails_them() {
+    assert_eq!(
+        fails(SlateRole::ChangedDisk, Wrong::Served),
+        answered(SlateStep::Corrupt, V2Status::Ok, V2Status::Corrupt)
+    );
+    assert_eq!(
+        fails(SlateRole::ChangedDisk, Wrong::ExtraBlockWrite),
+        status(SlateStep::Window, STATUS_EIO)
+    );
+    for role in [SlateRole::Refused, SlateRole::OneRequest] {
+        fresh(None);
+        assert_eq!(
+            verdict(role),
+            Err(answered(
+                SlateStep::Corrupt,
+                V2Status::NotFound,
+                V2Status::Corrupt
+            ))
+        );
+    }
+}
+
+/// Q8c with its programs: what the closed volume must answer them, also when the queue is busy for
+/// a while, and the lasting `EAGAIN` that the case is about.
+#[test]
+fn damage_closes_the_volume_for_every_program_after_it() {
+    fresh(None);
+    assert_eq!(verdict(SlateRole::Damage), Ok(()));
+    assert_eq!(figure(SlateFigure::WritesToClose), Some(1));
+    for pid in 0..SLATE_CLOSED_PROGRAMS as u64 {
+        world(|world| world.busy = pid);
+        assert!(launch(SlateRole::OneRequest, pid).0);
+        assert_eq!(
+            figure(SlateFigure::BusyRetries),
+            Some(pid.saturating_sub(1))
+        );
+    }
+    world(|world| world.wrong = Some(Wrong::AlwaysBusy));
+    let before = world(|world| world.now);
+    assert_eq!(
+        verdict(SlateRole::OneRequest),
+        Err(status(SlateStep::Corrupt, STATUS_EAGAIN))
+    );
+    let waited = world(|world| world.now) - before;
+    assert!((SLATE_RETRY_LIMIT_NS..SLATE_RETRY_LIMIT_NS + 1_000_000_000).contains(&waited));
+}
+
+#[test]
+fn damage_fails_if_the_volume_stays_open_or_says_absent() {
+    assert_eq!(
+        fails(SlateRole::Damage, Wrong::Served),
+        value(SlateStep::VolumeClosed, SLATE_DAMAGE_WRITES_MAX)
+    );
+    assert_eq!(
+        fails(SlateRole::Damage, Wrong::ClosedNotFound),
+        answered(SlateStep::VolumeClosed, V2Status::NotFound, V2Status::Ok)
+    );
+}
+
+#[test]
+fn leave_temporary_leaves_one_that_no_name_reaches() {
+    fresh(None);
+    assert_eq!(verdict(SlateRole::LeaveTemporary), Ok(()));
+    world(|world| {
+        let left: Vec<_> = world
+            .objects
+            .values()
+            .filter(|object| object.name == b"temporary")
+            .collect();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].parent, None);
+        assert_eq!(
+            left[0].bytes.as_ref().map(Vec::len),
+            Some(SLATE_LEFT_BYTES as usize)
+        );
+    });
+    assert_eq!(
+        fails(SlateRole::LeaveTemporary, Wrong::NoSpace),
+        answered(SlateStep::Temporary, V2Status::NoSpace, V2Status::Ok)
+    );
+}
+
+#[test]
+fn v1_fails_on_any_answer_but_eio_and_on_any_change() {
+    assert_eq!(
+        fails(SlateRole::V1, Wrong::V1NotFound),
+        status(SlateStep::V1Requests, STATUS_ENOENT)
+    );
+    assert_eq!(
+        fails(SlateRole::V1, Wrong::V1Served),
+        value(SlateStep::V1Requests, 1)
+    );
+    for wrong in [Wrong::ExtraRequest, Wrong::ExtraBlockWrite] {
+        assert_eq!(
+            fails(SlateRole::V1, wrong),
+            status(SlateStep::Window, STATUS_EIO)
+        );
+    }
+    assert_eq!(
+        fails(SlateRole::V1, Wrong::V1Commits).step,
+        SlateStep::V1Unchanged
+    );
+}
+
+#[test]
+fn faults_pass_when_the_limit_drops_and_then_prints_again() {
+    fresh(None);
+    assert_eq!(verdict(SlateRole::Faults), Ok(()));
+    // 16 tokens, one failure of 20 ms each, two dropped, and the last.
+    let failed = figure(SlateFigure::FailedWrites).unwrap();
+    assert_eq!(failed, 19);
+    world(|world| {
+        assert_eq!(world.reopens, failed);
+        assert_eq!(world.dropped, 2);
+    });
+    assert!((20_000..30_000).contains(&figure(SlateFigure::FailureMicros).unwrap()));
+}
+
+/// At 0.7 s a failure no two drops come in a row, and correct code still passes.
+#[test]
+fn faults_pass_on_a_slow_machine() {
+    fresh(Wrong::SlowerFaults);
+    assert_eq!(verdict(SlateRole::Faults), Ok(()));
+    assert_eq!(world(|world| world.dropped), SLATE_REPORTS_DROPPED);
+    assert!(figure(SlateFigure::FailureMicros).unwrap() > 700_000);
+}
+
+#[test]
+fn faults_fail_without_a_refill_a_limit_or_a_fault() {
+    assert_eq!(
+        fails(SlateRole::Faults, Wrong::NoRefill),
+        status(SlateStep::LimitHeld, STATUS_EIO)
+    );
+    assert_eq!(
+        fails(SlateRole::Faults, Wrong::NothingDropped),
+        value(SlateStep::ReportsDropped, SLATE_FAULTS_MAX)
+    );
+    assert_eq!(
+        fails(SlateRole::Faults, Wrong::FaultUnseen),
+        answered(
+            SlateStep::FailedWrite,
+            V2Status::Ok,
+            V2Status::UnknownOutcome
+        )
+    );
+    let slow = fails(SlateRole::Faults, Wrong::SlowFaults);
+    assert_eq!(slow.step, SlateStep::TooSlow);
+}
+
+/// Q9c: programs one after another leave a temporary each and no file.
+#[test]
+fn sessions_leave_the_folder_as_it_was() {
+    fresh(None);
+    for pid in [7, 0xFEDC_BA98_7654_3210] {
+        assert!(launch(SlateRole::Session, pid).0);
+    }
+    world(|world| {
+        assert!(world
+            .objects
+            .values()
+            .all(|object| object.parent != Some(ROOT)));
+        assert_eq!(world.objects.len(), 3 + 2);
+    });
+}
+
+#[test]
+fn a_session_fails_on_a_refused_write_and_if_it_is_never_released() {
+    assert_eq!(
+        fails(SlateRole::Session, Wrong::NoSpace),
+        answered(SlateStep::Write, V2Status::NoSpace, V2Status::Ok)
+    );
+    assert_eq!(
+        fails(SlateRole::Session, Wrong::NeverReleased),
+        status(SlateStep::Release, STATUS_ETIMEDOUT)
+    );
+}
+
+/// Q9c: it says how many names the folder holds, over more than two pages, and a name that a page
+/// leaves out is missing from the number. Whether the number is right is the host's to say.
+#[test]
+fn a_whole_listing_counts_the_names_it_was_given() {
+    const NAMES: u64 = 2 * V2_LIST_MAX_RESULTS + 22;
+    for (wrong, names) in [(None, NAMES), (Some(Wrong::ListSkips), NAMES - 1)] {
+        fresh(wrong);
+        world(|world| {
+            for n in 0..NAMES {
+                let name = format!("name-{n:03}");
+                world.insert(Some(ROOT), name.as_bytes(), Some(Vec::new()));
+            }
+        });
+        let before = world(|world| world.objects.len());
+        assert_eq!(verdict(SlateRole::ListAll), Ok(()));
+        assert_eq!(figure(SlateFigure::Names), Some(names));
+        assert_eq!(world(|world| world.objects.len()), before);
+    }
+    world(|world| world.open = false);
+    assert_eq!(
+        verdict(SlateRole::ListAll),
+        Err(answered(SlateStep::List, V2Status::Corrupt, V2Status::Ok))
+    );
+}
+
+/// Q9c with more programs than buffers: one that gets its first buffer and not its second gives the
+/// first back and tries again.
+#[test]
+fn a_program_that_gets_one_buffer_of_two_keeps_none() {
+    use clean_slate_native_abi::{SHARED_BUFFER_SUBOP_ALLOCATE, SYSCALL_NR_SHARED_BUFFER};
+    /// Refuses the second allocation, once.
+    struct Full(Kernel, u64);
+    impl Syscalls for Full {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            if (nr, args[0]) == (SYSCALL_NR_SHARED_BUFFER, SHARED_BUFFER_SUBOP_ALLOCATE) {
+                self.1 += 1;
+                if self.1 == 2 {
+                    return STATUS_ENOSPC;
+                }
+                if self.1 == 3 {
+                    assert_eq!(self.0 .0.live_buffers(), 0);
+                }
+            }
+            self.0.syscall(nr, args)
+        }
+    }
+    fresh(None);
+    let mut kernel = Full(Kernel(FakeKernel::new()), 0);
+    let mut lane = Lane {
+        sys: &mut kernel,
+        step: SlateStep::Setup,
+        busy: 0,
+    };
+    let buffers = lane.buffers().unwrap();
+    assert_eq!(lane.busy, 1);
+    lane.release(buffers);
+    assert_eq!((kernel.1, kernel.0 .0.live_buffers()), (4, 0));
+}
+
+/// A page with a role this image does not know is a failure, not the v4 probe.
+#[test]
+fn an_unknown_role_fails() {
+    fresh(None);
+    let mut kernel = Kernel(FakeKernel::new());
+    let page = SlateProbeBootstrap {
+        probe: StorageProbeBootstrap {
+            self_pid: 7,
+            directory_handle: 0,
+            directory_id: 0,
+            folder_handle: HANDLE,
+            folder_id: STORAGE_PROBE_FOLDER_ID,
+        },
+        role: 99,
+    };
+    assert!(!run(&mut kernel, &page));
+    let last = world(|world| *world.calls.last().unwrap());
+    let failure = value(SlateStep::Setup, 99);
+    assert_eq!(last, SlateCall::Report(SlateReport::Failed(failure)));
+}
+
+/// The other dataset's folder is one the fixed-ID check asks for by its alias.
+#[test]
+fn the_fixed_ids_include_the_other_datasets() {
+    assert!(slate_other_fixed_ids().contains(&HOME_DIRECTORY_ID));
+}

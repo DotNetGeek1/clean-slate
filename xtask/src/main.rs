@@ -44,6 +44,15 @@ mod qmp;
 mod raster_font;
 mod serial_input_lane;
 mod slatefs_deps;
+// #550, #719: the memory gate's command.
+mod slatefs_memory_gate;
+// #550: no test code of the two below in a shipped image.
+mod slatefs_test_code;
+// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate.
+mod slatefs_disks;
+mod slatefs_gate_rules;
+// #550: test-slatefs-service, the storage service on a SlateFS disk in real guests.
+mod slatefs_service_lane;
 mod storage_stack;
 mod system_boot;
 mod system_desktop;
@@ -1531,6 +1540,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::CheckPersonalityBoundary => personality_boundary::run(),
         ParsedCommand::CheckNoLinux => no_linux::run(&trailing_args),
         ParsedCommand::CheckSlatefsDeps => slatefs_deps::run(),
+        ParsedCommand::CheckSlatefsTestCode => slatefs_test_code::run(&trailing_args),
+        ParsedCommand::SlatefsMemoryGate => slatefs_memory_gate::run(&trailing_args),
         ParsedCommand::ImageReport => image_report::run(&trailing_args),
         ParsedCommand::TestSystemBoot => system_boot::run_lane(),
         ParsedCommand::TestSystemShell => system_shell::run(),
@@ -1549,6 +1560,7 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::TestSystemApps => system_apps_lane::run(),
         ParsedCommand::TestSystemSharing => system_sharing_lane::run(),
         ParsedCommand::TestSystemUncounted => system_uncounted_lane::run(),
+        ParsedCommand::TestSlatefsService => slatefs_service_lane::run(),
         ParsedCommand::M5DiskCreate => create_m5_data_disk_image(),
         ParsedCommand::M5DiskReset => reset_m5_data_disk_image(),
         ParsedCommand::M5DiskInspect => inspect_m5_data_disk_image(),
@@ -3636,15 +3648,19 @@ fn build_restart_policy_userspace(release: bool) -> Result<(), XtaskError> {
 }
 
 fn build_storage_userspace(release: bool) -> Result<(), XtaskError> {
-    build_native(
-        clean_slate_sdk_build::NativeBuild::userspace(
-            "clean-slate-store",
-            &["clean-slate-storage-userspace"],
-            clean_slate_sdk_build::BuildStd::CoreAlloc,
-        )
-        .release(release),
+    build_native(native_storage_program().release(release))
+}
+
+const fn native_storage_program() -> clean_slate_sdk_build::NativeBuild<'static> {
+    clean_slate_sdk_build::NativeBuild::userspace(
+        "clean-slate-store",
+        &["clean-slate-storage-userspace"],
+        clean_slate_sdk_build::BuildStd::CoreAlloc,
     )
 }
+
+/// #719: the target folder of the memory gate's labelled storage program, as `kernel/build.rs`.
+const LABELLED_STORAGE_TARGET: &str = "target/memory-gate";
 
 fn run_m3_address_space_lifecycle_acceptance() -> Result<(), XtaskError> {
     run_vm_inner(
@@ -3775,9 +3791,13 @@ fn prepare_vm(
     features: &[&str],
     config: VmLaunchConfig,
 ) -> Result<PreparedVm, XtaskError> {
-    let release = config.kernel_release;
-    build_kernel(release, debug_entry, features)?;
+    build_kernel(config.kernel_release, debug_entry, features)?;
+    prepare_built_vm(wait_for_gdb, &config)
+}
 
+/// [`prepare_vm`] with the kernel that was built last, for a lane that boots one kernel many times.
+fn prepare_built_vm(wait_for_gdb: bool, config: &VmLaunchConfig) -> Result<PreparedVm, XtaskError> {
+    let release = config.kernel_release;
     let kernel = kernel_artifact(release);
     if !kernel.is_file() {
         return Err(XtaskError::MissingFile(kernel));
@@ -3811,7 +3831,7 @@ fn prepare_vm(
     };
 
     Ok(PreparedVm {
-        qemu: qemu_command(&ovmf, &runtime_vars, &esp_dir, &config, wait_for_gdb),
+        qemu: qemu_command(&ovmf, &runtime_vars, &esp_dir, config, wait_for_gdb),
         _runtime_vars: runtime_vars_copy,
     })
 }
@@ -5997,11 +6017,14 @@ fn print_help() {
     println!("  test-system-text    #474 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail: Settings' boot instance finds no record; a click on the rail's Settings slot starts Settings, which must pass its launch audit (console, graphics with the settings right, its state directory, no network) and open on the keyboard page with US; a click on German must send and save the layout; in Documents the physical keys Y Z ; ' [ - = e and Enter must save the German line (z, y, umlauts, sharp s, and e acute through the acute dead key) and the serial shell's cat and wc must print it and count its UTF-8 bytes; after Restart Settings' boot instance must apply kb=de, the same keys typed into the reopened Untitled must type German again (cat prints the line twice), and a screendump of the Documents window must match the host render at probe points where the German and US text differ; transcripts and screendumps under target/xtask-artifacts/system-text; prints [STX ] test-system-text PASS (alias: system-text)");
     println!("  test-system-apps    #449 system-test-hooks build with fw_cfg opt/clean-slate/desktop=q1 (the default desktop) on a VirtIO-GPU, COM1 and QMP, one QEMU session on a lane-owned disk restarted once from the rail, with two packages of the greeter sample app (in no program table, not in the kernel image) put in home on the host: the serial shell installs greeter with the console allowed and the audit service must print the kernel's install record; a click on its rail slot must start it under the desktop shell with the console alone, it greets, is refused the network and exits 0, and ledger must name it desktop-shell > greeter; after Restart app list still shows it and a click starts it again; netcheck, installed with the network client denied, must be refused by the kernel (grant-not-allowed, audited grant-not-held); app remove greeter must print the removal record and leave it out of app list and the rail; transcript under target/xtask-artifacts/system-apps; prints [SAP ] test-system-apps PASS (alias: system-apps)");
     println!("  test-system-sharing #461 the default image (no kernel features) with fw_cfg opt/clean-slate/desktop=q1 (the default desktop), a virtio tablet and keyboard, one QEMU session on a lane-owned disk: the serial shell writes a-outside.txt and b-sibling.txt in home; Documents, started from the rail, must pass its launch audit (two directory records, no network) and list no file; Ctrl+N, the line `echo pasted-$$`, Ctrl+S, Ctrl+A and Ctrl+C copy 15 bytes; a rail click focuses the terminal, Ctrl+V must give [COMP] paste source=Documents destination=terminal bytes=15 and [TERM] paste bytes=15 dropped=0, and Enter must make the terminal's shell answer pasted-<its pid>; in Documents Ctrl+O must open the file picker row's instance in open mode, and after the 500 ms arming delay Down, Down, Enter pick a-outside.txt, which Documents must open with its 18 bytes and show as the host renders it at probe points in the editor; ledger 0x5303 pastes must list one paste of 15 bytes from 0x5305 and ledger 0x5305 and 0x5401 pastes none; ledger 0x5305 files must list a-outside.txt read only and Documents/Untitled, and no (home) row or other file of home's, while ledger 0x5306 files lists (home); then (#642) ledger 0x5305 files must list Documents/Untitled (gone), ledger --forget 0x5305 Untitled must say cleared N kept name(s) with the audit service's [ADT ] ledger cleared=K scope=file app=0x5305 lines adding up to N and an [ADT ] #S <shell> allowed ledger clear line for each kernel record, and ledger 0x5305 files must then show each cleared entry by its id with its modes and every other row unchanged; any [ADT ] lost or [ADT ] FAIL line fails; Documents' manifest row must hold the Documents folder and no home grant; transcript and screendump under target/xtask-artifacts/system-sharing; prints [SHR ] test-system-sharing PASS (alias: system-sharing)");
+    println!("  test-slatefs-service #550 the shipped storage service on a SlateFS disk, under the slatefs-service-self-test kernel: a program with only a folder capability uses every operation and reaches nothing outside its folder, v1 requests are refused, a reboot reads it all back, the service is held and restarted after each block write of a create, disks it does not recognise or may not serve are refused unwritten, a damaged one is closed, clean-up gets past failed writes, and the default image settles on a disk the service refuses; the host scrubs or hashes the disk after every boot; prints [SLT ] test-slatefs-service PASS (alias: slatefs-service)");
     println!("  test-system-uncounted #656 the default image (no kernel features, no desktop) on a lane-owned blank disk with the network fixture peer: the native serial shell creates 140 one-byte files in home, writing each twice in one line (echo>f;echo>f) and then reading each twice in one line (cat f f), so the storage service's 256-entry access ledger fills with entries that each hold an unreported repeat and must give one up; the audit service must print [ADT ] #S <storage pid> uncounted-files n=N app=? with N >= 1 (none before the fill) and ledger in the shell must print (+N file accesses uncounted, app unknown) with N >= 1; any shell error fails; prints the fill's time; transcript under target/xtask-artifacts/system-uncounted; prints [UNC ] test-system-uncounted PASS (alias: system-uncounted)");
     println!("  kernel-host-tests [--shard I/N] Build every embedded userspace ELF, then run the kernel host tests (`cargo test -p clean-slate-kernel --lib`) once per kernel feature set pr.yml lints, less the listed skips; --shard runs every Nth set (#213)");
     println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
     println!("  check-no-linux [--image [PATH]] #442 Fail when a crate other than the kernel (behind linux-personality) and xtask depends on clean-slate-linux-abi, when the default kernel's dependency tree has it (or the linux-personality tree lacks it), or when check-personality-boundary fails; with --image, fail when the kernel image (default: the debug kernel cargo xtask build writes) holds slices of fixtures/busybox/frozen/busybox, the packed root filesystem's header or its CSROOTFS magic");
     println!("  check-slatefs-deps  #660 Fail when clean-slate-store-crypto (the SlateFS extent crypto) has any in-tree crate in its dependency tree (every feature and target; normal, build and dev edges), when its lib.rs is not unconditionally no_std, or when the store no longer depends on it");
+    println!("  check-slatefs-test-code --image [PATH] #550 Fail when the kernel (default: the debug kernel cargo xtask build writes) or the shipped storage program holds the marker of the SlateFS lane's block hook or probe launcher, the memory gate's feeder or its labelled storage program");
+    println!("  slatefs-memory-gate --run shipped|real-programs|labelled #719 the storage service's heap at full capacity in a release guest (long, so in no suite): 1,024 writers, 1,024 readers, the retirement backlog, a full page cache and the largest requests at once, then 4,096 churn sessions, with the shipped program or the labelled one that is read by owner of its bytes; or rounds of as many real programs as fit; the host scrubs the disk; prints [GATE] slatefs-memory-gate --run NAME PASS");
     println!("  image-report [--base GIT-REF] #660 Print every built service image's PT_LOAD pages as the kernel counts them; fail unless the storage image matches the newest entry of kernel/storage-image-record.toml within one page, that entry gives a change, a reason other than the previous entry's and a reference, STORAGE_SERVICE_MAX_CODE_PAGES is at least the image and at most STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES less one above the record and within STORAGE_SERVICE_DESIGN_BUDGET_PAGES, and (with --base) the record keeps the base's entries and only adds to them");
     println!("  test-serial-input #218 S4 serial receive lane: COM1 on a private loopback socket; the host types a script (plain line, backspace/delete, Ctrl-U, an overlong line, a burst, a full committed buffer, Ctrl-D on a non-empty and an empty line) and checks the echo and every committed read byte for byte; prints [TTY ] PASS (aliases: serial-input)");
     println!("  test-system-boot #218 S3b default image: boots it twice on a fresh lane-owned data disk with the network fixture peer; init starts storage then network, the kernel checks every launched pid holds exactly its manifest grants and reports ready from that pid, boot 1 formats and boot 2 mounts, and the idle thread halts while init waits; prints [SYS ] PASS (aliases: system-boot)");
@@ -6172,6 +6195,8 @@ enum ParsedCommand {
     CheckPersonalityBoundary,
     CheckNoLinux,
     CheckSlatefsDeps,
+    CheckSlatefsTestCode,
+    SlatefsMemoryGate,
     ImageReport,
     TestSystemBoot,
     TestSystemShell,
@@ -6190,6 +6215,7 @@ enum ParsedCommand {
     TestSystemApps,
     TestSystemSharing,
     TestSystemUncounted,
+    TestSlatefsService,
     TestM10Desktop,
     TestM10,
     RunM10Desktop,
@@ -6395,6 +6421,8 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         Some(cmd) if cmd == "check-personality-boundary" => ParsedCommand::CheckPersonalityBoundary,
         Some(cmd) if cmd == "check-no-linux" => ParsedCommand::CheckNoLinux,
         Some(cmd) if cmd == "check-slatefs-deps" => ParsedCommand::CheckSlatefsDeps,
+        Some(cmd) if cmd == "check-slatefs-test-code" => ParsedCommand::CheckSlatefsTestCode,
+        Some(cmd) if cmd == "slatefs-memory-gate" => ParsedCommand::SlatefsMemoryGate,
         Some(cmd) if cmd == "image-report" => ParsedCommand::ImageReport,
         Some(cmd) if cmd == "test-system-boot" || cmd == "system-boot" => {
             ParsedCommand::TestSystemBoot
@@ -6444,6 +6472,9 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         }
         Some(cmd) if cmd == "test-system-uncounted" || cmd == "system-uncounted" => {
             ParsedCommand::TestSystemUncounted
+        }
+        Some(cmd) if cmd == "test-slatefs-service" || cmd == "slatefs-service" => {
+            ParsedCommand::TestSlatefsService
         }
         Some(cmd) if cmd == "m5-disk-create" => ParsedCommand::M5DiskCreate,
         Some(cmd) if cmd == "m5-disk-reset" => ParsedCommand::M5DiskReset,
@@ -7711,6 +7742,12 @@ mod tests {
                 ParsedCommand::TestSystemSharing
             );
         }
+        for alias in ["test-slatefs-service", "slatefs-service"] {
+            assert_eq!(
+                parse_command(Some(alias.as_ref())),
+                ParsedCommand::TestSlatefsService
+            );
+        }
         for alias in ["test-system-uncounted", "system-uncounted"] {
             assert_eq!(
                 parse_command(Some(alias.as_ref())),
@@ -7835,6 +7872,14 @@ mod tests {
         assert_eq!(
             parse_command(Some("check-slatefs-deps".as_ref())),
             ParsedCommand::CheckSlatefsDeps
+        );
+        assert_eq!(
+            parse_command(Some("check-slatefs-test-code".as_ref())),
+            ParsedCommand::CheckSlatefsTestCode
+        );
+        assert_eq!(
+            parse_command(Some("slatefs-memory-gate".as_ref())),
+            ParsedCommand::SlatefsMemoryGate
         );
         assert_eq!(
             parse_command(Some("image-report".as_ref())),

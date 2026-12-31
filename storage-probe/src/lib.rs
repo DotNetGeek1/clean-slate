@@ -13,8 +13,13 @@
 //! read back through a handle opened on `a`, which reaches nothing outside `a`. Then
 //! [`check_v2`] (#656) sends one v2 request through the folder directory, which must be
 //! answered `Unsupported`, and one through the table directory, which must be refused.
+//!
+//! On a SlateFS volume the same image runs one role of [`slatefs`] instead (#550), when its
+//! launcher names one.
 
 #![cfg_attr(not(test), no_std)]
+
+pub mod slatefs;
 
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::object::FolderRecord;
@@ -127,7 +132,7 @@ pub const V2_BUFFER_BYTES: usize = 4096;
 
 /// Checks the v2 storage request path in a boot (#656, #537). Through `folder`, the probe's
 /// folder directory, one `lookup` of `a` from a [`V2_BUFFER_BYTES`] shared buffer must come
-/// back `Unsupported` (what the storage service answers every v2 request until #550), for its
+/// back `Unsupported` (what the storage service answers every v2 request on a v4 disk), for its
 /// own sequence (the client checks the completion answers the request it sent), with no
 /// output: the kernel's submit, slice pin, attestation, input copy at `SERVICE_NEXT` and
 /// checked completion all ran. Then one request through `directory`, a table directory, must

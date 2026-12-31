@@ -189,7 +189,7 @@ pub enum V2Status {
     /// Too large, or no list record fits the slice's capacity.
     TooLarge = 6,
     Corrupt = 7,
-    /// The service does not serve this request (every v2 request until #550).
+    /// The service does not serve this request (every v2 request on a v4 disk).
     Unsupported = 8,
     /// The request's outcome is not known (an I/O error after writes started).
     UnknownOutcome = 9,
