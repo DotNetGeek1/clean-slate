@@ -7171,11 +7171,13 @@ mod tests {
     /// A stand-in guest when [`fake_guest_text`] says it was started as one: writes the text and
     /// exits, or keeps running if `XTASK_FAKE_GUEST_STAY` is set too. Otherwise a no-op.
     ///
-    /// Each part of the text (split at [`FAKE_GUEST_PAUSE`]) is one `write_all` on unbuffered
-    /// stderr, so it reaches the pipe as one write and the loop reads it whole: a part of a
-    /// few dozen bytes is one pipe write, which is atomic on Linux and Windows pipes. Stdout
-    /// would not do: its line buffer splits a write at the last newline (#734's CI failure).
-    /// The loop reads stderr like stdout. Parts are `XTASK_FAKE_GUEST_PAUSE_MS` apart.
+    /// Each part of the text (split at [`FAKE_GUEST_PAUSE`]) is one `write_all` on
+    /// [`unbuffered_stdout`], so it reaches the pipe as one write and the loop reads it whole: a
+    /// part of a few dozen bytes is one pipe write, which is atomic on Linux and Windows pipes.
+    /// `std::io::stdout` would not do: its line buffer splits a write at the last newline (#734's
+    /// CI failure). Nor would stderr: this program's test harness prints its own lines on stdout,
+    /// and the loop reads the two pipes on two threads, so those lines could come between two
+    /// parts (#811). In one pipe they come first. Parts are `XTASK_FAKE_GUEST_PAUSE_MS` apart.
     #[test]
     fn fake_guest() {
         let Some(text) = fake_guest_text(
@@ -7189,17 +7191,28 @@ mod tests {
             .ok()
             .and_then(|ms| ms.parse().ok())
             .map_or(Duration::ZERO, Duration::from_millis);
-        let mut stderr = std::io::stderr();
+        let mut stdout = unbuffered_stdout();
         for (index, part) in text.split(FAKE_GUEST_PAUSE).enumerate() {
             if index > 0 {
                 thread::sleep(pause);
             }
-            std::io::Write::write_all(&mut stderr, part.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut stdout, part.as_bytes()).unwrap();
         }
         if std::env::var_os("XTASK_FAKE_GUEST_STAY").is_some() {
             thread::sleep(Duration::from_secs(60));
         }
         std::process::exit(0);
+    }
+
+    /// This process's stdout without the line buffer of `std::io::stdout`, which is emptied first.
+    fn unbuffered_stdout() -> fs::File {
+        let mut stdout = std::io::stdout();
+        std::io::Write::flush(&mut stdout).unwrap();
+        #[cfg(unix)]
+        let stdout = std::os::fd::AsFd::as_fd(&stdout).try_clone_to_owned();
+        #[cfg(windows)]
+        let stdout = std::os::windows::io::AsHandle::as_handle(&stdout).try_clone_to_owned();
+        stdout.unwrap().into()
     }
 
     /// The acceptance loop run on [`fake_guest`] instead of QEMU, its parts `pause` apart.
