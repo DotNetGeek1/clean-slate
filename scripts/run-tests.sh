@@ -407,6 +407,8 @@ test_weight() {
     test-system-sharing) echo 25 ;;
     # Not measured on CI yet: 55-60 s locally (2026-12-05), one boot and a 47-63 s 140-file fill (#656).
     test-system-uncounted) echo 60 ;;
+    # ESTIMATE, not measured on CI yet: every case's boots and one release kernel (#550).
+    test-slatefs-service) echo 480 ;;
     test-system-isolation) echo 12 ;;
     test-system-shell) echo 5 ;;
     test-system-tablet) echo 4 ;;
