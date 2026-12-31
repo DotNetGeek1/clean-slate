@@ -108,7 +108,7 @@ struct FakeObjects {
     may_hand_over: bool,
     /// #459: the hand-overs the caller staged: `(file id, row, mode)`, newest last.
     hand_overs: Vec<(u64, u64, u64)>,
-    /// #656: the storage service's answer to a v2 request; `None`: today's service's.
+    /// #656: the storage service's answer to a v2 request; `None`: the one on a v4 disk.
     v2_answer: Option<V2Answer>,
     /// #656: every v2 request the service was given: its header and the input it got.
     v2_requests: Vec<(V2Header, Vec<u8>)>,
@@ -118,8 +118,8 @@ struct FakeObjects {
 /// its input, the bytes it writes into the slice (a completion and its output).
 pub type V2Answer = fn(&V2Header, &[u8]) -> Vec<u8>;
 
-/// Today's storage service (#537, `service::answer_v2`): every request `Unsupported`, for its
-/// own sequence, with nothing returned and generation 0.
+/// The storage service on a v4 disk (#537, `service::answer_v2`): every request `Unsupported`,
+/// for its own sequence, with nothing returned and generation 0.
 pub fn v2_unsupported(header: &V2Header, _input: &[u8]) -> Vec<u8> {
     V2Completion {
         status: V2Status::Unsupported,
@@ -443,8 +443,8 @@ impl FakeKernel {
     }
 
     /// #656: the storage service answers v2 requests with `answer` from now on, in place of
-    /// today's service ([`v2_unsupported`]). The kernel's checks stay: a completion that does
-    /// not answer the request or fit its slice still fails it with `EIO`.
+    /// the service on a v4 disk ([`v2_unsupported`]). The kernel's checks stay: a completion
+    /// that does not answer the request or fit its slice still fails it with `EIO`.
     pub fn v2_answer(&mut self, answer: V2Answer) {
         self.objects.v2_answer = Some(answer);
     }

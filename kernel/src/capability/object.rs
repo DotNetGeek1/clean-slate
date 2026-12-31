@@ -705,7 +705,8 @@ impl ObjectRequestQueue {
             .slots
             .iter()
             .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)?;
-        // #537: a v2 request records nothing until #550 defines its accesses.
+        // #537: a v2 request records nothing yet, not even where it is served, on a SlateFS disk
+        // (#550). The privacy ledger's part is #552.
         if slot.directory == OBJECT_NO_DIRECTORY
             || slot.unledgered
             || slot.op == OBJECT_OP_V2_REQUEST

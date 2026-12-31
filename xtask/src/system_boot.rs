@@ -120,8 +120,10 @@ pub(crate) fn ensure_data_disk(path: &Path) -> Result<bool, XtaskError> {
     Ok(true)
 }
 
-/// Refuses a reused data disk that the storage service would refuse, using the store's own
-/// [`probe`]: only a blank disk (the service formats it) or a mountable one is accepted.
+/// Refuses a reused data disk that the v4 store would refuse, using its own [`probe`]: only a
+/// blank disk or a mountable one is accepted. The storage service decides differently in two
+/// cases (#550, `slatefs_loop::choose_engine`): it serves a SlateFS disk, which is refused here,
+/// and it refuses a disk with data behind two zero superblock slots, which passes here as blank.
 pub(crate) fn check_data_disk_store_format(path: &Path) -> Result<(), XtaskError> {
     let mut disk = DiskImage::open(path)?;
     let probed = probe(&mut disk).map_err(|error| {
