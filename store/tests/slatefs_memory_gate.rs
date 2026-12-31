@@ -402,9 +402,9 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
     assert_eq!(completion.status, V2Status::Ok);
 
     // Four figures that all differ, so that none can stand in for another. No idle step runs
-    // meanwhile, so what waits stays: three ended sessions' records, then two ends refused for
-    // space.
-    let (_, output) = ask(service, kernel, list(600));
+    // meanwhile, so what waits stays: the records of three more ended sessions, then two ends
+    // refused for space.
+    let (_, output) = ask(service, kernel, list(900));
     let completion = V2Completion::decode(&output[..V2_COMPLETION_BYTES]).unwrap();
     assert_eq!(completion.status, V2Status::Ok);
     for session in &sessions[..3] {
@@ -419,9 +419,10 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
         end(service, kernel, *session);
     }
     let ended = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
-    assert_eq!((ended.retiring_sessions, ended.queued_ends), (3, 2));
-    // The groups' sessions and session 500: an ended writer stays bound until its record is gone.
-    assert_eq!((ended.writers, ended.readers), (GROUP as u64 + 1, 1));
+    assert_eq!((ended.retiring_sessions, ended.queued_ends), (6, 2));
+    // The groups' sessions, 500, 600 and 700 to 702: an ended writer stays bound until its record is
+    // gone.
+    assert_eq!((ended.writers, ended.readers), (GROUP as u64 + 5, 1));
 
     // `run` as the program calls it, after a restart in the same boot.
     let epoch = service.service_mut().boot_epoch();

@@ -83,6 +83,8 @@ STORAGE_ANYWAY=(
   # The hash of the gate's disks, and how it finds the kernel's lines in a transcript.
   "xtask/src/m8_fixture.rs"
   "xtask/src/system_shell.rs"
+  # How the lane, whose guest runner the gate shares, starts the default image.
+  "xtask/src/system_boot.rs"
 )
 
 counts() {
