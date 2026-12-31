@@ -1,6 +1,6 @@
 # SlateSched
 
-**Design proposal · 31 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `eef297ae`**
+**Design proposal · 31 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `90558e2f`**
 
 A user types in Documents and saves a file while another application keeps every available worker busy. The edit should appear promptly, the save should complete and the busy application should still get its share. Opening more workers must never buy more CPU time. When the editor stalls, the monitor should distinguish a wait for CPU from a wait for storage.
 
@@ -34,7 +34,7 @@ A user types in Documents and saves a file while another application keeps every
 
 ### The scheduling account
 
-Use the [shared application account](RESOURCE-OWNERSHIP.md#shared-application-account) from [#789](https://github.com/DotNetGeek1/clean-slate/issues/789). SCH1 consumes the kernel key and adds CPU policy. The supervisor requests scheduling characteristics within its ceiling. Use the approved install identity for package launches. Verify that two packages launched by the same shell spend independently and that restarting one retains its own debt.
+Use the [shared application account](RESOURCE-OWNERSHIP.md#shared-application-account) from [#789](https://github.com/DotNetGeek1/clean-slate/issues/789). SCH1 consumes the kernel key and adds CPU policy. The supervisor requests scheduling characteristics within its ceiling. Place each approved installed package directly under the system root. Source its CPU ceiling from the kernel's installed-application boot policy. Use normal weight and no reservation by default. The launcher's account is outside the package charge path. Verify that two packages launched by the same shell spend independently and that restarting one retains its own debt.
 
 | Record | Lifetime and contents |
 |---|---|

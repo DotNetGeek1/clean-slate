@@ -1,6 +1,6 @@
 # Resource ownership in Clean-Slate
 
-**Proposed architecture · 31 December 2026 · baseline `eef297ae`**
+**Proposed architecture · 31 December 2026 · baseline `90558e2f`**
 
 Every resource has one accountable owner, a bounded cost and a release path that works even when its client never runs again. Every access requires current authority over the exact operation and extent. A dead client cannot leave an unbounded bill for a live service.
 
@@ -42,6 +42,12 @@ These are logical fields. An inline handle can derive its owner from its contain
 [Issue #789](https://github.com/DotNetGeek1/clean-slate/issues/789) owns this new kernel primitive for [SlateMM #767](https://github.com/DotNetGeek1/clean-slate/issues/767) and [SlateSched #787](https://github.com/DotNetGeek1/clean-slate/issues/787). Existing caller and service identities do not yet constitute a shared spending account. The kernel maps a trusted launch identity to one bounded, boot-local slot and generation, parent account and policy ceiling. Ordinary children inherit the key, including across fork and exec. Only an authorised launch transaction may change it. A PID, executable name or payload cannot select the payer.
 
 Use distinct tags for the boot root, each authorised [service row](../kernel/src/service/control.rs) keyed by `ServiceSpec.id`, and each approved installed package. Ordinary child launches inherit the sponsor. A successful [check_install](../kernel/src/service/package_launch.rs) followed by the [current caller grant and spawn checks](../kernel/src/service/native_spawn.rs) independently authorises a package account. Reserve it before child publication. Keep `child_app_for` for attribution only. Failure rolls back reservations and never falls back to billing the shell.
+
+**Parent and ceilings (#789, #775).** Each approved package account is a direct child of the system root, a sibling of its launcher. Check the package and system ceilings on every admission. The shell pays for its own launch work only. A package cannot borrow shell headroom or consume essential-service reserves.
+
+Use a kernel-owned installed-application policy in the boot profile for aggregate limits on charged pages (including image, tables and shared backing), handles, tasks and CPU entitlement. Enforce the profile once across all instances and descendants. Missing limits refuse admission. Apply [SlateSched](SCHEDULER.md) normal weight with no reservation by default. The installer and launcher cannot mint extra CPU credit.
+
+Apply [package launch checks](../kernel/src/service/package_launch.rs) separately to each instance. Respect the checked plan's requested heap and stack pages within the kernel maxima of 256 and 16 pages respectively. Version 2 also requires the install record's approved bounds. Version 1 remains subject to the kernel maxima. Reject oversized requests before publication. Neither record replaces the aggregate profile. Exhaust shell data-page credit while retaining launch overhead and grant authority. Verify independent package admission. Then exhaust package credit while the shell retains headroom. Finally exhaust the root with both below their own caps.
 
 Use the approved plan's name folded by [same_app_name](../native-abi/src/apps.rs) (ASCII case-insensitive) in the system install namespace. Compare the full bounded name. Store the validated program number as a binding check. A caller string, program number alone, version, digest or launcher row cannot grant fresh credit. Reuse the account across repeated launches, updates and restarts, including case variants. Refuse conflicting name/number rebinding while an old instance, reservation or debt remains. Check for conflicts in both directions. After drain advance the slot generation before reuse.
 
