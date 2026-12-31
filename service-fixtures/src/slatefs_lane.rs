@@ -63,7 +63,7 @@
 //! | Q8b | `refused` on each refused disk | The host compares the disk's hash |
 //! | Q8c | `damage` on a fresh disk, then [`SLATE_CLOSED_PROGRAMS`] times `one-request` | Arms the damage at [`SlateAsk::DamageAlias`] |
 //! | Q9c | `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed | Answers [`SlateAsk::Release`] once no more can be started |
-//! | Q10 | `leave-temporary`, once a round | Fails block write N of the clean-up after each exit. N, the acknowledgements and the real waits are the kernel's to count: the role's process is gone |
+//! | Q10 | `leave-temporary`, named once; the kernel runs it again for each round | Fails block write N of the clean-up after each exit, N from 1 until a clean-up makes fewer, then of one more clean-up the first write of two tries. Prints [`SLATE_CLEANUP_LINE`] a round: N, the acknowledgements and the real waits are the kernel's to count, as the role's process is gone |
 //! | Q13 | `faults` on a fresh disk | Fails the writes it is asked to, and checks the sum at [`SlateAsk::LimitHeld`] |
 //!
 //! Q8a and Q12 run no role: the service exits before it serves, and the system image has its own
@@ -488,6 +488,17 @@ pub const fn slate_role_of(letter: u8) -> Option<SlateRole> {
 pub const SLATE_RESTART_LINE: &str = "[SLATE] restart after-write=";
 /// What the kernel's line with the counts of the whole boot starts with; `key=value` fields follow.
 pub const SLATE_COUNTS_LINE: &str = "[SLATE] counts ";
+
+/// What the kernel's line about one clean-up of [`SlateRole::LeaveTemporary`]'s session starts with,
+/// printed once its end is acknowledged and the service is quiet. The fields after it: `fail-at`,
+/// the block write that was to fail; `tries`, how many tries were to; `failed`, the writes that did;
+/// `block-writes`, all of them; `requests` handed out meanwhile; `real-waits`, waits that blocked
+/// until their deadline; and `us`, the time since the role's verdict.
+pub const SLATE_CLEANUP_LINE: &str = "[SLATE] clean-up ";
+/// How long one clean-up may take before the kernel fails the boot.
+pub const SLATE_CLEANUP_LIMIT_NS: u64 = 30_000_000_000;
+/// The most block writes of one clean-up that are tried: more than any makes.
+pub const SLATE_CLEANUP_WRITES_MAX: u64 = 64;
 
 /// The boot's one final line when everything in it held. The kernel prints it, as the next one, and
 /// ends the boot.

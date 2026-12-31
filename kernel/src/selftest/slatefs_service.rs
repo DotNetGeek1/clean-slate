@@ -19,9 +19,9 @@
 //!
 //! The memory gate's feeder (`slatefs_feeder`, `slatefs-memory-self-test`) will share this module:
 //! it hands out its own work beside `session::serve_next`, `sessions.request_done` and
-//! `session_end_done`, and takes the place of the roles in [`Phase::Roles`]. Cases that need more
-//! than one role after another (many programs at once, a fault in the clean-up after an exit) extend
-//! [`next_role`] in the same way.
+//! `session_end_done`, and takes the place of the roles in [`Phase::Roles`]. A case that needs many
+//! programs at once extends [`next_role`], as [`Round`] does for a fault in the clean-up after an
+//! exit.
 
 use crate::arch::x86_64::context_switch::restore_task_context;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -48,6 +48,7 @@ use crate::service::spawn::launch_slatefs_probe;
 use crate::sync::global_cell::GlobalCell;
 use crate::syscall::install_service_lifecycle_syscall_allocator;
 use crate::syscall::service_lifecycle_syscall_allocator_mut;
+use crate::time::monotonic_ns;
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EINVAL, STATUS_EIO};
 use clean_slate_native_abi::storage_report::StorageReportCode;
 use clean_slate_native_abi::storage_session::{
@@ -56,9 +57,10 @@ use clean_slate_native_abi::storage_session::{
 use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_of, SlateAsk, SlateCall, SlateLine, SlateReport, SlateRole, SLATE_BLOCK_HOOK_MARKER,
-    SLATE_BOOT_FAIL, SLATE_BOOT_PASS, SLATE_COUNTS_LINE, SLATE_HOLD_DURABLE,
-    SLATE_HOLD_NOT_REACHED, SLATE_HOLD_REDONE, SLATE_NO_ROLES, SLATE_PROBE_ALIAS_KEY,
-    SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_ROLES_MAX, SLATE_SUBOP_LANE_CHECK,
+    SLATE_BOOT_FAIL, SLATE_BOOT_PASS, SLATE_CLEANUP_LIMIT_NS, SLATE_CLEANUP_LINE,
+    SLATE_CLEANUP_WRITES_MAX, SLATE_COUNTS_LINE, SLATE_HOLD_DURABLE, SLATE_HOLD_NOT_REACHED,
+    SLATE_HOLD_REDONE, SLATE_NO_ROLES, SLATE_PROBE_ALIAS_KEY, SLATE_RESTART_LINE, SLATE_ROLES_FILE,
+    SLATE_ROLES_MAX, SLATE_SUBOP_LANE_CHECK,
 };
 use clean_slate_service_fixtures::{
     BlockTransportOp, BlockTransportRequest, BlockTransportStatus, STORAGE_SERVICE_HEAP_ADDRESS,
@@ -111,6 +113,31 @@ enum Hold {
     /// It completed the request with so many block writes of its own.
     Completed {
         writes: u64,
+    },
+}
+
+/// Q10: one run of [`SlateRole::LeaveTemporary`] and the clean-up after it, in which block write `at`
+/// fails, and with `tries` 2 the first write of the next try too. The kernel runs the role again
+/// for each: `at` is 1, 2 and so on until a clean-up makes fewer writes, then one round has two
+/// tries that fail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Round {
+    at: u64,
+    tries: u64,
+    clean_up: CleanUp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CleanUp {
+    /// The round's program still runs.
+    NotYet,
+    /// It has passed, at this time, and its end is not handed to the service yet.
+    Exiting { since_ns: u64 },
+    /// The end of `session` was handed out, with these counts before anything was done for it.
+    Running {
+        since_ns: u64,
+        session: u64,
+        before: Counts,
     },
 }
 
@@ -194,6 +221,7 @@ struct Lane {
     phase: Phase,
     running: Option<Running>,
     watch: Option<Watch>,
+    round: Option<Round>,
     hold: Hold,
     view: DiskView,
     change: DiskChange,
@@ -218,6 +246,7 @@ impl Lane {
             phase: Phase::Roles,
             running: None,
             watch: None,
+            round: None,
             hold: Hold::NotReached,
             view: DiskView {
                 start_is_zero: false,
@@ -305,7 +334,9 @@ pub(crate) fn on_service_complete() {
 }
 
 pub(crate) fn on_session_end_handed(session: u64) {
-    lane().session_ends.handed(session);
+    let lane = lane();
+    lane.session_ends.handed(session);
+    lane.clean_up_begins(session);
 }
 
 /// The service acknowledged the end of `session`; `done`: the kernel had handed it that end.
@@ -328,6 +359,51 @@ impl Lane {
         }
         if let Hold::Restarted { writes } = &mut self.hold {
             writes.get_or_insert(0);
+        }
+    }
+
+    /// The end of `session` was handed out: the clean-up of a [`Round`] whose program has exited
+    /// begins, and its block writes count from here.
+    fn clean_up_begins(&mut self, session: u64) {
+        let Some(round) = &mut self.round else {
+            return;
+        };
+        if let CleanUp::Exiting { since_ns } = round.clean_up {
+            round.clean_up = CleanUp::Running {
+                since_ns,
+                session,
+                before: self.counts,
+            };
+            self.watch = Some(Watch {
+                plan: Plan::Fail {
+                    at: round.at,
+                    tries: round.tries,
+                },
+                writes: Some(0),
+            });
+        }
+    }
+}
+
+impl Round {
+    const FIRST: Self = Self {
+        at: 1,
+        tries: 1,
+        clean_up: CleanUp::NotYet,
+    };
+
+    /// The round after this one, in which `failed` block writes failed; `None` after the last.
+    fn next(self, failed: u64) -> Option<Self> {
+        match (self.tries, failed) {
+            (1, 0) => Some(Self {
+                tries: 2,
+                ..Self::FIRST
+            }),
+            (1, _) => Some(Self {
+                at: self.at + 1,
+                ..Self::FIRST
+            }),
+            _ => None,
         }
     }
 }
@@ -380,6 +456,10 @@ impl SessionEndLog {
             *slot = session;
         }
         self.ends.handed += 1;
+    }
+
+    fn is_acknowledged(&self, session: u64) -> bool {
+        self.acknowledged.contains(&session)
     }
 
     fn acknowledged(&mut self, session: u64, done: bool) {
@@ -540,10 +620,16 @@ fn lane_check(check: u64, argument: u64) -> u64 {
             match report {
                 SlateReport::Step(_) | SlateReport::Figure(..) => {}
                 SlateReport::Passed(role) if role == running.role && !running.passed => {
-                    lane().running = Some(Running {
+                    let lane = lane();
+                    lane.running = Some(Running {
                         passed: true,
                         ..running
                     });
+                    if let Some(round) = &mut lane.round {
+                        round.clean_up = CleanUp::Exiting {
+                            since_ns: monotonic_ns(),
+                        };
+                    }
                 }
                 SlateReport::Passed(_) => fail(format_args!("not the verdict of the one role")),
                 SlateReport::Failed(_) => end_boot(false),
@@ -777,6 +863,11 @@ fn next_role() {
                 role.name()
             ));
         }
+        if let Some(round) = lane().round {
+            if !clean_up_is_done(round) {
+                return;
+            }
+        }
         lane().running = None;
     }
     let lane = lane();
@@ -789,6 +880,9 @@ fn next_role() {
     let Some(role) = slate_role_of(letter) else {
         fail(format_args!("no role has the letter {letter:#x}"));
     };
+    if role == SlateRole::LeaveTemporary {
+        lane.round.get_or_insert(Round::FIRST);
+    }
     let slot = unsafe { service_lifecycle_controller_mut() }
         .allocate_scheduler_slot()
         .unwrap_or_else(|message| fatal_kernel_error(message));
@@ -806,6 +900,49 @@ fn next_role() {
         role.name(),
         probe.pid
     ));
+}
+
+/// Whether the clean-up of `round`, whose program is gone, is done: its session's end acknowledged and
+/// nothing left to do. Then prints what it took, and sets the next round up with the same role
+/// again.
+fn clean_up_is_done(round: Round) -> bool {
+    let quiet = is_quiet();
+    let lane = lane();
+    let since_ns = match round.clean_up {
+        CleanUp::NotYet => fail(format_args!("a round without its program")),
+        CleanUp::Exiting { since_ns } | CleanUp::Running { since_ns, .. } => since_ns,
+    };
+    let took_ns = monotonic_ns().saturating_sub(since_ns);
+    let done = match round.clean_up {
+        CleanUp::Running {
+            session, before, ..
+        } if quiet && lane.session_ends.is_acknowledged(session) => before,
+        _ if took_ns > SLATE_CLEANUP_LIMIT_NS => fail(format_args!(
+            "the clean-up with write {} failing stalled: quiet={quiet} {:?}",
+            round.at, round.clean_up
+        )),
+        _ => return false,
+    };
+    lane.watch = None;
+    let failed = lane.counts.failed_writes - done.failed_writes;
+    kernel_log_fmt(format_args!(
+        "{SLATE_CLEANUP_LINE}fail-at={} tries={} failed={failed} block-writes={} requests={} \
+         real-waits={} us={}\n",
+        round.at,
+        round.tries,
+        lane.counts.block_writes - done.block_writes,
+        lane.counts.requests - done.requests,
+        lane.counts.real_waits - done.real_waits,
+        took_ns / 1_000
+    ));
+    lane.round = round.next(failed);
+    if let Some(next) = lane.round {
+        if next.at > SLATE_CLEANUP_WRITES_MAX {
+            fail(format_args!("a clean-up of too many block writes"));
+        }
+        lane.next_role -= 1;
+    }
+    true
 }
 
 /// The script is done and the service gone: what was counted, for the host to judge, and the verdict.
@@ -957,6 +1094,44 @@ mod tests {
         });
         let failed = [1, 2, 3, 4, 5].map(|_| write(SERVICE).is_err());
         assert_eq!(failed, [false, true, true, false, false]);
+    }
+
+    /// Q10's rounds: each write of the clean-up fails once, and only from when the program's end is
+    /// handed out; the last round fails two tries.
+    #[test]
+    fn a_round_fails_one_write_of_the_clean_up_and_the_last_round_two_tries() {
+        const WRITES: u64 = 3;
+        let mut round = Some(Round::FIRST);
+        let mut seen = std::vec::Vec::new();
+        let mut session = 10;
+        while let Some(now) = round {
+            session += 1;
+            lane().round = round;
+            on_session_end_handed(1);
+            assert_eq!(lane().round, round, "the end of another program");
+            lane().round = Some(Round {
+                clean_up: CleanUp::Exiting { since_ns: 0 },
+                ..now
+            });
+            assert_eq!(write(SERVICE), done(), "before the end was handed out");
+            let before = lane().counts;
+            on_session_end_handed(session);
+            assert!(matches!(
+                lane().round.map(|round| round.clean_up),
+                Some(CleanUp::Running { session: of, before: at, .. })
+                    if of == session && at == before
+            ));
+            // Each try starts again, and is over at its first failed write.
+            while !(0..WRITES).all(|_| write(SERVICE).is_ok()) {}
+            lane().watch = None;
+            let failed = lane().counts.failed_writes - before.failed_writes;
+            seen.push((now.at, now.tries, failed));
+            round = now.next(failed);
+        }
+        assert_eq!(
+            seen,
+            [(1, 1, 1), (2, 1, 1), (3, 1, 1), (4, 1, 0), (1, 2, 2)]
+        );
     }
 
     #[test]

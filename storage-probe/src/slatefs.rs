@@ -1012,7 +1012,9 @@ impl<S: Syscalls> Lane<'_, S> {
         self.enter(SlateStep::Temporary);
         let temporary = self.temporary(client, root)?;
         self.write(client, data, temporary, OWN, SLATE_LEFT_BYTES)?;
-        self.read(client, temporary, OWN, SLATE_LEFT_BYTES, SLATE_LEFT_BYTES)
+        self.read(client, temporary, OWN, SLATE_LEFT_BYTES, SLATE_LEFT_BYTES)?;
+        // Nothing but this session's end is left for the service after the exit.
+        self.quiet()
     }
 
     fn v1(&mut self, client: &mut StorageV2<'_>, handle: u64, root: V2Target) -> Checked {
