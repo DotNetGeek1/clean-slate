@@ -430,6 +430,25 @@ fn read_display_size(io: &mut impl FwCfgIo) -> Option<(u32, u32)> {
     parse_display_size(&payload[..len])
 }
 
+/// The file `name` for a self-test kernel, as [`read_named_file`] reads it.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn read_self_test_file(name: &[u8], out: &mut [u8]) -> Option<usize> {
+    #[cfg(not(test))]
+    {
+        let feature_ecx =
+            unsafe { core::arch::x86_64::__cpuid(crate::arch::x86_64::CPUID_FEATURES_LEAF).ecx };
+        if !crate::arch::x86_64::hypervisor_present_from_cpuid(feature_ecx) {
+            return None;
+        }
+        read_named_file(&mut LegacyPorts, name, out)
+    }
+    #[cfg(test)]
+    {
+        let _ = (name, out);
+        None
+    }
+}
+
 /// Finds `name` in the file directory and reads it whole into `out`; `None` when the device,
 /// the directory or the file is missing or unreadable, or the file is longer than `out`.
 fn read_named_file(io: &mut impl FwCfgIo, name: &[u8], out: &mut [u8]) -> Option<usize> {

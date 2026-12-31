@@ -3,7 +3,16 @@
 //! `ExitBootServices`, allocator/IDT/GDT/syscall bring-up and then either
 //! dispatches into the selected milestone self-test or starts the scheduler.
 
-#[cfg(any(test, clean_slate_system_init))]
+#[cfg(any(
+    test,
+    clean_slate_system_init,
+    clean_slate_userspace_selftest = "slatefs-service"
+))]
+// The SlateFS lane's kernel reads its own file only, through the same port code.
+#[cfg_attr(
+    all(not(test), clean_slate_userspace_selftest = "slatefs-service"),
+    allow(dead_code)
+)]
 pub(crate) mod boot_options;
 pub(crate) mod gop;
 pub(crate) mod uefi;
@@ -170,6 +179,8 @@ use crate::selftest::m9_linux_trace::start_m9_linux_trace_self_test;
 use crate::selftest::m9_low_va::start_m9_low_va_self_test;
 #[cfg(clean_slate_boot_selftest = "m9-syscall-fail-closed")]
 use crate::selftest::m9_syscall_fail_closed::start_m9_syscall_fail_closed_self_test;
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+use crate::selftest::slatefs_service::start_slatefs_service_self_test;
 use crate::sync::global_cell::GlobalCell;
 use crate::syscall::initialize_syscall_abi;
 use ::uefi::mem::memory_map::{MemoryMap, MemoryMapMut};
@@ -657,6 +668,11 @@ fn run_inner() -> Result<(), &'static str> {
     #[cfg(clean_slate_userspace_selftest = "m10-storage")]
     {
         start_m10_storage_self_test(allocator)
+    }
+
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    {
+        start_slatefs_service_self_test(allocator)
     }
 
     #[cfg(clean_slate_userspace_selftest = "m10-net")]

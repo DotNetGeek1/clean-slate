@@ -493,7 +493,7 @@ impl SessionEnds {
     }
 
     /// Entries in use, live or ended.
-    #[cfg(test)]
+    #[cfg(any(test, clean_slate_userspace_selftest = "slatefs-service"))]
     pub(super) fn occupied(&self) -> usize {
         self.entries
             .iter()
@@ -514,6 +514,12 @@ impl SessionEnds {
 /// [`SessionEnds::block_counts`] of the kernel's table, for the block bridge.
 pub(crate) fn block_counts(service: HolderId) -> Option<&'static mut BlockCounts> {
     queue_mut().sessions.block_counts(service)
+}
+
+/// How many sessions the kernel's table holds, live or ended.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn tracked_sessions() -> usize {
+    queue_mut().sessions.occupied()
 }
 
 /// What `OBJECT_SUBOP_SERVICE_NEXT` hands the storage service.
@@ -608,7 +614,11 @@ pub(super) fn serve_next(
 /// A frame it cannot write gives the session end back, so no instance loses one it never saw.
 pub(super) fn hand_session_end(service: HolderId, out: u64, end: SessionEnd) -> u64 {
     match copy_to_user(out, &clean_slate_service_fixtures::encode_session_end(end)) {
-        Ok(()) => OBJECT_SERVICE_NEXT_GOT_SESSION_END,
+        Ok(()) => {
+            #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+            crate::selftest::slatefs_service::on_session_end_handed(end.session);
+            OBJECT_SERVICE_NEXT_GOT_SESSION_END
+        }
         Err(_) => {
             queue_mut().sessions.give_back(service, end.session);
             SYSCALL_EINVAL
@@ -636,7 +646,10 @@ pub(super) fn session_end_done(holder: HolderId, raw_role: u64, session: u64) ->
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         return error.syscall_status();
     }
-    if queue_mut().sessions.done(holder, session) {
+    let done = queue_mut().sessions.done(holder, session);
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    crate::selftest::slatefs_service::on_session_end_done(session, done);
+    if done {
         0
     } else {
         SYSCALL_EINVAL

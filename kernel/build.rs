@@ -107,6 +107,7 @@ const USERSPACE_DISPATCH_ARMS: &[(&str, &[&str])] = &[
     ("m10-port", &["m10-port-self-test"]),
     ("m10-native-memory", &["m10-native-memory-self-test"]),
     ("m10-clock", &["m10-clock-self-test"]),
+    ("slatefs-service", &["slatefs-service-self-test"]),
     // Before `m6-object`: the storage lane enables the object feature for its storage service.
     ("m10-storage", &["m10-storage-self-test"]),
     ("m10-net", &["m10-net-client-self-test"]),
@@ -794,7 +795,7 @@ fn main() {
         "clean-slate-storage-userspace",
         true,
     );
-    if env::var("CARGO_FEATURE_M10_STORAGE_SELF_TEST").is_ok() {
+    if any_feature_enabled(&["m10-storage-self-test", "slatefs-service-self-test"]) {
         embed_userspace_image(
             "storage_probe_userspace.bin",
             "clean-slate-storage-probe-userspace",

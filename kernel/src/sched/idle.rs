@@ -47,6 +47,8 @@ fn idle_thread_one_wait() {
     crate::selftest::wait_latency::observe_idle_halt();
     #[cfg(feature = "system-test-hooks")]
     without_interrupts(crate::service::system_test_hooks::on_idle);
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    without_interrupts(crate::selftest::slatefs_service::on_idle);
     enable_interrupts_and_halt();
     // Interrupts stay masked from the scheduler decision through the stack
     // switch. `wake_from_idle_loop` moves `current_thread` to the selected

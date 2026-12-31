@@ -463,6 +463,30 @@ impl fmt::Display for SlateLine {
     }
 }
 
+/// QEMU's `fw_cfg` file that says which roles the test kernel runs, one after another: a
+/// [`slate_role_letter`] each, [`SLATE_ROLES_MAX`] at most. So one kernel serves every case.
+pub const SLATE_ROLES_FILE: &str = "opt/clean-slate/slatefs-roles";
+pub const SLATE_ROLES_MAX: usize = 64;
+
+/// `a` for the role with code 1, and so on.
+pub const fn slate_role_letter(role: SlateRole) -> u8 {
+    b'a' + (role.code() as u8 - 1)
+}
+
+/// The role of a [`slate_role_letter`].
+pub const fn slate_role_of(letter: u8) -> Option<SlateRole> {
+    if letter < b'a' {
+        return None;
+    }
+    SlateRole::from_code((letter - b'a') as u64 + 1)
+}
+
+/// What the kernel's line starts with when it restarts a held service: the block write, from 1,
+/// after which it was held follows.
+pub const SLATE_RESTART_LINE: &str = "[SLATE] restart after-write=";
+/// What the kernel's line with the counts of the whole boot starts with; `key=value` fields follow.
+pub const SLATE_COUNTS_LINE: &str = "[SLATE] counts ";
+
 /// The boot's one final line when everything in it held. The kernel prints it, as the next one, and
 /// ends the boot.
 pub const SLATE_BOOT_PASS: &str = "[SLATE] boot PASS";
@@ -753,6 +777,19 @@ mod tests {
         }
         assert!(!SLATE_BOOT_PASS.contains("] FAIL"));
         assert!(SLATE_BOOT_FAIL.contains("] FAIL"));
+    }
+
+    #[test]
+    fn every_role_has_its_letter() {
+        const _: () = assert!(SlateRole::ALL.len() <= 26);
+        for role in SlateRole::ALL {
+            let letter = slate_role_letter(*role);
+            assert!(letter.is_ascii_lowercase());
+            assert_eq!(slate_role_of(letter), Some(*role));
+        }
+        for other in [0, b'A', b'`', b'm', b'z', 0xFF] {
+            assert_eq!(slate_role_of(other), None);
+        }
     }
 
     #[test]
