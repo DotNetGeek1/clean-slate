@@ -8,15 +8,15 @@
 //! (`slatefs/`), so it may use the native ABI's v2 types; the engine is reached only through
 //! its public API.
 //!
-//! **Which engine serves a disk** ([`detect`]). Only what is on the disk decides. The v4
-//! superblock magic in either superblock block keeps the v4 path; the SlateFS selector magic
-//! in the first sector of any of the four selector copies selects this module; a disk whose
-//! v4 superblock blocks and SlateFS genesis pages (0 to 6) are all zero is blank (the v4 path
-//! formats it); anything else is unknown (the v4 path refuses it without writing). All four
-//! copies and the genesis pages are looked at because a SlateFS volume whose selector sectors
-//! were destroyed reads blank in both v4 superblock blocks, and the v4 path would format it.
-//! Detection only reads. Nothing in this module ever formats (`slatefs_probe_disk` does, for the
-//! test lanes, on the host).
+//! **What a disk looks like** ([`detect`]). The v4 superblock magic in either superblock block is
+//! v4; the SlateFS selector magic in the first sector of any of the four selector copies is
+//! SlateFS; v4 superblock blocks and SlateFS genesis pages (0 to 6) that are all zero are blank;
+//! anything else is unknown. Neither "blank" nor "unknown" says that the v4 engine may open the
+//! disk: it looks at the two superblock blocks only and formats when both are zero, so it would
+//! erase a SlateFS volume whose selector sectors were destroyed (unknown here), and one whose first
+//! 28 KiB were (blank here). `slatefs_loop::choose_engine` decides what serves a disk and what is
+//! refused. Detection only reads. Nothing in this module ever formats (`slatefs_probe_disk` does,
+//! for the test lanes, on the host).
 //!
 //! **Mount** ([`SlateService::start`]). Every check that can refuse (normal mount itself, the
 //! record features, the boot plan) runs on a read-only mount, which never writes; only then is
@@ -229,7 +229,7 @@ pub const CACHE_INDEX_BYTES_PER_PAGE: usize = 160;
 /// earlier boots' sessions, which this module never makes, have their own `MAX_SESSIONS`.)
 /// The host measurement checks the per-session figure.
 pub const SESSION_TABLE_BYTES_PER_SESSION: usize = 256;
-/// Served requests between two scheduled maintenance steps under sustained load
+/// Completed requests, of any kind, between two scheduled maintenance steps under sustained load
 /// ([`SlateService::after_completion`]).
 pub const HOUSEKEEPING_EVERY: u64 = 16;
 /// Session ends attempted per step.
@@ -478,29 +478,32 @@ pub fn request_tag(header: &V2Header, input: &[u8], capability: u64) -> RequestT
 /// What the first sectors of a disk say.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DiskKind {
-    /// A v4 store's superblock magic: the v4 path.
+    /// A v4 store's superblock magic.
     V4,
     /// A SlateFS selector copy's magic: this module.
     SlateFs,
     /// Every byte of the two v4 superblock blocks and of the pages SlateFS genesis writes
-    /// (pages 0 to 6) is zero: the v4 path, which formats it as v4.
+    /// (pages 0 to 6) is zero. There can be data behind them.
     Blank,
-    /// Something neither knows: the v4 path, which refuses it without writing.
+    /// Something neither knows. The v4 engine would format it if its two superblock blocks are
+    /// zero.
     Unknown,
 }
 
 impl DiskKind {
-    /// Whether the disk goes to the v4 engine, unchanged.
+    /// Whether the disk is not SlateFS. Not whether the v4 engine may open it:
+    /// `slatefs_loop::choose_engine` decides that.
     pub const fn is_v4_path(self) -> bool {
         !matches!(self, Self::SlateFs)
     }
 }
 
 /// Reads the two v4 superblock blocks and the pages SlateFS genesis writes (pages 0 to 6: the
-/// four selector copies and the first tree roots) and says which engine the disk belongs to.
-/// "Blank" is precise: every one of those bytes zero. A SlateFS volume whose selector sectors
-/// were all destroyed still has tree pages there, so it is `Unknown` (the v4 path refuses it
-/// without writing), never blank. Reads only.
+/// four selector copies and the first tree roots) and says what the disk looks like. "Blank" is
+/// precise: every one of those bytes zero. A SlateFS volume whose selector sectors were all
+/// destroyed still has tree pages there, so it is `Unknown`; one whose first 28 KiB were is
+/// `Blank`, with its data still behind them. With sectors of neither 512 nor 4,096 bytes, which
+/// SlateFS does not support, only the two superblock blocks are read. Reads only.
 pub fn detect<D: BlockDevice>(device: &mut D) -> Result<DiskKind, BlockIoError> {
     let geometry = device.geometry();
     let sector = geometry.logical_block_size() as usize;
@@ -1321,6 +1324,8 @@ pub struct SlateService<D, R> {
     state: State<D>,
     scopes: R,
     boot_epoch: u64,
+    /// Whether this is the boot's first instance: no epoch was handed over.
+    opened_boot: bool,
     /// Sessions whose end the coordinator took and whose outcome record waits for retirement
     /// (session number to holder): refused meanwhile, presented again to a reopened
     /// coordinator, and forgotten once retired. At most `MAX_SESSIONS` (they hold records).
@@ -1351,8 +1356,8 @@ pub struct SlateService<D, R> {
     turn: Side,
     /// Whether the volume was reopened since the current idle step began.
     reopened: bool,
-    /// Requests served since the last step of `after_completion` or housekeeping.
-    served_since_housekeeping: u64,
+    /// Completions since the last step of `after_completion` or housekeeping.
+    completed_since_housekeeping: u64,
     /// At most one notice of each kind waits; repeats are counted per kind.
     notices: Vec<Notice>,
     dropped_notices: Vec<(&'static str, u64)>,
@@ -1369,6 +1374,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             state: State::Lost,
             scopes,
             boot_epoch: 0,
+            opened_boot: handed_over.is_none(),
             ended: BTreeMap::new(),
             pending_ends: VecDeque::new(),
             refusals: BTreeMap::new(),
@@ -1378,7 +1384,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             armed: false,
             turn: Side::Ends,
             reopened: false,
-            served_since_housekeeping: 0,
+            completed_since_housekeeping: 0,
             notices: Vec::new(),
             dropped_notices: Vec::new(),
             cleanup_reported: false,
@@ -1518,6 +1524,23 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         matches!(self.state, State::Serving(_))
     }
 
+    /// Whether clients are served: [`SlateService::is_serving`], and the volume has not failed
+    /// closed. Otherwise every request is answered `Corrupt`.
+    pub fn is_open(&self) -> bool {
+        self.coordinator()
+            .is_some_and(|coordinator| coordinator.cleanup_error().is_none())
+    }
+
+    /// Whether session `session` certainly left nothing on the volume to clean up, so that its end
+    /// may be acknowledged even when nothing can be written any more: this instance opened the boot
+    /// and never bound the session as a writer, which every mutation does before it runs. Of a
+    /// session an earlier instance of the boot may have served nothing is certain.
+    pub fn left_nothing(&self, session: u64) -> bool {
+        self.opened_boot
+            && !self.holders.contains_key(&session)
+            && !self.ended.contains_key(&session)
+    }
+
     /// The boot epoch the service serves with (for the kernel's handover, #709); 0 when not
     /// serving.
     pub fn boot_epoch(&self) -> u64 {
@@ -1637,7 +1660,6 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// attested capacity. Returns the bytes written.
     pub fn serve(&mut self, request: &V2Request, input: &[u8], out: &mut [u8]) -> usize {
         self.stats.requests = self.stats.requests.saturating_add(1);
-        self.served_since_housekeeping = self.served_since_housekeeping.saturating_add(1);
         let capacity = usize::try_from(request.attested.capacity)
             .unwrap_or(usize::MAX)
             .min(out.len())
@@ -1751,16 +1773,19 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
 
     /// Called after each completion has been handed back (slice 4: after
     /// `OBJECT_SUBOP_SERVICE_COMPLETE`), so it never delays an answer already made: every
-    /// [`HOUSEKEEPING_EVERY`] served requests, one scheduled step, chosen as in
+    /// [`HOUSEKEEPING_EVERY`] completions, one scheduled step, chosen as in
     /// [`SlateService::idle`] and on the same turn, housekeeping's armed try included. Under
     /// requests that never let the queue empty, `idle` never runs; this keeps session ends,
     /// retirement and cleanup moving, and lets housekeeping that was blocked or suspended go on
-    /// once it can. Returns whether a step was due (with nothing runnable it does nothing).
+    /// once it can. A request refused without [`SlateService::serve`] counts as any other: enough
+    /// of those hold `idle` back too. Returns whether a step was due (with nothing runnable it
+    /// does nothing).
     pub fn after_completion(&mut self) -> bool {
-        if self.served_since_housekeeping < HOUSEKEEPING_EVERY {
+        self.completed_since_housekeeping = self.completed_since_housekeeping.saturating_add(1);
+        if self.completed_since_housekeeping < HOUSEKEEPING_EVERY {
             return false;
         }
-        self.served_since_housekeeping = 0;
+        self.completed_since_housekeeping = 0;
         match self.next_side() {
             Some(Side::Ends) => {
                 self.ends_step();
@@ -1847,7 +1872,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         if armed {
             coordinator.retry_suspended_housekeeping();
         }
-        self.served_since_housekeeping = 0;
+        self.completed_since_housekeeping = 0;
         self.stats.housekeeping_runs = self.stats.housekeeping_runs.saturating_add(1);
         let ran = coordinator.run_once().is_ok();
         self.check_health();
