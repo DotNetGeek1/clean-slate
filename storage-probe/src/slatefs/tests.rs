@@ -1043,6 +1043,31 @@ fn a_session_fails_on_a_refused_write_and_if_it_is_never_released() {
     );
 }
 
+/// Q9c: it says how many names the folder holds, over more than two pages, and a name that a page
+/// leaves out is missing from the number. Whether the number is right is the host's to say.
+#[test]
+fn a_whole_listing_counts_the_names_it_was_given() {
+    const NAMES: u64 = 2 * V2_LIST_MAX_RESULTS + 22;
+    for (wrong, names) in [(None, NAMES), (Some(Wrong::ListSkips), NAMES - 1)] {
+        fresh(wrong);
+        world(|world| {
+            for n in 0..NAMES {
+                let name = format!("name-{n:03}");
+                world.insert(Some(ROOT), name.as_bytes(), Some(Vec::new()));
+            }
+        });
+        let before = world(|world| world.objects.len());
+        assert_eq!(verdict(SlateRole::ListAll), Ok(()));
+        assert_eq!(figure(SlateFigure::Names), Some(names));
+        assert_eq!(world(|world| world.objects.len()), before);
+    }
+    world(|world| world.open = false);
+    assert_eq!(
+        verdict(SlateRole::ListAll),
+        Err(answered(SlateStep::List, V2Status::Corrupt, V2Status::Ok))
+    );
+}
+
 /// Q9c with more programs than buffers: one that gets its first buffer and not its second gives the
 /// first back and tries again.
 #[test]

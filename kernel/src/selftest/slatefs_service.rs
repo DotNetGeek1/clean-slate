@@ -17,11 +17,10 @@
 //! the service after one, make the start of the disk read as zeros, and damage the page that holds
 //! the probe folder's alias.
 //!
-//! The memory gate's feeder (`slatefs_feeder`, `slatefs-memory-self-test`) will share this module:
-//! it hands out its own work beside `session::serve_next`, `sessions.request_done` and
-//! `session_end_done`, and takes the place of the roles in [`Phase::Roles`]. A case that needs many
-//! programs at once extends [`next_role`], as [`Round`] does for a fault in the clean-up after an
-//! exit.
+//! The memory gate's kernels (`slatefs-memory-self-test`) share this module: one of the gate's scripts
+//! (`slatefs_feeder`, `slatefs_programs`), if QEMU names one, takes the place of the roles in
+//! [`Phase::Roles`]. A case that needs more than one role after another extends [`next_role`], as
+//! [`Round`] does for a fault in the clean-up after an exit.
 
 use crate::arch::x86_64::context_switch::restore_task_context;
 use crate::arch::x86_64::interrupt_context::SyscallContext;
@@ -54,7 +53,7 @@ use clean_slate_native_abi::storage_report::StorageReportCode;
 use clean_slate_native_abi::storage_session::{
     OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_TIMED_OUT,
 };
-use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan};
+use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan, GATE_PASSED};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_of, SlateAsk, SlateCall, SlateLine, SlateReport, SlateRole, SLATE_BLOCK_HOOK_MARKER,
     SLATE_BOOT_FAIL, SLATE_BOOT_PASS, SLATE_CLEANUP_LIMIT_NS, SLATE_CLEANUP_LINE,
@@ -598,6 +597,10 @@ pub(crate) fn handle_harness_subop(frame: &mut SyscallContext) -> bool {
     if frame.rdi != SLATE_SUBOP_LANE_CHECK {
         return false;
     }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_programs::handle_call(frame) {
+        return true;
+    }
     frame.rax = lane_check(frame.rsi, frame.rdx);
     true
 }
@@ -785,7 +788,7 @@ fn service_pid() -> Option<u64> {
     unsafe { service_lifecycle_controller_mut() }.live_pid(STORAGE_SERVICE_ID)
 }
 
-fn allocator() -> &'static mut PageAllocator {
+pub(crate) fn allocator() -> &'static mut PageAllocator {
     service_lifecycle_syscall_allocator_mut()
         .as_mut()
         .unwrap_or_else(|| fatal_kernel_error("[SLATE] allocator missing"))
@@ -838,8 +841,15 @@ pub(crate) fn on_idle() {
                 finish();
             }
         }
-        _ if !service_lives && lane().role_count == 0 => finish(),
+        _ if !service_lives && lane().role_count == 0 && !runs_gate() => finish(),
         _ if !service_lives => fail(format_args!("the storage service is gone")),
+        #[cfg(feature = "slatefs-memory-self-test")]
+        Phase::Roles if runs_gate() => {
+            let blocked = service_pid().is_some_and(service_waits_for_work);
+            if crate::selftest::slatefs_feeder::on_idle(blocked, is_quiet()) {
+                lane().phase = Phase::Settling;
+            }
+        }
         Phase::Roles => next_role(),
         Phase::Settling => {
             if is_quiet() {
@@ -848,6 +858,14 @@ pub(crate) fn on_idle() {
             }
         }
     }
+}
+
+/// Whether a script of the memory gate runs in place of the roles.
+fn runs_gate() -> bool {
+    #[cfg(feature = "slatefs-memory-self-test")]
+    return crate::selftest::slatefs_feeder::has_script();
+    #[cfg(not(feature = "slatefs-memory-self-test"))]
+    false
 }
 
 /// Starts the next role once the last one's process is gone, or ends the roles.
@@ -963,10 +981,16 @@ fn finish() -> ! {
         counts.failed_writes,
         counts.most_tracked
     ));
-    let ends = GateLine::Ends(lane.session_ends.ends);
+    let ends = lane.session_ends.ends;
+    #[cfg(feature = "slatefs-memory-self-test")]
+    let ends = crate::selftest::slatefs_feeder::ends().unwrap_or(ends);
+    let ends = GateLine::Ends(ends);
     kernel_log_fmt(format_args!("{ends}\n"));
     if let Some(scan) = lane.heap_scan {
         kernel_log_fmt(format_args!("{}\n", GateLine::HeapScan(scan)));
+    }
+    if runs_gate() {
+        kernel_log_fmt(format_args!("{GATE_PASSED}\n"));
     }
     end_boot(true)
 }
@@ -978,7 +1002,7 @@ fn fail(what: core::fmt::Arguments<'_>) -> ! {
 }
 
 /// The boot's one verdict, after which QEMU ends.
-fn end_boot(passed: bool) -> ! {
+pub(crate) fn end_boot(passed: bool) -> ! {
     let (line, status) = if passed {
         (SLATE_BOOT_PASS, QEMU_EXIT_SUCCESS)
     } else {
@@ -1000,6 +1024,8 @@ pub(crate) fn start_slatefs_service_self_test(page_allocator: PageAllocator) -> 
     if &lane.roles[..count] != SLATE_NO_ROLES.as_bytes() {
         lane.role_count = count;
     }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    crate::selftest::slatefs_feeder::read_script();
     let kernel_root = current_root_frame_address();
     install_service_lifecycle_syscall_allocator(page_allocator);
     lane.lifecycle_capability = {

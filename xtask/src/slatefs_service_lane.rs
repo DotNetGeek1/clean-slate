@@ -49,7 +49,7 @@ const FEATURE: &str = "slatefs-service-self-test";
 /// Longer than a role waits for anything it asked, so a role's own failure is seen.
 const BOOT_TIMEOUT: Duration = Duration::from_secs(180);
 /// QEMU's status when the kernel ends a boot that passed: `QEMU_EXIT_SUCCESS << 1 | 1`.
-const PASSED_STATUS: i32 = 0x10 << 1 | 1;
+pub(crate) const PASSED_STATUS: i32 = 0x10 << 1 | 1;
 /// Q10: the clean-ups with one failed write, at least.
 const FAULTS_MIN: u64 = 10;
 
@@ -307,10 +307,10 @@ fn check_markers(kernel: &[u8]) -> Result<(), String> {
 // --- One boot --------------------------------------------------------------------------------------
 
 /// What a boot left behind.
-struct Guest {
-    serial: String,
+pub(crate) struct Guest {
+    pub(crate) serial: String,
     /// How QEMU ended; `None` if the host stopped it.
-    status: Option<i32>,
+    pub(crate) status: Option<i32>,
 }
 
 /// The disk after a boot.
@@ -343,12 +343,16 @@ fn vm_config(case: &Case, disk: PathBuf) -> VmLaunchConfig {
 fn boot(case: &Case, disk: &Path) -> Result<Guest, XtaskError> {
     let mut vm = prepare_built_vm(false, &vm_config(case, disk.to_path_buf()))?;
     announce_qemu_version(&vm.qemu);
-    run_guest(&mut vm.qemu, None)
+    run_guest(&mut vm.qemu, BOOT_TIMEOUT, None)
 }
 
-/// Runs QEMU until it ends, until its serial line has shown `last`, or for [`BOOT_TIMEOUT`].
-fn run_guest(command: &mut Command, last: Option<&str>) -> Result<Guest, XtaskError> {
-    let deadline = Instant::now() + BOOT_TIMEOUT;
+/// Runs QEMU until it ends, until its serial line has shown `last`, or for `timeout`.
+pub(crate) fn run_guest(
+    command: &mut Command,
+    timeout: Duration,
+    last: Option<&str>,
+) -> Result<Guest, XtaskError> {
+    let deadline = Instant::now() + timeout;
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = ReapOnDrop(command.spawn()?);
     let pipes = "a child's output was not piped";
@@ -1045,7 +1049,7 @@ fn system_image(title: &str, folder: &Path, disk: &Path) -> Result<(), XtaskErro
     let mut vm = prepare_vm(false, false, &[], config)?;
     announce_qemu_version(&vm.qemu);
     let started = Instant::now();
-    let guest = run_guest(&mut vm.qemu, Some(SYSTEM_IDLE));
+    let guest = run_guest(&mut vm.qemu, BOOT_TIMEOUT, Some(SYSTEM_IDLE));
     let took = started.elapsed();
     peer.shutdown();
     let guest = guest?;

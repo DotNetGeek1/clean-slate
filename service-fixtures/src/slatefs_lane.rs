@@ -36,7 +36,8 @@
 //! # What a role asks
 //!
 //! A [`SlateAsk`] is the same call, and the role goes on once it is answered. The kernel must not
-//! block in it. It answers:
+//! block in it, but for [`SlateAsk::Release`], where it may keep the caller for less than
+//! [`SLATE_ASK_LIMIT_NS`]. It answers:
 //!
 //! - `EAGAIN` while what was asked is not done yet: the role sleeps [`SLATE_ASK_PAUSE_NS`] and asks again
 //!   with the same argument, for [`SLATE_ASK_LIMIT_NS`] at most. So the kernel starts the work at
@@ -62,7 +63,7 @@
 //! | Q5 | `reread`, in a new QEMU on Q1's disk | The host compares the epochs of the two boots |
 //! | Q8b | `refused` on each refused disk | The host compares the disk's hash |
 //! | Q8c | `damage` on a fresh disk, then [`SLATE_CLOSED_PROGRAMS`] times `one-request` | Arms the damage at [`SlateAsk::DamageAlias`] |
-//! | Q9c | `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed | Answers [`SlateAsk::Release`] once no more can be started |
+//! | Q9c | `list-all`, then `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed, then `list-all` | Answers [`SlateAsk::Release`] once no more can be started |
 //! | Q10 | `leave-temporary`, named once; the kernel runs it again for each round | Fails block write N of the clean-up after each exit, N from 1 until a clean-up makes fewer, then of one more clean-up the first write of two tries. Prints [`SLATE_CLEANUP_LINE`] a round: N, the acknowledgements and the real waits are the kernel's to count, as the role's process is gone |
 //! | Q13 | `faults` on a fresh disk | Fails the writes it is asked to, and checks the sum at [`SlateAsk::LimitHeld`] |
 //!
@@ -167,6 +168,8 @@ codes! {
         Faults = 11, "faults";
         /// Q9c. An ordinary program: writes, reads, leaves a temporary, and stays until released.
         Session = 12, "session";
+        /// Q9c. Lists the probe's folder to its end and says how many names it holds.
+        ListAll = 13, "list-all";
     }
 }
 
@@ -256,6 +259,8 @@ codes! {
         WritesToClose = 8, "writes-to-close";
         /// Submits answered `EAGAIN`, and tries that found no free shared buffer.
         BusyRetries = 9, "busy-retries";
+        /// The names [`SlateRole::ListAll`] listed.
+        Names = 10, "names";
     }
 }
 
@@ -805,7 +810,7 @@ mod tests {
             SLATE_NO_ROLES.as_bytes()[0],
             b'A',
             b'`',
-            b'm',
+            b'n',
             b'z',
             0xFF,
         ] {

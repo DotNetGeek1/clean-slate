@@ -646,6 +646,10 @@ pub(super) fn session_end_done(holder: HolderId, raw_role: u64, session: u64) ->
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         return error.syscall_status();
     }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_feeder::session_end_done(session) {
+        return 0;
+    }
     let done = queue_mut().sessions.done(holder, session);
     #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
     crate::selftest::slatefs_service::on_session_end_done(session, done);

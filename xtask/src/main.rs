@@ -44,11 +44,14 @@ mod qmp;
 mod raster_font;
 mod serial_input_lane;
 mod slatefs_deps;
-// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate. The lane
-// uses some of each; the rest waits for its other cases and the gate's command.
+// #550, #719: the memory gate's command.
+mod slatefs_memory_gate;
+// #550: no test code of the two below in a shipped image.
+mod slatefs_test_code;
+// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate. Some disks
+// wait for the lane's other cases.
 #[cfg_attr(not(test), expect(dead_code))]
 mod slatefs_disks;
-#[cfg_attr(not(test), expect(dead_code))]
 mod slatefs_gate_rules;
 // #550: test-slatefs-service, the storage service on a SlateFS disk in real guests.
 mod slatefs_service_lane;
@@ -1539,6 +1542,8 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(), XtaskError> {
         ParsedCommand::CheckPersonalityBoundary => personality_boundary::run(),
         ParsedCommand::CheckNoLinux => no_linux::run(&trailing_args),
         ParsedCommand::CheckSlatefsDeps => slatefs_deps::run(),
+        ParsedCommand::CheckSlatefsTestCode => slatefs_test_code::run(&trailing_args),
+        ParsedCommand::SlatefsMemoryGate => slatefs_memory_gate::run(&trailing_args),
         ParsedCommand::ImageReport => image_report::run(&trailing_args),
         ParsedCommand::TestSystemBoot => system_boot::run_lane(),
         ParsedCommand::TestSystemShell => system_shell::run(),
@@ -3645,15 +3650,19 @@ fn build_restart_policy_userspace(release: bool) -> Result<(), XtaskError> {
 }
 
 fn build_storage_userspace(release: bool) -> Result<(), XtaskError> {
-    build_native(
-        clean_slate_sdk_build::NativeBuild::userspace(
-            "clean-slate-store",
-            &["clean-slate-storage-userspace"],
-            clean_slate_sdk_build::BuildStd::CoreAlloc,
-        )
-        .release(release),
+    build_native(native_storage_program().release(release))
+}
+
+const fn native_storage_program() -> clean_slate_sdk_build::NativeBuild<'static> {
+    clean_slate_sdk_build::NativeBuild::userspace(
+        "clean-slate-store",
+        &["clean-slate-storage-userspace"],
+        clean_slate_sdk_build::BuildStd::CoreAlloc,
     )
 }
+
+/// #719: the target folder of the memory gate's labelled storage program, as `kernel/build.rs`.
+const LABELLED_STORAGE_TARGET: &str = "target/memory-gate";
 
 fn run_m3_address_space_lifecycle_acceptance() -> Result<(), XtaskError> {
     run_vm_inner(
@@ -6016,6 +6025,8 @@ fn print_help() {
     println!("  check-personality-boundary Fail when kernel/src/sched, the port engine, the console stream or kernel/src/time names the Linux personality in code (comments and string literals aside); they reach it through the personality hooks (#439)");
     println!("  check-no-linux [--image [PATH]] #442 Fail when a crate other than the kernel (behind linux-personality) and xtask depends on clean-slate-linux-abi, when the default kernel's dependency tree has it (or the linux-personality tree lacks it), or when check-personality-boundary fails; with --image, fail when the kernel image (default: the debug kernel cargo xtask build writes) holds slices of fixtures/busybox/frozen/busybox, the packed root filesystem's header or its CSROOTFS magic");
     println!("  check-slatefs-deps  #660 Fail when clean-slate-store-crypto (the SlateFS extent crypto) has any in-tree crate in its dependency tree (every feature and target; normal, build and dev edges), when its lib.rs is not unconditionally no_std, or when the store no longer depends on it");
+    println!("  check-slatefs-test-code --image [PATH] #550 Fail when the kernel (default: the debug kernel cargo xtask build writes) or the shipped storage program holds the marker of the SlateFS lane's block hook or probe launcher, the memory gate's feeder or its labelled storage program");
+    println!("  slatefs-memory-gate --run shipped|real-programs|labelled #719 the storage service's heap at full capacity in a release guest (long, so in no suite): 1,024 writers, 1,024 readers, the retirement backlog, a full page cache and the largest requests at once, then 4,096 churn sessions, with the shipped program or the labelled one that is read by owner of its bytes; or rounds of as many real programs as fit; the host scrubs the disk; prints [GATE] slatefs-memory-gate --run NAME PASS");
     println!("  image-report [--base GIT-REF] #660 Print every built service image's PT_LOAD pages as the kernel counts them; fail unless the storage image matches the newest entry of kernel/storage-image-record.toml within one page, that entry gives a change, a reason other than the previous entry's and a reference, STORAGE_SERVICE_MAX_CODE_PAGES is at least the image and at most STORAGE_SERVICE_CAP_MAX_MARGIN_PAGES less one above the record and within STORAGE_SERVICE_DESIGN_BUDGET_PAGES, and (with --base) the record keeps the base's entries and only adds to them");
     println!("  test-serial-input #218 S4 serial receive lane: COM1 on a private loopback socket; the host types a script (plain line, backspace/delete, Ctrl-U, an overlong line, a burst, a full committed buffer, Ctrl-D on a non-empty and an empty line) and checks the echo and every committed read byte for byte; prints [TTY ] PASS (aliases: serial-input)");
     println!("  test-system-boot #218 S3b default image: boots it twice on a fresh lane-owned data disk with the network fixture peer; init starts storage then network, the kernel checks every launched pid holds exactly its manifest grants and reports ready from that pid, boot 1 formats and boot 2 mounts, and the idle thread halts while init waits; prints [SYS ] PASS (aliases: system-boot)");
@@ -6186,6 +6197,8 @@ enum ParsedCommand {
     CheckPersonalityBoundary,
     CheckNoLinux,
     CheckSlatefsDeps,
+    CheckSlatefsTestCode,
+    SlatefsMemoryGate,
     ImageReport,
     TestSystemBoot,
     TestSystemShell,
@@ -6410,6 +6423,8 @@ fn parse_command(command: Option<&std::ffi::OsStr>) -> ParsedCommand {
         Some(cmd) if cmd == "check-personality-boundary" => ParsedCommand::CheckPersonalityBoundary,
         Some(cmd) if cmd == "check-no-linux" => ParsedCommand::CheckNoLinux,
         Some(cmd) if cmd == "check-slatefs-deps" => ParsedCommand::CheckSlatefsDeps,
+        Some(cmd) if cmd == "check-slatefs-test-code" => ParsedCommand::CheckSlatefsTestCode,
+        Some(cmd) if cmd == "slatefs-memory-gate" => ParsedCommand::SlatefsMemoryGate,
         Some(cmd) if cmd == "image-report" => ParsedCommand::ImageReport,
         Some(cmd) if cmd == "test-system-boot" || cmd == "system-boot" => {
             ParsedCommand::TestSystemBoot
@@ -7846,6 +7861,14 @@ mod tests {
         assert_eq!(
             parse_command(Some("check-slatefs-deps".as_ref())),
             ParsedCommand::CheckSlatefsDeps
+        );
+        assert_eq!(
+            parse_command(Some("check-slatefs-test-code".as_ref())),
+            ParsedCommand::CheckSlatefsTestCode
+        );
+        assert_eq!(
+            parse_command(Some("slatefs-memory-gate".as_ref())),
+            ParsedCommand::SlatefsMemoryGate
         );
         assert_eq!(
             parse_command(Some("image-report".as_ref())),
