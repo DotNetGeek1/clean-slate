@@ -12,11 +12,16 @@ path = "src/lib.rs"
 [features]
 # The storage service program (src/bin/userspace.rs): it serves a v4 or a SlateFS disk (#550).
 userspace = ["slatefs-service"]
+# The memory gate's labelled storage program (#719), never shipped: the same program with the
+# test hooks and one private operation (`slatefs_memory_gate`). Build it into a target folder of
+# its own, so that it cannot take the shipped program's place.
+memory-gate = ["userspace", "test-hooks"]
 # Test-only key material: `slatefs::crypto::FixtureKeyProvider`, `ExtentKey::from_bytes` and
 # the single-step encrypt and wrap calls (#536). Only the store's own tests turn it on (the
 # dev-dependency on this package below); no production build may.
 test-fixtures = []
-# Test-only hooks (deliberate planner faults); enabled only by this crate's own tests.
+# Test-only hooks (deliberate planner faults); enabled only by this crate's own tests and by
+# `memory-gate`.
 test-hooks = []
 # The offline v4-to-SlateFS migration (#548): `slatefs_migrate` and the engine's identity-keeping
 # `ObjectWriter::import_object`. Off in the storage service; the store's own tests turn it on.

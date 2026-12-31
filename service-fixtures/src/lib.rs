@@ -18,6 +18,8 @@ pub mod init_bootstrap;
 pub mod m6_fixture;
 /// #218 shared service manifest (kernel grants, init start order and restart policy).
 pub mod manifest;
+/// #550 the private operation of the memory gate's labelled storage program.
+pub mod memory_gate;
 /// #389 the native programs a process with the spawn grant may start.
 pub mod native_programs;
 /// #353 native network probe row, policy and lane checks.

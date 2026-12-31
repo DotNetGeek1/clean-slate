@@ -39,7 +39,13 @@ use clean_slate_store::home_migration::start;
 use clean_slate_store::service::{
     answer_v2, flush_on_stop, is_v2_frame, serve_recorded, StopFlush,
 };
-use clean_slate_store::slatefs_loop::{self, choose_engine, Engine, ServiceKernel};
+#[cfg(feature = "memory-gate")]
+use clean_slate_store::slatefs_group_driver::HeapAccess;
+#[cfg(not(feature = "memory-gate"))]
+use clean_slate_store::slatefs_loop::run as serve_slatefs;
+use clean_slate_store::slatefs_loop::{choose_engine, Engine, ServiceKernel};
+#[cfg(feature = "memory-gate")]
+use clean_slate_store::slatefs_memory_gate::run as serve_slatefs;
 use clean_slate_store::slatefs_service::HeapFigures;
 use clean_slate_store::{ObjectStore, OpenError, Opened, StoreError};
 use core::alloc::{GlobalAlloc, Layout};
@@ -195,7 +201,7 @@ fn run_object_service(bootstrap: &mut StorageServiceBootstrap) -> Result<u64, u6
     let engine = choose_engine(SyscallBlockDevice::attach(bootstrap)?, handed_over);
     let opened = match engine {
         Ok(Engine::SlateFs(device)) => {
-            slatefs_loop::run(device, handed_over, role_handle, &mut SyscallKernel)?;
+            serve_slatefs(device, handed_over, role_handle, &mut SyscallKernel)?;
             return Ok(STORAGE_SERVICE_RESULT_OK);
         }
         Ok(Engine::V4(store, opened)) => Ok((store, opened)),
@@ -359,6 +365,14 @@ impl ServiceKernel for SyscallKernel {
             peak: stats.peak_block_bytes as u64,
             high_water: stats.high_water as u64,
         }
+    }
+}
+
+#[cfg(feature = "memory-gate")]
+impl HeapAccess for SyscallKernel {
+    fn with<T>(&mut self, f: impl FnOnce(&mut FreeListHeap) -> T) -> T {
+        // SAFETY: one thread, and `f` allocates and frees nothing.
+        f(unsafe { &mut *ALLOCATOR.0.get() })
     }
 }
 

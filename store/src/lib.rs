@@ -89,6 +89,8 @@ pub mod slatefs;
 pub mod slatefs_group_driver;
 #[cfg(feature = "slatefs-service")]
 pub mod slatefs_loop;
+#[cfg(all(feature = "slatefs-service", feature = "test-hooks"))]
+pub mod slatefs_memory_gate;
 #[cfg(feature = "slatefs-migration")]
 pub mod slatefs_migrate;
 #[cfg(feature = "slatefs-service")]
