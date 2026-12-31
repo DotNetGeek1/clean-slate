@@ -1,6 +1,6 @@
 # SlateSched
 
-**Design proposal · 30 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `62b0ce84`**
+**Design proposal · 31 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `d9574144`**
 
 A user types in Documents and saves a file while another application keeps every available worker busy. The edit should appear promptly, the save should complete and the busy application should still get its share. Opening more workers must never buy more CPU time. When the editor stalls, the monitor should distinguish a wait for CPU from a wait for storage.
 
@@ -160,7 +160,7 @@ Maintain an explicit distinction between an eligible task waiting to run, a thro
 - Measure the longest eligible wait per class and account. Bound exceptional service. If ordinary work is waiting, suppress expired boosts and return to fair selection once the exceptional allowance is spent. Preserve virtual debt when a group blocks.
 - Queue a bounded diagnostic when an eligible wait exceeds the model envelope for the active profile. Include current eligibility, delay reason, observed non-preemptible duration and oldest pending dependency. Keep tracing off the decision path.
 - Reserve preallocated descriptors and execution capacity for wake processing, essential retirement, pressure notification and critical restart steps. Recovery is runnable only for approved work. It cannot be requested by a normal manifest. Count its consumption even when other queues are empty.
-- [SlateMM pressure](SLATEMM.md#52-pressure-controller) uses bounded MM maintenance at a safe kernel return boundary and cooperative trim in existing subscriber threads. There is no reclaimer thread and no additional scheduler slot. Preserve pending work on the idle path, account kernel overhead separately and never call a service while selecting work.
+- [SlateMM #779](SLATEMM.md#52-pressure-controller) adds and owns the return and pre-halt maintenance hook. Keep immediate exit teardown synchronous. SCH5 tests dispatch coverage, idle re-arm, tick cost and lost wakes. Account kernel maintenance separately. No reclaimer thread or extra slot. If #802 admits notifications, dispatch existing app work-set waiters and the storage SERVICE_NEXT waiter. Never call a service while selecting work.
 - On repeated faults, the supervisor backs off restarts while accounting retains prior expenditure. If recovery capacity is exhausted, stop new optional admissions and surface a degraded state. Do not spin, give arbitrary clients unlimited priority or treat a deadline miss as permission to discard unsaved data.
 - If every ordinary group is throttled and no recovery is ready, idle. Include budget refills, wait deadlines, device timeouts and essential service timers when determining the next wake. Recheck readiness immediately before sleeping to avoid a lost wakeup.
 

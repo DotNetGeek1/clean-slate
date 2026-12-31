@@ -1,6 +1,6 @@
 # Resource ownership in Clean-Slate
 
-**Proposed architecture · 30 December 2026 · baseline `62b0ce84`**
+**Proposed architecture · 31 December 2026 · baseline `d9574144`**
 
 Every resource has one accountable owner, a bounded cost and a release path that works even when its client never runs again. Every access requires current authority over the exact operation and extent. A dead client cannot leave an unbounded bill for a live service.
 
@@ -41,6 +41,10 @@ These are logical fields. An inline handle can derive its owner from its contain
 
 [Issue #789](https://github.com/DotNetGeek1/clean-slate/issues/789) owns this new kernel primitive for [SlateMM #767](https://github.com/DotNetGeek1/clean-slate/issues/767) and [SlateSched #787](https://github.com/DotNetGeek1/clean-slate/issues/787). Existing caller and service identities do not yet constitute a shared spending account. The kernel maps a trusted launch identity to one bounded, boot-local slot and generation, parent account and policy ceiling. Ordinary children inherit the key, including across fork and exec. Only an authorised launch transaction may change it. A PID, executable name or payload cannot select the payer.
 
+For #789 key each independently admitted system root by the tagged service ID (`ServiceSpec.id`) from the [kernel launch record](../kernel/src/service/control.rs). Reserve a distinct boot-root key for initial work outside the manifest. A native or package launch without independent authorisation inherits the sponsoring account. [child_app_for](../kernel/src/service/native_spawn.rs) can change a program number for attribution. Neither that value nor a network fallback ID creates new credit.
+
+Start with 48 preallocated records, sized for 24 live process identities and 24 retained accounts. Reserve essential keys at boot within this bound. Store a slot and generation on each instance. Look up an existing key before allocating, including during restart. Test 48 occupied records, refusal of a 49th distinct key, inherited launch with the table full and stale handles after reuse. Report static bytes and high water. Never evict debt to admit a launch.
+
 Keep live instances, outstanding reservations, retirement charges and CPU debt attached to that key. On restart bind the replacement instance to the same account. Reuse a slot only after all holders and pending work drain, retirement charges reach zero and CPU debt expires. Advance the generation or retire the slot on exhaustion. #775 enforces memory admission and SCH1 attaches scheduling policy to the same record. Neither creates a second identity table.
 
 ### Admission
@@ -55,7 +59,7 @@ Enforce limits at the instance, application and system levels. Charge services f
 
 ### Essential service replacement
 
-Account limits and physical reserves are separate. During boot admission, reserve a bounded replacement allowance per approved essential service (initial candidates are storage and the compositor). Size it from one measured minimum startup profile including metadata, handles and account slots. Reserve that capacity at the parent and system levels as well as the corresponding physical floor. Keep it unavailable to ordinary growth. Refuse the profile if it cannot be guaranteed.
+Account limits and physical reserves are separate. During boot admission, reserve a bounded replacement allowance per approved essential service (initial candidates are storage and the compositor). Size it from the worst #769 cold start and overlapping replacement through readiness for one minimum service instance including metadata, handles and account slots. Reserve that capacity at the parent and system levels as well as the corresponding physical floor. Keep it unavailable to ordinary growth. Refuse the profile if it cannot be guaranteed.
 
 When retained debt prevents a normal restart, the supervisor may sponsor **one** replacement incarnation against that allowance under the existing [bounded restart policy](../supervisor/src/restart_policy.rs). Charge the old debt to the old incarnation in the same account until proven release. Record only the replacement's excess above ordinary headroom against the reserved allowance. Never count either cost twice. Do not increase CPU credit, clear quarantine or reset the attempt counter. Transfer live replacement costs back to ordinary capacity as debt drains. Release the allowance only when fully repaid or safely torn down. A second outstanding replacement, exhausted attempts or insufficient reserves results in degraded operation, visible diagnostics and refusal of optional work. Never recycle uncertain frames to fund a restart.
 
