@@ -628,7 +628,18 @@ fn check_roles(roles: &[SlateRole], boot: &mut Boot<'_>) {
     if passed == expected {
         return;
     }
-    let what = format!("the verdicts of {expected:?}, only {passed:?} passed");
+    let right = passed
+        .iter()
+        .zip(&expected)
+        .take_while(|(is, was)| is == was);
+    let right = right.count();
+    let what = format!(
+        "{} roles passed, not {}; after {right} of them {:?}, not {:?}",
+        passed.len(),
+        expected.len(),
+        passed.get(right),
+        expected.get(right)
+    );
     // A clean-up that has no line yet is of a program that has passed.
     if !boot.whole && (expected.starts_with(&passed) || passed.starts_with(&expected)) {
         boot.found.missing(what);
