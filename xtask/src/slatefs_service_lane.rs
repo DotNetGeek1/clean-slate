@@ -587,11 +587,12 @@ fn judge(case: &Case, epoch: u64, guest: &Guest, after: &After) -> Result<Figure
             None
         }
         After::Scrubbed(Ok(disk)) => {
-            found.require(disk.boot_epoch == epoch, || {
+            // Of a boot that was cut off these two say nothing yet.
+            found.require(disk.boot_epoch == epoch || !boot.whole, || {
                 format!("the disk's boot epoch is {}, not {epoch}", disk.boot_epoch)
             });
             // The service was quiet when it was stopped, so its clean-up was done.
-            found.require(disk.orphans == 0, || {
+            found.require(disk.orphans == 0 || !boot.whole, || {
                 format!("{} temporaries or removed files are left", disk.orphans)
             });
             Some(*disk)
@@ -1548,6 +1549,19 @@ mod tests {
             ..SOUND
         }))));
         assert!(on(Ok(SOUND)).is_ok());
+
+        // QEMU was stopped before the volume was opened, or with a program's temporary on it.
+        let cut = Guest {
+            serial: String::new(),
+            status: None,
+        };
+        let on = |disk| judge(&RESTART, 1, &cut, &After::Scrubbed(disk));
+        assert!(is_unknown(on(Ok(ScrubFigures {
+            boot_epoch: 0,
+            orphans: 1,
+            ..SOUND
+        }))));
+        assert!(is_broken(on(Err("leaked".to_owned()))));
     }
 
     #[test]
