@@ -474,6 +474,7 @@ mod tests {
     fn used() -> Vec<u8> {
         let used = loaded(&USED).unwrap().bytes;
         let figures = scrub(used.clone()).unwrap();
+        assert!(figures.redundant);
         assert_eq!(figures.boot_epoch, 1);
         assert_eq!(figures.outcome_records, MAX_SESSIONS);
         used
@@ -542,7 +543,8 @@ mod tests {
         };
         assert_eq!(send(&mut service, 1, read, &[]).0, V2Status::NotFound);
         drop(service);
-        assert_eq!(scrub(disk.bytes()).unwrap().boot_epoch, 1);
+        let figures = scrub(disk.bytes()).unwrap();
+        assert_eq!((figures.boot_epoch, figures.redundant), (1, true));
     }
 
     /// The hazard of owner decision 1: the v4 engine alone would format it.
@@ -677,6 +679,7 @@ mod tests {
         assert_eq!(image.names, 16_000 + 2 * 1024);
         assert_eq!(image.loaded.records, 2 * MAX_SESSIONS);
         let figures = scrub(image.bytes.clone()).unwrap();
+        assert!(figures.redundant);
         assert_eq!((figures.boot_epoch, figures.orphans), (2, 0));
         assert_eq!(figures.outcome_records, 2 * MAX_SESSIONS);
 

@@ -49,7 +49,7 @@ const USAGE: &str = "usage: cargo xtask slatefs-memory-gate --run shipped|real-p
 /// builds and every boot of a run must fit in the run's job in `.github/workflows/storage-memory.yml`
 /// (90 minutes, 240 for `labelled`), or GitHub ends it first and nothing is kept. MEASURED on a loaded
 /// developer PC: 14 to 29 minutes for the shipped program's full run, 5 for its short one, under 2 for
-/// the real programs, 72 to 95 for the labelled one, which makes four times the allocations.
+/// the real programs, 72 to 113 for the labelled one, which makes four times the allocations.
 const fn boot_limit(kind: Kind) -> Duration {
     let minutes = match kind {
         Kind::Shipped => 38,

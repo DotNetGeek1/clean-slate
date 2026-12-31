@@ -256,7 +256,12 @@ pub(crate) fn run() -> Result<(), XtaskError> {
             let image = image.image().map_err(XtaskError::Validation)?;
             fs::write(&disk, &image)?;
             if case.expect.opens() {
-                last_epoch = scrub(image).map_err(XtaskError::Validation)?.boot_epoch;
+                let fresh = scrub(image).map_err(XtaskError::Validation)?;
+                if !fresh.redundant {
+                    let why = format!("{title}: the fresh disk has lost a selector copy");
+                    return Err(XtaskError::Validation(why));
+                }
+                last_epoch = fresh.boot_epoch;
             } else {
                 before = Some(whole_disk_hash(&image));
             }
