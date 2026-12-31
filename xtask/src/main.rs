@@ -44,6 +44,12 @@ mod qmp;
 mod raster_font;
 mod serial_input_lane;
 mod slatefs_deps;
+// #550: the disks and the pass/fail rules of the SlateFS service's lane and memory gate, whose
+// commands come with them; until then only the tests use these two.
+#[cfg_attr(not(test), expect(dead_code))]
+mod slatefs_disks;
+#[cfg_attr(not(test), expect(dead_code))]
+mod slatefs_gate_rules;
 mod storage_stack;
 mod system_boot;
 mod system_desktop;

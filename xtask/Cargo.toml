@@ -19,7 +19,8 @@ clean-slate-ui = { path = "../ui" }
 clean-slate-rootfs = { path = "../rootfs", features = ["std"] }
 clean-slate-network = { path = "../network", features = ["fixture"] }
 clean-slate-block = { path = "../block", features = ["alloc"] }
-clean-slate-store = { path = "../store" }
+# `slatefs-service`: the disks and constants of the SlateFS service's lane and memory gate (#550).
+clean-slate-store = { path = "../store", features = ["slatefs-service"] }
 clean-slate-native-abi = { path = "../native-abi" }
 clean-slate-capability = { path = "../capability" }
 # `cargo xtask package` (#445).

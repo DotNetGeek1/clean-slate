@@ -38,6 +38,8 @@ pub mod object_churn;
 pub mod ready_detail;
 /// #550 the SlateFS lanes: the storage probe's roles, its reports and what it asks.
 pub mod slatefs_lane;
+/// #550 the lines of the SlateFS memory gate's test kernel, and the feeder script's numbers.
+pub mod slatefs_gate_lines;
 /// #389 native spawn probe row, bootstrap page and lane checks.
 pub mod spawn_probe;
 /// #312 native storage probe bootstrap page and lane checks.
