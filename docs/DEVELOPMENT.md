@@ -1360,6 +1360,53 @@ The check cannot judge whether a reason is a good one. **Reviewers must read the
 
 The store builds at `opt-level = "s"` (root `Cargo.toml`); its extent crypto is instantiated in `clean-slate-store-crypto`, which keeps the default level (`docs/SLATEFS-CORE.md`, amendment log, "Store optimised for size"). `cargo xtask check-slatefs-deps` (PR CI) keeps that crate a `no_std` leaf with no in-tree dependency. A host timing harness for the engine's hot paths, for comparing optimisation levels, is `store/examples/hot_paths.rs`; CI builds it but never runs it (the command is in its header).
 
+### SlateFS service lane and memory gate (#550, #719)
+
+Both boot the storage service on a SlateFS disk that the host makes, with test kernels of their own (`slatefs-service-self-test` and the two memory features that imply it). Neither uses the network or a display.
+
+**`cargo xtask test-slatefs-service`** (`xtask/src/slatefs_service_lane.rs`) checks what the shipped storage program does. One release kernel is built and booted once or more for each case, on a fresh 64 MiB disk unless the case is a reboot. The storage probe plays the client in the roles the case names. The host then scrubs the disk, or compares its hash where nothing may have been written.
+
+| Cases | What they show |
+|---|---|
+| Q1, Q11 | every v2 operation; v1 requests are refused and change nothing |
+| Q2 | nothing outside the program's folder can be reached or told apart |
+| Q4, Q4b | a service restarted after each block write of a create; one restarted on a disk that changed under it |
+| Q5 | a reboot: the next boot epoch, and the same names and bytes |
+| Q8a, Q8b, Q8c | disks that are not recognised, refused, or damaged while they are served |
+| Q10 | clean-up after a program, with block writes that fail, on the service's own timer |
+| Q12 | the ordinary system image on a disk the service refuses |
+| Q13 | the limit on the service's reports |
+
+It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number.
+
+**`cargo xtask slatefs-memory-gate --run shipped|real-programs|labelled`** checks that the service stays within its 8 MiB heap and leaks nothing, at full length. It is no `test-*` command and in no suite: one run takes many minutes, so start it in the background.
+
+| Run | Storage program | What happens |
+|---|---|---|
+| `shipped` | the shipped one | The feeder, in the test kernel, plays 1,024 writers and 1,024 readers, the largest requests with every table full, and churn; once with 256 churn sessions and once with 4,096 |
+| `labelled` | a build with the store's `memory-gate` feature, in `target/memory-gate` | The same script with 4,096, plus the largest groups of 64 operations. The program reports its memory by owner, so its leak rule is exact to the byte. At the end it leaks one byte, and the same rule must see it |
+| `real-programs` | the shipped one | As many real programs as the kernel admits, in rounds |
+
+The rules are in `xtask/src/slatefs_gate_rules.rs`: at least 1 MiB of the heap never used; memory in use after the long churn within 32 KiB of the short one's (labelled: equal at five readings); a full page cache, full tables and at least 256 sessions waiting for removal at the same moment; every session end acknowledged once; the expected number of names and operations; a stack of at most 48 KiB; a clean scrub. None of them is loosened to make a run pass.
+
+**Reading a failure.** Both commands keep the serial transcripts, in `target/slatefs-service/` and `target/slatefs-memory-gate/`, and say which kind of failure it is. Both kinds are red and neither is retried.
+
+- **`no verdict, the transcript is incomplete`:** QEMU ended or its time ran out before the kernel's last line. Look at the end of the transcript: a fault, a hang (the last `[SLATE]` or `[GATE]` line says where), or a QEMU that died (see "Known Windows host problems"). It says nothing about the rules. The same case without a verdict twice is a finding, not bad luck.
+- **`rule failed`:** the text names the rule and the line that broke it. A guest that sees a fault itself says so on a line that begins `[SLATE] FAIL` or `[GATE] FAIL`. Do not run it again until it passes: keep the transcript and find the cause. When memory in use has moved, find who owns the bytes.
+
+**In CI** the memory gate is `.github/workflows/storage-memory.yml`, one job for each run. The job `storage-changes` asks `scripts/storage-changed.sh` whether the change counts as storage. Everything does, except the files on the short list in that script, and a comparison that cannot be made counts too. The job `storage-memory` gives the verdict (`scripts/storage-memory-result.sh`): it passes if nothing counted, or if all three runs succeeded. Transcripts and figures are uploaded after every run, passed or failed, as `storage-memory-<run>-attempt-<n>`. "Re-run failed jobs" repeats only the run that failed. To start all three by hand, use "Run workflow" on the Actions page.
+
+`storage-memory` is the check to require on main; the jobs of `pr.yml` are not, because a pull request that changes only documentation never starts that workflow and would wait for them for ever.
+
+When `xtask/tests/storage_memory_ci.rs` fails, a crate or source file on that short list has come to be used by the storage service, the kernel's object path or the gate. Take it off the list. Only a crate that the kernel links and the storage service does not may stay, with its reason in that test. The scripts have their own tests, which the `quick` job runs:
+
+```bash
+bash scripts/storage-changed-test.sh
+bash scripts/storage-memory-result-test.sh
+```
+
+**Test code stays out of the shipped image.** `cargo xtask check-slatefs-test-code --image`, after `cargo xtask build`, searches the default kernel for the marker texts of the feeder, the block hook, the probe launcher and the labelled storage program, and fails if it holds one. The `check` job runs it.
+
 ## CI target
 
 A major engineering goal is for every commit to be able to run:

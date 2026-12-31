@@ -143,6 +143,12 @@ jobs:
       - name: QEMU package check (#737)
         run: bash .github/actions/install-qemu/check-candidates-test.sh
 
+      # What storage-memory.yml runs for, and its verdict (#550).
+      - name: Storage memory scripts (#550)
+        run: |
+          bash scripts/storage-changed-test.sh
+          bash scripts/storage-memory-result-test.sh
+
       - uses: dtolnay/rust-toolchain@1.89.0
         with:
           components: rustfmt
@@ -363,6 +369,8 @@ jobs:
           cargo clippy -p clean-slate-hostile --bin clean-slate-hostile-userspace --bin clean-slate-hostile-window-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-desktop-shell --bin clean-slate-desktop-shell-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
           cargo clippy -p clean-slate-store --bin clean-slate-storage-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
+          # #719: the memory gate's labelled storage program, in the folder build-userspace gives it.
+          cargo clippy -p clean-slate-store --bin clean-slate-storage-userspace --features memory-gate --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release --target-dir target/memory-gate -- -D warnings
           cargo clippy -p clean-slate-net-service --bin clean-slate-network-userspace --features userspace --target x86_64-unknown-none -Z build-std=core,alloc,compiler_builtins --release -- -D warnings
 
       - name: Build userspace images
@@ -398,6 +406,11 @@ jobs:
       # part of the packed root filesystem.
       - name: Default image has no Linux bytes (#442)
         run: cargo xtask check-no-linux --image
+
+      # #550: the default kernel holds none of the SlateFS lanes' test code (feeder, block hook,
+      # launcher, labelled program), and the shipped storage program not the labelled one's.
+      - name: Default image has no SlateFS test code (#550)
+        run: cargo xtask check-slatefs-test-code --image
 
       - name: Verify M8 Linux fixture
         run: cargo xtask verify-m8-fixture
