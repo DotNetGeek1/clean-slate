@@ -19,6 +19,7 @@ use clean_slate_service_fixtures::memory_gate::{
 };
 use clean_slate_service_fixtures::ObjectServiceRequest;
 
+use crate::heap::HeapOwned;
 use crate::slatefs::{
     AliasLookup, Coordinator, ObjectError, ObjectKind, MAX_LIST_ENTRIES, MAX_NAME_BYTES,
 };
@@ -47,6 +48,8 @@ pub struct GateLoop<D> {
     service: ServiceLoop<D>,
     role: u64,
     groups: Option<GroupDriver>,
+    /// What was live when the heap's highs were started last.
+    measured: HeapOwned,
 }
 
 impl<D: BlockDevice> GateLoop<D> {
@@ -61,6 +64,7 @@ impl<D: BlockDevice> GateLoop<D> {
             service: ServiceLoop::start(device, handed_over, role, kernel)?,
             role,
             groups: None,
+            measured: HeapOwned::default(),
         })
     }
 
@@ -126,6 +130,12 @@ impl<D: BlockDevice> GateLoop<D> {
                 black_box(Box::leak(black_box(Box::new(0u8))));
             }
         }
+        // A group's own are in the figures already.
+        if figures.group == 0 {
+            let high = heap.with(|heap| heap.highs());
+            record_high(&mut figures, &high.above(&self.measured));
+        }
+        self.measured = heap.with(|heap| heap.start_highs());
         measure(&mut figures, service, heap)?;
         Some(figures)
     }
@@ -229,10 +239,14 @@ fn record_group(figures: &mut MemoryGateFigures, group: &GroupRun) {
     figures.group_extra = extra as u64;
     figures.group_generations = group.generations as u64;
     figures.group_first = group.first as u64;
-    figures.group_requested = group.high.requested as u64;
-    figures.group_pages = group.high.pages as u64;
-    figures.group_payload = group.high.payload as u64;
-    figures.group_working = group.high.working as u64;
+    record_high(figures, &group.high);
+}
+
+fn record_high(figures: &mut MemoryGateFigures, high: &HeapOwned) {
+    figures.high_requested = high.requested as u64;
+    figures.high_pages = high.pages as u64;
+    figures.high_payload = high.payload as u64;
+    figures.high_working = high.working as u64;
 }
 
 /// Takes the figures every answer has. Allocates nothing. `None` if no volume is served.

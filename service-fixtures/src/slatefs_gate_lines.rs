@@ -16,7 +16,7 @@
 //! [GATE] reading sessions=256 requested=4500000 pages=0 payload=0 working=248904 writers=0 readers=960 queued=0 unacknowledged=0 housekeeping=no quiet=yes
 //! [GATE] planted sessions=4096 ... (the fields of a reading)
 //! [GATE] operations creates=3072 writes=3072 renames=1024 truncates=1024 links=1024 removes=4096 temporaries=4096 lists=1024 lookups=1024 reads=1024
-//! [GATE] programs sessions=72 finished=72 rounds=4 most-live=18 most-tracked=18
+//! [GATE] programs sessions=71 finished=71 rounds=3 most-live=23 most-tracked=28
 //! [GATE] ends handed=6143 acknowledged=6143 twice=0 unknown=0
 //! [GATE] heap-scan end=5000016 of=8388608
 //! [GATE] PASS
@@ -71,6 +71,50 @@ pub const BASELINE_SESSIONS: u64 = 256;
 pub const READINGS: [u64; 5] = [256, 1024, 2048, 3072, 4096];
 /// The block the labelled program leaks after its last reading.
 pub const PLANTED_LEAK_BYTES: u64 = 1;
+
+/// The files the host loads into the probe's folder (`ProbeLoad::MEMORY`), and the names in it with
+/// those the earlier boots left. Every full listing of the feeder returns as many: it makes no name
+/// that it does not remove first.
+pub const LOADED_FILES: u64 = 16_000;
+pub const LISTED_NAMES: u64 = LOADED_FILES + 2 * GATE_WRITERS;
+
+/// Of the run with real programs, those that list the whole folder and do nothing else: the first
+/// and the last.
+pub const PROGRAM_LISTINGS: u64 = 2;
+
+/// QEMU's `fw_cfg` file that names the script of the memory gate's kernel, as [`GateScript`]
+/// writes it. Without the file that kernel runs the lane's roles.
+pub const GATE_SCRIPT_FILE: &str = "opt/clean-slate/slatefs-gate";
+
+/// What gives the storage service its work: `feeder-4096`, by the sessions of its churn, or
+/// `programs`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateScript {
+    Feeder { sessions: u64 },
+    Programs,
+}
+
+impl fmt::Display for GateScript {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Feeder { sessions } => write!(f, "feeder-{sessions}"),
+            Self::Programs => f.write_str("programs"),
+        }
+    }
+}
+
+impl GateScript {
+    /// `None` for anything else, and for a churn that is not a run's.
+    pub fn parse(text: &[u8]) -> Option<Self> {
+        match core::str::from_utf8(text).ok()? {
+            "programs" => Some(Self::Programs),
+            text => match u64::read(text.strip_prefix("feeder-")?)? {
+                sessions @ (BASELINE_SESSIONS | CHURN_SESSIONS) => Some(Self::Feeder { sessions }),
+                _ => None,
+            },
+        }
+    }
+}
 
 const _: () = assert!(CHURN_SESSIONS % BATCH_SESSIONS == 0);
 const _: () = assert!(BASELINE_SESSIONS % (4 * BATCH_SESSIONS) == 0);
@@ -257,6 +301,14 @@ macro_rules! lines {
         /// A line of the gate that says something other than the verdict.
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum GateLine { $($name($name),)* }
+
+        $(
+            impl From<$name> for GateLine {
+                fn from(line: $name) -> Self {
+                    Self::$name(line)
+                }
+            }
+        )*
 
         impl GateLine {
             /// The line `text`, which starts with [`GATE_TAG`] and has no line ending. `None` for
@@ -531,6 +583,28 @@ mod tests {
             MomentState::of(&line).unwrap().cache
         };
         assert_eq!((line("unread"), line("0")), (None, Some(0)));
+    }
+
+    #[test]
+    fn a_script_reads_back_and_no_other_does() {
+        for script in [
+            GateScript::Programs,
+            GateScript::Feeder { sessions: 256 },
+            GateScript::Feeder { sessions: 4096 },
+        ] {
+            let text = std::format!("{script}");
+            assert_eq!(GateScript::parse(text.as_bytes()), Some(script));
+        }
+        for bad in [
+            "",
+            "feeder",
+            "feeder-",
+            "feeder-128",
+            "feeder-+256",
+            "programs ",
+        ] {
+            assert_eq!(GateScript::parse(bad.as_bytes()), None, "{bad:?}");
+        }
     }
 
     /// The design's figures.

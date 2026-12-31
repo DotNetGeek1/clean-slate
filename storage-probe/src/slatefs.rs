@@ -131,6 +131,7 @@ impl<S: Syscalls> Lane<'_, S> {
                 SlateRole::V1 => self.v1(&mut client, handle, root),
                 SlateRole::Faults => self.faults(&mut client, &writes, root),
                 SlateRole::Session => self.session(&mut client, data, root, page.probe.self_pid),
+                SlateRole::ListAll => self.list_all(&mut client, root),
             }
         });
         // A session that waits must not keep others from starting: the kernel has 32 buffers for all.
@@ -1167,6 +1168,13 @@ impl<S: Syscalls> Lane<'_, S> {
         self.write(client, data, temporary, pid as u8, bytes)?;
         self.enter(SlateStep::Remove);
         self.remove(client, root, &name)
+    }
+
+    fn list_all(&mut self, client: &mut StorageV2<'_>, root: V2Target) -> Checked {
+        self.enter(SlateStep::List);
+        let names = self.list(client, root, V2_LIST_MAX_RESULTS, |_, _| true)?;
+        self.figure(SlateFigure::Names, names);
+        Ok(())
     }
 }
 

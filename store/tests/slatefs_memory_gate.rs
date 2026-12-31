@@ -256,8 +256,6 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
         let completion = V2Completion::decode(&output[..V2_COMPLETION_BYTES]).unwrap();
         assert_eq!(completion.status, V2Status::Ok);
     }
-    let before = service.service_mut().stats();
-
     let start = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
     let heap = kernel.with(|heap| (heap.stats(), heap.owned()));
     assert_eq!(
@@ -271,6 +269,31 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
     assert_eq!((start.writers, start.readers), (GROUP as u64, 0));
     assert_eq!((start.housekeeping_pending, start.listed), (1, 0));
 
+    // What one request took at its highest is between two commands.
+    let (status, _) = ask(service, kernel, create(600));
+    assert_eq!(status, OBJECT_STATUS_OK);
+    let request = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
+    assert!(request.high_pages > 0 && request.high_working > 0);
+    assert!(request.high_requested >= request.high_pages.max(request.high_working));
+    let nothing = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
+    assert_eq!((nothing.high_requested, nothing.high_working), (0, 0));
+
+    // Ended sessions of it: their records wait, and an end of one that never was is done at once.
+    let ended = [700, 701, 702];
+    for session in ended {
+        let (status, _) = ask(service, kernel, create(session));
+        assert_eq!(status, OBJECT_STATUS_OK);
+    }
+    in_service(true, || {
+        for session in ended {
+            service.service_mut().session_ended(session, session);
+        }
+    });
+    let waiting = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
+    assert_eq!((waiting.retiring_sessions, waiting.queued_ends), (3, 0));
+    let start = waiting;
+
+    let before = service.service_mut().stats();
     let filled = figures(
         service,
         kernel,

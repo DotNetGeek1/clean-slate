@@ -55,6 +55,8 @@ macro_rules! figures {
 
         impl MemoryGateFigures {
             const WORDS: usize = [$(stringify!($field)),*].len();
+            /// Every field 0, as [`Default`], in a constant.
+            pub const NONE: Self = Self { $($field: 0,)* };
 
             /// The answer's bytes: the marker, then each field, little-endian.
             pub fn encode(&self) -> [u8; MEMORY_GATE_ANSWER_BYTES] {
@@ -114,11 +116,13 @@ figures! {
     /// Its generations, and the members in the first.
     group_generations,
     group_first,
-    /// The highest of each figure in it, above what was live when it began.
-    group_requested,
-    group_pages,
-    group_payload,
-    group_working,
+    /// The highest of each figure above what was live at the start: in a group since it began, else
+    /// since the command before this one was answered. So a command before a request and one after
+    /// it give what the request took.
+    high_requested,
+    high_pages,
+    high_payload,
+    high_working,
     /// 1 if another group follows, else 0.
     group_more,
     /// The next unused sequence of the group sessions.

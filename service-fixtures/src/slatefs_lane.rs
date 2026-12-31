@@ -62,7 +62,7 @@
 //! | Q5 | `reread`, in a new QEMU on Q1's disk | The host compares the epochs of the two boots |
 //! | Q8b | `refused` on each refused disk | The host compares the disk's hash |
 //! | Q8c | `damage` on a fresh disk, then [`SLATE_CLOSED_PROGRAMS`] times `one-request` | Arms the damage at [`SlateAsk::DamageAlias`] |
-//! | Q9c | `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed | Answers [`SlateAsk::Release`] once no more can be started |
+//! | Q9c | `list-all`, then `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed, then `list-all` | Answers [`SlateAsk::Release`] once no more can be started |
 //! | Q10 | `leave-temporary`, once a round | Fails block write N of the clean-up after each exit. N, the acknowledgements and the real waits are the kernel's to count: the role's process is gone |
 //! | Q13 | `faults` on a fresh disk | Fails the writes it is asked to, and checks the sum at [`SlateAsk::LimitHeld`] |
 //!
@@ -167,6 +167,8 @@ codes! {
         Faults = 11, "faults";
         /// Q9c. An ordinary program: writes, reads, leaves a temporary, and stays until released.
         Session = 12, "session";
+        /// Q9c. Lists the probe's folder to its end and says how many names it holds.
+        ListAll = 13, "list-all";
     }
 }
 
@@ -256,6 +258,8 @@ codes! {
         WritesToClose = 8, "writes-to-close";
         /// Submits answered `EAGAIN`, and tries that found no free shared buffer.
         BusyRetries = 9, "busy-retries";
+        /// The names [`SlateRole::ListAll`] listed.
+        Names = 10, "names";
     }
 }
 
@@ -794,7 +798,7 @@ mod tests {
             SLATE_NO_ROLES.as_bytes()[0],
             b'A',
             b'`',
-            b'm',
+            b'n',
             b'z',
             0xFF,
         ] {

@@ -47,6 +47,12 @@ m10-storage-self-test = ["m3-entry-self-test", "m6-object-self-test", "dep:clean
 # counts of what the service was handed and wrote. Never with `system-test-hooks` or
 # `linux-personality` (a compile error).
 slatefs-service-self-test = ["m3-entry-self-test"]
+# #719: the memory gate's kernels (`cargo xtask slatefs-memory-gate`). The first adds the feeder,
+# which gives the service work of 1,024 writers and as many readers, and the script of many real
+# programs. The second embeds the labelled storage program (the store's `memory-gate`) in place of
+# the shipped one.
+slatefs-memory-self-test = ["slatefs-service-self-test"]
+slatefs-memory-labelled-self-test = ["slatefs-memory-self-test"]
 # #353: a native app with only the network client grant resolves a name, fetches over TCP and
 # TLS, and is refused a destination its policy does not name, through the network service.
 m10-net-client-self-test = ["m3-entry-self-test", "clean-slate-network/fixture"]

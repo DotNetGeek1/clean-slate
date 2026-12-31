@@ -3152,6 +3152,10 @@ fn handle_service_next(frame: &mut SyscallContext) {
             return;
         }
     };
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_feeder::service_next(holder.0, frame) {
+        return;
+    }
     // #710: `r9` says whether it takes session ends too; the frame (`rdx`, checked above)
     // and the staging area (`r10`, `r8`) are written by `session::serve_next`, which gives
     // back what it could not write.
@@ -3164,6 +3168,8 @@ fn handle_service_next(frame: &mut SyscallContext) {
     }
     #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
     crate::selftest::slatefs_service::on_service_next(holder.0, frame.rax);
+    #[cfg(feature = "slatefs-memory-self-test")]
+    crate::selftest::slatefs_programs::on_service_next(frame);
 }
 
 /// Whether init has asked the instance `holder` to stop (#374).
@@ -3322,6 +3328,10 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     if let Err(error) = authorize_service_role(frame.rsi) {
         log_deny(holder, OBJECT_SERVICE_ROLE_ID, 0, error);
         frame.rax = error.syscall_status();
+        return;
+    }
+    #[cfg(feature = "slatefs-memory-self-test")]
+    if crate::selftest::slatefs_feeder::service_complete(frame) {
         return;
     }
     queue_mut().sessions.request_done(request_id);

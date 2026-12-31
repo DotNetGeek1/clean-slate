@@ -790,7 +790,13 @@ fn main() {
         );
     }
     // Storage and network ship in every kernel. The fixture image stays behind its self-tests.
-    embed_userspace_image(
+    let labelled = any_feature_enabled(&["slatefs-memory-labelled-self-test"]);
+    embed_userspace_image_from(
+        if labelled {
+            "target/memory-gate"
+        } else {
+            "target"
+        },
         "storage_userspace.bin",
         "clean-slate-storage-userspace",
         true,
@@ -1118,7 +1124,17 @@ fn userspace_embed_recipe(bin_name: &str) -> (&'static str, &'static str) {
 }
 
 fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bool) {
-    let target_dir = "target";
+    embed_userspace_image_from("target", raw_name, bin_name, record_entry_offset);
+}
+
+/// #719: the memory gate's labelled storage program has a target folder of its own, so that it can
+/// never take the shipped one's place.
+fn embed_userspace_image_from(
+    target_dir: &str,
+    raw_name: &str,
+    bin_name: &str,
+    record_entry_offset: bool,
+) {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let profile = env::var("PROFILE").expect("PROFILE");
     let elf = userspace_elf(&manifest_dir, target_dir, &profile, bin_name);
@@ -1129,6 +1145,8 @@ fn embed_userspace_image(raw_name: &str, bin_name: &str, record_entry_offset: bo
         let (package, build_std) = userspace_embed_recipe(bin_name);
         let features = if bin_name == "clean-slate-supervisor-init-linux" {
             "userspace,linux-personality"
+        } else if target_dir != "target" {
+            "memory-gate --target-dir target/memory-gate"
         } else {
             "userspace"
         };

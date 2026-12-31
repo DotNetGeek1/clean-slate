@@ -193,6 +193,10 @@ pub(crate) mod m9_syscall_fail_closed;
 pub(crate) mod m9_userspace;
 #[cfg(feature = "serial-input-self-test")]
 pub(crate) mod serial_input;
+#[cfg(feature = "slatefs-memory-self-test")]
+pub(crate) mod slatefs_feeder;
+#[cfg(feature = "slatefs-memory-self-test")]
+pub(crate) mod slatefs_programs;
 #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
 pub(crate) mod slatefs_service;
 // Both are for images a person may run; this one can hold and fail the storage service's writes.
