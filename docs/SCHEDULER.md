@@ -1,6 +1,6 @@
 # SlateSched
 
-**Design proposal · 30 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `d74f22ce`**
+**Design proposal · 30 December 2026 · [Epic #787](https://github.com/DotNetGeek1/clean-slate/issues/787) · baseline `62b0ce84`**
 
 A user types in Documents and saves a file while another application keeps every available worker busy. The edit should appear promptly, the save should complete and the busy application should still get its share. Opening more workers must never buy more CPU time. When the editor stalls, the monitor should distinguish a wait for CPU from a wait for storage.
 
@@ -34,17 +34,17 @@ A user types in Documents and saves a file while another application keeps every
 
 ### The scheduling account
 
-The supervisor requests a policy at launch. The kernel validates it against the authenticated application identity, grant ceiling and parent budget. The kernel supplies opaque account identities. A manifest field, PID in a message or executable name cannot establish authority.
+Use the [shared application account](RESOURCE-OWNERSHIP.md#shared-application-account) from [#789](https://github.com/DotNetGeek1/clean-slate/issues/789). SCH1 consumes the kernel key and adds CPU policy. The supervisor requests scheduling characteristics within its ceiling.
 
 | Record | Lifetime and contents |
 |---|---|
-| Application account | Stable application identity within a boot, parent pool, weight, virtual runtime, limit, credit or debt, period, override generation and totals. All ordinary descendants share its entitlement. |
+| Scheduling state per shared account | Weight, virtual runtime, quota, CPU credit or debt, period, policy generation and totals. |
 | Process instance | Kernel process identity, launch generation, account reference and resource limits. Inherit the account on fork. Retain it on exec unless a privileged launch transaction admits a different account. |
 | Thread | Slot generation, owner, lifecycle, local fair runtime, dispatch time, ready timestamp, wake reason, remaining slice, wait token and optional service context. |
 | Service operation | Service and caller incarnations, request generation, authorised payer, remaining limit, expiry, inherited urgency and cancellation state. |
 | CPU | Current thread and charge context, local clock sample, reschedule flag, next event, run ownership and bounded diagnostic counters. One record initially. |
 
-Keep a group's accounting record until all work drains and any enforceable debt expires. Bound dormant records and refuse admission if no safe slot remains. Reuse requires a fresh generation. Retiring the last process moves execution totals to retired counters exactly once. Closing a handle cannot refund CPU already consumed.
+Retire CPU balances through the shared account lifetime rules. Retiring the last process moves execution totals to retired counters exactly once. Closing a handle cannot refund CPU already consumed.
 
 **Authority.** Default applications receive normal weight with no reservation. The supervisor can lower a child's entitlement. Raising weight, granting an independent account, reserving capacity, changing affinity outside the allowed set or entering recovery requires explicit system policy. Deny and audit unauthorised requests. Charge pending operations under their original account when a user changes policy. Settle elapsed time before applying a versioned policy change. A tighter cap takes effect at the next safe dispatch boundary without erasing existing debt.
 
@@ -160,7 +160,7 @@ Maintain an explicit distinction between an eligible task waiting to run, a thro
 - Measure the longest eligible wait per class and account. Bound exceptional service. If ordinary work is waiting, suppress expired boosts and return to fair selection once the exceptional allowance is spent. Preserve virtual debt when a group blocks.
 - Queue a bounded diagnostic when an eligible wait exceeds the model envelope for the active profile. Include current eligibility, delay reason, observed non-preemptible duration and oldest pending dependency. Keep tracing off the decision path.
 - Reserve preallocated descriptors and execution capacity for wake processing, essential retirement, pressure notification and critical restart steps. Recovery is runnable only for approved work. It cannot be requested by a normal manifest. Count its consumption even when other queues are empty.
-- Respect [SlateMM pressure](SLATEMM.md#5-heaps-pressure-and-recovery). The scheduler wakes a bounded reclaimer. Memory policy decides what to reclaim. Never wait on a service or allocate a tracing record while making the decision.
+- [SlateMM pressure](SLATEMM.md#52-pressure-controller) uses bounded MM maintenance at a safe kernel return boundary and cooperative trim in existing subscriber threads. There is no reclaimer thread and no additional scheduler slot. Preserve pending work on the idle path, account kernel overhead separately and never call a service while selecting work.
 - On repeated faults, the supervisor backs off restarts while accounting retains prior expenditure. If recovery capacity is exhausted, stop new optional admissions and surface a degraded state. Do not spin, give arbitrary clients unlimited priority or treat a deadline miss as permission to discard unsaved data.
 - If every ordinary group is throttled and no recovery is ready, idle. Include budget refills, wait deadlines, device timeouts and essential service timers when determining the next wake. Recheck readiness immediately before sleeping to avoid a lost wakeup.
 
@@ -265,7 +265,7 @@ SCH0 must record a repeatable comparison profile and noise range. Before replaci
 | Slice | Depends on | Deliverable and exit evidence |
 |---|---|---|
 | SCH0 | Existing scheduler | Clock-driven model, accounting trace and round-robin baseline. Start alongside MM0. |
-| SCH1 | SCH0 | Account identity and weighted selection across every dispatch path. Demonstrate group fairness and unused-capacity sharing. |
+| SCH1 | SCH0 and #789 | Weighted selection using the shared application key across all dispatch paths. Demonstrate group fairness and unused-capacity sharing. |
 | SCH2 | SCH1 | Enforce quotas, bursts, debt and group lifetime. Prove restart resistance and replenishment from idle. |
 | SCH3 | SCH2 | Trusted event urgency, safe preemption and measured interactive latency. Reject untrusted priority. |
 | SCH4 | SCH2 and SCH3 | Bounded wait edges and IPC billing. Verify cancellation, teardown, chain limits and the storage path. |
