@@ -734,3 +734,14 @@ jobs:
           name: xtask-artifacts-${{ matrix.shard }}
           path: target/xtask-artifacts
           if-no-files-found: ignore
+
+      # test-slatefs-service's transcripts, from the shard that ran it. The disks stay behind.
+      - name: Upload SlateFS lane transcripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slatefs-service-${{ matrix.shard }}
+          path: |
+            target/slatefs-service
+            !target/slatefs-service/**/*.img
+          if-no-files-found: ignore

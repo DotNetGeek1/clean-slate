@@ -143,10 +143,11 @@ codes! {
         /// an object of the probe's own that was removed is `Stale`, which this would take for one
         /// outside the folder.
         Scope = 2, "scope";
-        /// Q4. Creates files with the service held and restarted after block write 1, 2 and so on,
-        /// until a create finishes first. Each file exists once and its identical re-send gets the
-        /// recorded outcome. At least one create must have been durable at the restart, and at
-        /// least one not.
+        /// Q4. Creates files with the service held and restarted. First after the last block write
+        /// of a create, so that the boot's first instance leaves a durable one to a resumed one;
+        /// then after block write 1, 2 and so on, until a create finishes first. Each file exists
+        /// once and its identical re-send gets the recorded outcome. Of the later creates at least
+        /// one must have been durable at the restart, and at least one not.
         Restart = 3, "restart";
         /// Q4b. Serves, then the disk reads as blank after a restart: `Corrupt` to every request.
         ChangedDisk = 4, "changed-disk";
@@ -163,8 +164,9 @@ codes! {
         LeaveTemporary = 9, "leave-temporary";
         /// Q11. Six v1 requests are `EIO`, change nothing, and a v2 read then works.
         V1 = 10, "v1";
-        /// Q13. Writes whose first block write fails, until the kernel drops reports; then one more
-        /// whose report must be printed. Each is settled by its re-send.
+        /// Q13. Writes whose first block write fails, until the kernel has dropped
+        /// [`SLATE_REPORTS_DROPPED`] reports; then one more whose report must be printed. Each is
+        /// settled by its re-send.
         Faults = 11, "faults";
         /// Q9c. An ordinary program: writes, reads, leaves a temporary, and stays until released.
         Session = 12, "session";
@@ -211,7 +213,8 @@ codes! {
         ResentCreate = 24, "re-sent create";
         FoundOnce = 25, "found once";
         /// A failure's value is 1 if no create was durable at the restart, 2 if none was redone,
-        /// 3 if none finished before the hold.
+        /// 3 if none finished before the hold, 4 if the first instance was never held or its create
+        /// was not durable.
         BothOutcomes = 26, "durable and redone";
         ChangeDisk = 27, "change disk";
         /// Every request is `Corrupt` with nothing returned.
@@ -245,7 +248,7 @@ codes! {
         WriteMicros = 1, "write-us";
         /// Microseconds to read them back and compare them.
         ReadMicros = 2, "read-us";
-        /// Restarts of [`SlateRole::Restart`]: N of the last hold that was reached.
+        /// Restarts of [`SlateRole::Restart`].
         Restarts = 3, "restarts";
         /// Of those, creates that were durable already.
         DurableAtRestart = 4, "durable-at-restart";
@@ -294,7 +297,7 @@ codes! {
         DamageAlias = 0x26, "damage-alias";
         /// Fails the first block write of the next request, once: the re-send meets no fault.
         FailNextWrite = 0x27, "fail-next-write";
-        /// 1 if the kernel has said since the boot began that reports come too fast, else 0.
+        /// The reports the kernel has dropped since the boot began, printed counts or not.
         ReportsDropped = 0x28, "reports-dropped";
         /// The argument is how many writes this role had failed. The kernel checks that it counted
         /// as many reopens as it failed writes, that reports printed plus reports dropped are that
@@ -567,6 +570,9 @@ pub const SLATE_RESTART_FOLDER: &[u8] = b"restart";
 pub const SLATE_HELD_PREFIX: &[u8] = b"held-";
 /// The most block writes of one create it will hold at.
 pub const SLATE_HOLDS_MAX: u64 = 64;
+/// Where it looks for a create's last block write, going down: more than a create makes (7 when
+/// this was written). A create that makes more fails the role, as it is not durable at this one.
+pub const SLATE_FIRST_HOLD: u64 = 12;
 
 /// The files [`SlateRole::Damage`] makes in the probe's folder, `load-001` and so on: before the
 /// damage [`SLATE_LOAD_FILES`], and one a write after it, [`SLATE_DAMAGE_WRITES_MAX`] at most.
@@ -594,7 +600,10 @@ pub const SLATE_SESSIONS_MIN: usize = 60;
 
 /// How long [`SlateRole::Faults`] waits first, for all 16 report tokens to be back (one a second).
 pub const SLATE_TOKENS_BACK_NS: u64 = 17_000_000_000;
-/// Its cap on failed writes before reports must have been dropped.
+/// How many reports must be dropped before it waits for a token. Two in a row show that they are
+/// counted, not only that there were some; where a token comes back between them they are apart.
+pub const SLATE_REPORTS_DROPPED: u64 = 2;
+/// Its cap on failed writes before that many reports must have been dropped.
 pub const SLATE_FAULTS_MAX: u64 = 200;
 /// The failed writes after which it judges whether they are fast enough: the tokens at the start.
 pub const SLATE_FAULTS_JUDGED: u64 = 16;
@@ -603,7 +612,9 @@ pub const SLATE_FAULT_LIMIT_NS: u64 = 1_000_000_000;
 /// How long it waits before the last one, whose report must be printed.
 pub const SLATE_TOKEN_NS: u64 = 3_000_000_000;
 
-const _: () = assert!(SLATE_HOLDS_MAX < 1000 && SLATE_LOAD_FILES + SLATE_DAMAGE_WRITES_MAX < 1000);
+const _: () = assert!(
+    SLATE_FIRST_HOLD + SLATE_HOLDS_MAX < 1000 && SLATE_LOAD_FILES + SLATE_DAMAGE_WRITES_MAX < 1000
+);
 
 /// `prefix` and `number`, under 1,000, in three digits, in `out`.
 pub fn slate_numbered<'n>(prefix: &[u8], number: u64, out: &'n mut [u8; 16]) -> &'n [u8] {

@@ -393,6 +393,22 @@ fn the_workflow_always_gives_its_verdict() {
     assert!(lines.contains(&"run: [shipped, real-programs, labelled]"));
     assert!(lines.contains(&"fail-fast: false"));
 
+    // Retargeting a stacked pull request to main starts no run, so its own base must not decide.
+    for own_base in ["pull_request.base", "base_ref"] {
+        assert!(!workflow.contains(own_base), "compares with {own_base}");
+    }
+    let (compare, _) = workflow
+        .split_once("\n  storage-memory-run:\n")
+        .expect("the storage-memory-run job");
+    for needed in [
+        "          fetch-depth: 0\n",
+        "          if [ \"$EVENT\" = pull_request ]; then\n",
+        "            base=$(git rev-parse --verify -q origin/main || true)\n",
+        "bash scripts/storage-changed.sh \"$EVENT\" \"$base\" \"$HEAD_SHA\" >> \"$GITHUB_OUTPUT\"",
+    ] {
+        assert!(compare.contains(needed), "storage-changes lacks {needed:?}");
+    }
+
     let (_, verdict) = workflow
         .split_once("\n  storage-memory:\n")
         .expect("the storage-memory job");

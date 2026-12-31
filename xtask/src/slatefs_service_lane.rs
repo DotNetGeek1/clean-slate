@@ -161,7 +161,9 @@ const CASES: [Case; 12] = [
     },
     Case {
         id: "Q4",
-        what: "the service is held and restarted after block write 1, 2, ... of a create",
+        what:
+            "the service is held and restarted after the last block write of a create, then after \
+               write 1, 2, ... of one",
         disk: Disk::Fresh(LaneDisk::Clean),
         roles: &[SlateRole::Restart],
         expect: Expect::Restarts,
@@ -572,6 +574,11 @@ fn judge(case: &Case, epoch: u64, guest: &Guest, after: &After) -> Result<Figure
             });
     }
     boot.check_reason();
+    // Only a hold between the two copies of a selector leaves the next instance one to restore.
+    if expect != Expect::Restarts {
+        let degraded = boot.reports(StorageReportCode::DegradedRedundancy).len();
+        boot.exactly("the report DegradedRedundancy", degraded, 0);
+    }
     let clean_ups = check_clean_ups(&mut boot);
     // The kernel runs Q10's one role again for each clean-up.
     let runs = match expect {
@@ -866,7 +873,8 @@ fn check_heap(stopped: usize, boot: &mut Boot<'_>) -> Option<Heap> {
 }
 
 /// The sum of the block requests of the `opened` instances. The kernel counts those of an instance
-/// that opened the volume, and prints every single one of another.
+/// that opened the volume, and prints every single one of another. A boot that wrote also flushed;
+/// one instance that was held after a write may not have.
 fn check_blocks(opened: usize, boot: &mut Boot<'_>) -> Option<Blocks> {
     let lines = boot.exact_lines(BLOCKS_LINE, opened);
     let mut sum = |key: &str| {
@@ -885,11 +893,15 @@ fn check_blocks(opened: usize, boot: &mut Boot<'_>) -> Option<Blocks> {
         bytes: sum("bytes=")?,
         failures: sum("failures=")?,
     };
+    let flushed = blocks.writes == 0 || blocks.flushes > 0;
+    boot.found.require(flushed || !boot.whole, || {
+        format!("{} block writes and no flush", blocks.writes)
+    });
     (!lines.is_empty()).then_some(blocks)
 }
 
 /// Only the block writes failed on purpose failed, and only in a boot that has some. Each reopened the
-/// volume once, and every one of those reports was printed or counted.
+/// volume once, every one of those reports was printed or counted, and housekeeping went on.
 fn check_faults(counts: &Counts, service: &Service, clean_ups: &[CleanUp], boot: &mut Boot<'_>) {
     let failed = counts.failed_writes;
     let failures = service.blocks.map_or(0, |blocks| blocks.failures);
@@ -911,13 +923,10 @@ fn check_faults(counts: &Counts, service: &Service, clean_ups: &[CleanUp], boot:
             });
         return;
     }
-    if boot.expect == Expect::CleanUpFaults {
-        let sum: u64 = clean_ups.iter().map(|clean_up| clean_up.failed).sum();
-        boot.found.require(sum == failed, || {
-            format!("{failed} writes failed, {sum} of them in a clean-up")
-        });
-        return;
-    }
+    boot.found.require(suspended == 0, || {
+        format!("housekeeping was suspended {suspended} times")
+    });
+    let counts_said = dropped.len();
     let dropped: Option<u64> = dropped
         .iter()
         .map(|line| line.strip_prefix(DROPPED_LINE)?.parse::<u64>().ok())
@@ -930,10 +939,24 @@ fn check_faults(counts: &Counts, service: &Service, clean_ups: &[CleanUp], boot:
     boot.found.require(reopened + dropped == failed, || {
         format!("{failed} failed writes, {reopened} reports printed and {dropped} dropped")
     });
-    boot.found
-        .require(too_fast == 1 && dropped > 0 && reopened > 0, || {
-            format!("the limit was not met once: {too_fast} times, {dropped} dropped")
+    if boot.expect == Expect::CleanUpFaults {
+        let sum: u64 = clean_ups.iter().map(|clean_up| clean_up.failed).sum();
+        boot.found.require(sum == failed, || {
+            format!("{failed} writes failed, {sum} of them in a clean-up")
         });
+        return;
+    }
+    // Where failures are slow a token comes back between two drops, and the kernel says both
+    // again: each time that reports come too fast, and then how many were dropped.
+    boot.found.require(
+        too_fast >= 1 && too_fast == counts_said && dropped >= 2 && reopened > 0,
+        || {
+            format!(
+                "the limit was not met as it must be: {too_fast} times, {dropped} dropped in \
+                 {counts_said} counts"
+            )
+        },
+    );
 }
 
 /// Q10: write N of a clean-up failed for N from 1 until a clean-up made fewer, then two tries in a row;
@@ -1418,6 +1441,10 @@ mod tests {
                 "writes=12 flushes=6 bytes=1 failures=1",
             ),
             ("failed-writes=0", "failed-writes=1"),
+            (
+                "[SLATE] counts ",
+                "[STOR] service report 12: suspended\r\n[SLATE] counts ",
+            ),
             ("result=1 aux=0x0", "result=3 aux=0x5"),
             ("stack>=26600", "stack>=49153"),
             ("stack>=25000", "stack>=49153"),
@@ -1454,6 +1481,9 @@ mod tests {
         let last_ready = "[SVC ] ready service=20736 pid=3 gen=2 block-write-requests=0\r\n";
         let late = format!("{last_ready}{reason}");
         let early = format!("{reason}{last_ready}");
+        let suspended = format!("{REOPENED}[STOR] service report 12: suspended\r\n");
+        let ready = "[SVC ] ready service=20736 pid=1 gen=1 ";
+        let degraded = format!("[STOR] service report 10: degraded\r\n{ready}");
         for (id, line, wrong) in [
             // The new instance formats the disk and serves it, or is not there, or says why late.
             ("Q4b", reason, ""),
@@ -1488,6 +1518,14 @@ mod tests {
             ("Q10", "tries=2 failed=2", "tries=2 failed=1"),
             ("Q10", "tries=2 failed=2", "tries=1 failed=2"),
             ("Q10", "failures=12", "failures=13"),
+            // A reopen that nobody reported, and housekeeping that gave up for a while.
+            ("Q10", REOPENED, ""),
+            ("Q10", REOPENED, suspended.as_str()),
+            // A selector copy was lost, and the disk never flushed.
+            ("Q2 Q1 Q11", ready, degraded.as_str()),
+            ("Q10", ready, degraded.as_str()),
+            ("Q2 Q1 Q11", "flushes=3", "flushes=0"),
+            ("Q13", "flushes=3", "flushes=0"),
             // A report is lost, or none was dropped.
             ("Q13", "dropped: 2", "dropped: 1"),
             ("Q13", REOPENED, ""),
@@ -1503,6 +1541,52 @@ mod tests {
             let result = verdict_of(case, &serial, Some(33));
             assert!(is_broken(result), "{id}: {line:?} as {wrong:?}");
         }
+    }
+
+    /// Q4's instances are held between a write and its flush, and between two selector copies.
+    #[test]
+    fn a_held_instance_need_not_flush_and_its_successor_may_restore_a_copy() {
+        let once = RESTARTED.replacen("flushes=1", "flushes=0", 1);
+        assert!(verdict(&once, Some(33)).is_ok());
+        let none = RESTARTED
+            .replace("flushes=1", "flushes=0")
+            .replace("flushes=6", "flushes=0");
+        assert!(is_broken(verdict(&none, Some(33))));
+        let ready = "[SVC ] ready service=20736 pid=4";
+        assert!(RESTARTED.contains(ready));
+        let restored = format!("[STOR] service report 10: degraded\r\n{ready}");
+        let restored = RESTARTED.replacen(ready, &restored, 1);
+        assert!(verdict(&restored, Some(33)).is_ok());
+    }
+
+    /// Q10's reports may meet the limit too: each is then printed or in a count.
+    #[test]
+    fn reports_dropped_in_the_clean_ups_are_counted() {
+        let good = good();
+        let (case, serial) = good.iter().find(|(case, _)| case.id == "Q10").unwrap();
+        let dropped = |count: u64| {
+            let lines = format!("{TOO_FAST_LINE}: dropping\r\n{DROPPED_LINE}{count}\r\n");
+            verdict_of(case, &serial.replacen(REOPENED, &lines, 1), Some(33))
+        };
+        assert!(dropped(1).is_ok());
+        assert!(is_broken(dropped(2)));
+    }
+
+    /// Q13 with a token that came back between the drops: two counts of one. One drop is too few.
+    #[test]
+    fn two_reports_are_dropped_together_or_apart() {
+        let good = good();
+        let (case, serial) = good.iter().find(|(case, _)| case.id == "Q13").unwrap();
+        let limit = |count| format!("{TOO_FAST_LINE}: dropping\r\n{DROPPED_LINE}{count}\r\n");
+        let both = limit(2);
+        assert!(serial.contains(&both));
+        let apart = format!("{}{REOPENED}{}", limit(1), limit(1));
+        let apart = serial.replacen(&both, &apart, 1).replacen(REOPENED, "", 1);
+        assert!(verdict_of(case, &apart, Some(33)).is_ok());
+        let unsaid = apart.replacen(TOO_FAST_LINE, "[STOR] ", 1);
+        assert!(is_broken(verdict_of(case, &unsaid, Some(33))));
+        let one = serial.replacen(&both, &format!("{REOPENED}{}", limit(1)), 1);
+        assert!(is_broken(verdict_of(case, &one, Some(33))));
     }
 
     /// Ten failed writes at least: nine and everything else right is too few.
