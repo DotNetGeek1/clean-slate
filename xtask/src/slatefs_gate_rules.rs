@@ -1378,6 +1378,14 @@ mod tests {
 
     #[test]
     fn a_line_that_cannot_be_read_gives_no_verdict() {
+        let unread = |verdict: Result<(), GateFailure>, line: &str| {
+            let Err(GateFailure::NoVerdict { missing }) = verdict else {
+                panic!("{line}: {verdict:?}");
+            };
+            // It is named as such, and not only by what is then missing.
+            let named = |why: &String| why.contains("read") && why.contains(line);
+            assert!(missing.iter().any(named), "{line}: {missing:?}");
+        };
         for (verdict, lines) in runs() {
             for (at, line) in lines.iter().enumerate() {
                 let mut garbled = lines.clone();
@@ -1385,11 +1393,17 @@ mod tests {
                     Some((key, value)) => format!("{key}=?{value}"),
                     None => format!("{line}?"),
                 };
-                assert_no_verdict(verdict(&text(&garbled)), &garbled[at]);
+                unread(verdict(&text(&garbled)), &garbled[at]);
             }
-            let mut extra = lines.clone();
-            extra.insert(1, "[GATE] something new=1".to_owned());
-            assert_no_verdict(verdict(&text(&extra)), "a line of a newer guest");
+            for extra in [
+                "[GATE] something new=1",
+                "[STOR] service report 261: unknown code, values 0x0 0x0",
+                "[STOR] service report 9",
+            ] {
+                let mut lines = lines.clone();
+                lines.insert(1, extra.to_owned());
+                unread(verdict(&text(&lines)), extra);
+            }
         }
     }
 
@@ -1708,6 +1722,43 @@ mod tests {
                 lines.insert(3, only_labelled.clone());
                 assert_broken(shipped(&text(&lines)), "", &only_labelled);
             }
+        }
+    }
+
+    /// Lines of a kind the run has, about something that is not in its script.
+    #[test]
+    fn a_line_the_script_does_not_have_fails() {
+        let lines = feeder(Program::Labelled, CHURN_SESSIONS);
+        for (like, from, to, why) in [
+            (
+                "reading sessions=256",
+                "=256",
+                "=512",
+                "a reading nobody asked for",
+            ),
+            (
+                "progress sessions=1024",
+                "=1024",
+                "=512",
+                "progress of another run",
+            ),
+            (
+                "progress sessions=4096",
+                "=4096",
+                "=5120",
+                "progress of another run",
+            ),
+            (
+                "at=m1 before=request number=7",
+                "request number=7",
+                "group number=1",
+                "a group that is not",
+            ),
+        ] {
+            let at = lines.iter().position(|line| line.contains(like)).unwrap();
+            let mut more = lines.clone();
+            more.insert(at + 1, lines[at].replacen(from, to, 1));
+            assert_broken(labelled(&text(&more)), why, like);
         }
     }
 
