@@ -599,13 +599,16 @@ fn judge(case: &Case, epoch: u64, guest: &Guest, after: &After) -> Result<Figure
             None
         }
         After::Scrubbed(Ok(disk)) => {
-            // Of a boot that was cut off these two say nothing yet.
+            // Of a boot that was cut off these three say nothing yet.
             found.require(disk.boot_epoch == epoch || !boot.whole, || {
                 format!("the disk's boot epoch is {}, not {epoch}", disk.boot_epoch)
             });
             // The service was quiet when it was stopped, so its clean-up was done.
             found.require(disk.orphans == 0 || !boot.whole, || {
                 format!("{} temporaries or removed files are left", disk.orphans)
+            });
+            found.require(disk.redundant || !boot.whole, || {
+                "a selector copy is lost".to_owned()
             });
             Some(*disk)
         }
@@ -1345,6 +1348,7 @@ mod tests {
         free_pages: 16356,
         outcome_records: 0,
         orphans: 0,
+        redundant: true,
     };
 
     /// The verdict on `serial` with the disk as the case leaves it.
@@ -1637,9 +1641,14 @@ mod tests {
             orphans: 1,
             ..SOUND
         }))));
+        assert!(is_broken(on(Ok(ScrubFigures {
+            redundant: false,
+            ..SOUND
+        }))));
         assert!(on(Ok(SOUND)).is_ok());
 
-        // QEMU was stopped before the volume was opened, or with a program's temporary on it.
+        // QEMU was stopped before the volume was opened, with a program's temporary on it, or
+        // between a commit's two writes of its selector.
         let cut = Guest {
             serial: String::new(),
             status: None,
@@ -1648,6 +1657,7 @@ mod tests {
         assert!(is_unknown(on(Ok(ScrubFigures {
             boot_epoch: 0,
             orphans: 1,
+            redundant: false,
             ..SOUND
         }))));
         assert!(is_broken(on(Err("leaked".to_owned()))));

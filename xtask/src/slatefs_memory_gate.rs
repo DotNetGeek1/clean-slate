@@ -194,12 +194,16 @@ pub(crate) fn refuse_another_target_dir() -> Result<(), XtaskError> {
 }
 
 fn check_target_dir(target: &Path, embedded_from: &Path) -> Result<(), String> {
-    // As cargo reads a relative one. A folder that is not there yet has no canonical name.
+    // A relative one means two things: the nested builds run in the workspace, and this program
+    // looks for what they made from the folder it was started in. Both must be the right folder.
+    let nested = embedded_from.parent().unwrap_or(embedded_from).join(target);
+    // A folder that is not there yet has no canonical name.
     let whole = |path: &Path| {
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
         fs::canonicalize(&path).unwrap_or(path)
     };
-    if whole(target) == whole(embedded_from) {
+    let right = whole(embedded_from);
+    if whole(target) == right && whole(&nested) == right {
         return Ok(());
     }
     Err(format!(
@@ -499,6 +503,18 @@ mod tests {
         let folder = workspace_root().join("xtask");
         let round = folder.join("src").join("..");
         assert_eq!(check_target_dir(&round, &folder), Ok(()));
+        // Tests run in `xtask/`, so "src" is right from here and "xtask/src" from the workspace.
+        let src = folder.join("src");
+        let from_here = Path::new("src");
+        assert_eq!(
+            fs::canonicalize(from_here).unwrap(),
+            fs::canonicalize(&src).unwrap()
+        );
+        assert_eq!(check_target_dir(from_here, &src), Ok(()));
+        // Right from here only: the nested builds would put the program in another folder.
+        assert!(check_target_dir(Path::new("../target"), &target).is_err());
+        // Right for the nested builds only.
+        assert!(check_target_dir(Path::new("target"), &target).is_err());
         for other in [target.join("memory-gate"), PathBuf::from("elsewhere")] {
             let why = check_target_dir(&other, &target).unwrap_err();
             assert!(why.contains(&other.display().to_string()), "{why}");

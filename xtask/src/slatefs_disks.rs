@@ -207,20 +207,20 @@ pub(crate) struct ScrubFigures {
     pub outcome_records: usize,
     /// Temporaries and removed files not cleaned up yet: no fault, the next boot does it.
     pub orphans: usize,
+    /// Both copies of both selectors are there. A boot that ends cleanly leaves them; one that was
+    /// cut off between a commit's two writes of its selector does not, and is sound all the same.
+    pub redundant: bool,
 }
 
 /// The host's scrub of a disk after a boot. Mounts it read-only on a device that refuses writes, and
-/// fails on a selector copy that is lost, on a page leaked or claimed twice, on counters that
-/// disagree with the pages found, and on any namespace, outcome or orphan record that is wrong.
+/// fails on a page leaked or claimed twice, on counters that disagree with the pages found, and on
+/// any namespace, outcome or orphan record that is wrong. Whether a lost selector copy is a fault
+/// depends on how the boot ended, so the caller judges [`ScrubFigures::redundant`].
 pub(crate) fn scrub(bytes: Vec<u8>) -> Result<ScrubFigures, String> {
     let options = MountOptions { read_only: true };
     let mut volume = Volume::mount(Ram::new(bytes, true)?, options)
         .map_err(|refused| format!("scrub: the volume does not mount: {:?}", refused.error))?;
-    // A mount goes on with one copy of a selector, and a boot that ends cleanly leaves both.
-    let mount = volume.mount_report();
-    if !mount.is_fully_redundant() {
-        return Err(format!("scrub: a selector copy is lost: {mount:?}"));
-    }
+    let redundant = volume.mount_report().is_fully_redundant();
     let space = volume.allocator().counters();
     let report = volume.scrub().map_err(engine)?;
     if !report.is_clean() {
@@ -249,6 +249,7 @@ pub(crate) fn scrub(bytes: Vec<u8>) -> Result<ScrubFigures, String> {
         free_pages: space.free,
         outcome_records,
         orphans,
+        redundant,
     })
 }
 
@@ -652,16 +653,16 @@ mod tests {
 
     /// The volume still mounts without either copy of either slot.
     #[test]
-    fn the_scrub_fails_on_one_lost_selector_copy() {
+    fn the_scrub_sees_one_lost_selector_copy() {
         let clean = clean().unwrap().bytes;
+        assert!(scrub(clean.clone()).unwrap().redundant);
         for (slot, copy) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
             let mut bytes = clean.clone();
             bytes[selector_range(slot, copy).unwrap()].fill(0);
             assert_eq!(seen(&bytes).0, DiskKind::SlateFs);
             let service = Service::start(Watched::new(bytes.clone()), None, AliasScopes);
             assert!(service.is_open(), "slot {slot} copy {copy}");
-            let refused = scrub(bytes).unwrap_err();
-            assert!(refused.contains("a selector copy is lost"), "{refused}");
+            assert!(!scrub(bytes).unwrap().redundant, "slot {slot} copy {copy}");
         }
     }
 

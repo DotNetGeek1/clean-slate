@@ -8,8 +8,9 @@
 //! comes after the one before it, and that every full listing has the first one's names and object
 //! IDs ([`Feeder::listing_hash`]). Every byte of the churn's reads and of the largest writes, which
 //! are read back once the last measurement of their moment is made. **What it does not check:** the
-//! names and IDs of the first full listing, but for their number and order; the contents of the
-//! loaded files; the sizes and revisions in a listing; a file's size after a truncate; and what the
+//! names and IDs of the first full listing, but for their number and order, and those of the churn's
+//! single pages likewise; the kinds, epochs, sizes and revisions in a listing; the revision of a
+//! single record; the contents of the loaded files; a file's size after a truncate; and what the
 //! labelled program's groups wrote.
 //!
 //! **Where it stands.** One gated call each in `handle_service_next`, `handle_service_complete` and

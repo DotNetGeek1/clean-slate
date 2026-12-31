@@ -571,7 +571,8 @@ pub const SLATE_HELD_PREFIX: &[u8] = b"held-";
 /// The most block writes of one create it will hold at.
 pub const SLATE_HOLDS_MAX: u64 = 64;
 /// Where it looks for a create's last block write, going down: more than a create makes (7 when
-/// this was written). A create that makes more fails the role, as it is not durable at this one.
+/// this was written). Keep it above that: a create that is not durable yet at this one fails the
+/// role.
 pub const SLATE_FIRST_HOLD: u64 = 12;
 
 /// The files [`SlateRole::Damage`] makes in the probe's folder, `load-001` and so on: before the

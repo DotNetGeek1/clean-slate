@@ -63,7 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     needs: storage-changes
     if: needs.storage-changes.outputs.changed == 'true'
-    # The labelled run took 95 minutes on a developer PC, the shipped one's two boots 20 to 25 (#719).
+    # On a developer PC the labelled run took 72 to 113 minutes and the shipped one's two boots 20 to 35,
+    # the longer times with other work running (#719).
     timeout-minutes: ${{ matrix.run == 'labelled' && 240 || 90 }}
     strategy:
       fail-fast: false

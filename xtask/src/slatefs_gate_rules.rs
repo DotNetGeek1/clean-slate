@@ -664,11 +664,14 @@ fn check_boot(
     }
     match boot.scrub {
         None => found.missing("the host's scrub".to_owned()),
-        // The service was quiet when it was stopped, so its clean-up was done. Of a boot that was
-        // cut off this says nothing yet.
+        // The service was quiet when it was stopped, so its clean-up was done and its last commit
+        // whole. Of a boot that was cut off these two say nothing yet.
         Some(Ok(disk)) => {
             found.require(disk.orphans == 0 || lines.passed.is_empty(), || {
                 format!("{} temporaries or removed files are left", disk.orphans)
+            });
+            found.require(disk.redundant || lines.passed.is_empty(), || {
+                "a selector copy is lost".to_owned()
             });
         }
         Some(Err(why)) => found.broken(format!("the disk is not sound: {why}")),
@@ -1147,6 +1150,7 @@ mod tests {
         free_pages: 16_356,
         outcome_records: 0,
         orphans: 0,
+        redundant: true,
     };
 
     fn boot(serial: &str) -> Boot<'_> {
@@ -1636,16 +1640,16 @@ mod tests {
     }
 
     /// Left on the disk of a whole boot they are the service's fault; one that was cut off had not
-    /// come to its clean-up.
+    /// come to its clean-up, or was between a commit's two writes of its selector.
     #[test]
-    fn orphans_left_by_a_whole_boot_fail() {
+    fn orphans_or_a_lost_selector_copy_left_by_a_whole_boot_fail() {
         for (lines, check) in [
             (feeder(Program::Labelled, CHURN_SESSIONS), true),
             (programs(), false),
         ] {
-            let with = |lines: &[String], orphans| {
+            let with = |lines: &[String], disk| {
                 let serial = text(lines);
-                let scrub = Some(Ok(ScrubFigures { orphans, ..SOUND }));
+                let scrub = Some(Ok(disk));
                 let boot = Boot {
                     serial: &serial,
                     scrub,
@@ -1655,9 +1659,18 @@ mod tests {
                     false => check_programs(&boot, &program_rules()).map(drop),
                 }
             };
-            assert_eq!(with(&lines, 0), Ok(()));
-            assert_broken(with(&lines, 21), "21 temporaries", "orphans");
-            assert_no_verdict(with(&lines[..lines.len() - 1], 21), "cut off");
+            assert_eq!(with(&lines, SOUND), Ok(()));
+            let (orphans, redundant) = (21, false);
+            for (disk, why) in [
+                (ScrubFigures { orphans, ..SOUND }, "21 temporaries"),
+                (
+                    ScrubFigures { redundant, ..SOUND },
+                    "a selector copy is lost",
+                ),
+            ] {
+                assert_broken(with(&lines, disk), why, why);
+                assert_no_verdict(with(&lines[..lines.len() - 1], disk), why);
+            }
         }
     }
 
