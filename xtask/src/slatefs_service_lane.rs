@@ -26,7 +26,7 @@ use clean_slate_native_abi::storage_report::StorageReportCode;
 use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan, GATE_TAG};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_letter, SlateRole, SLATE_BLOCK_HOOK_MARKER, SLATE_BOOT_FAIL, SLATE_BOOT_PASS,
-    SLATE_COUNTS_LINE, SLATE_LAUNCHER_MARKER, SLATE_RESTART_LINE, SLATE_ROLES_FILE,
+    SLATE_COUNTS_LINE, SLATE_LAUNCHER_MARKER, SLATE_NO_ROLES, SLATE_RESTART_LINE, SLATE_ROLES_FILE,
 };
 use clean_slate_service_fixtures::STORAGE_SERVICE_RESULT_OK;
 
@@ -177,7 +177,10 @@ struct Guest {
 
 fn vm_config(case: &Case, disk: PathBuf) -> VmLaunchConfig {
     let letters = case.roles.iter().map(|role| slate_role_letter(*role));
-    let roles: String = letters.map(char::from).collect();
+    let mut roles: String = letters.map(char::from).collect();
+    if roles.is_empty() {
+        roles.push_str(SLATE_NO_ROLES);
+    }
     VmLaunchConfig {
         m5_data_disk: Some(disk),
         reset_ovmf_vars: true,
@@ -729,7 +732,7 @@ mod tests {
     fn the_cases_can_be_booted() {
         assert!(matches!(CASES[0].disk, Disk::Fresh(_)));
         for case in &CASES {
-            assert!((1..=SLATE_ROLES_MAX).contains(&case.roles.len()));
+            assert!(case.roles.len() <= SLATE_ROLES_MAX);
             let config = vm_config(case, PathBuf::from("disk"));
             assert!(config.kernel_release && config.reset_ovmf_vars);
         }
@@ -738,6 +741,12 @@ mod tests {
             first,
             ["-fw_cfg", "name=opt/clean-slate/slatefs-roles,string=aj"]
         );
+        let none = Case {
+            roles: &[],
+            ..RESTART
+        };
+        let none = vm_config(&none, PathBuf::from("disk")).extra_args;
+        assert_eq!(none[1], "name=opt/clean-slate/slatefs-roles,string=-");
     }
 
     #[test]

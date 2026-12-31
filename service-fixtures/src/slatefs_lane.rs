@@ -466,6 +466,8 @@ impl fmt::Display for SlateLine {
 /// QEMU's `fw_cfg` file that says which roles the test kernel runs, one after another: a
 /// [`slate_role_letter`] each, [`SLATE_ROLES_MAX`] at most. So one kernel serves every case.
 pub const SLATE_ROLES_FILE: &str = "opt/clean-slate/slatefs-roles";
+/// The whole file for a boot without a role: QEMU takes no empty one.
+pub const SLATE_NO_ROLES: &str = "-";
 pub const SLATE_ROLES_MAX: usize = 64;
 
 /// `a` for the role with code 1, and so on.
@@ -787,7 +789,15 @@ mod tests {
             assert!(letter.is_ascii_lowercase());
             assert_eq!(slate_role_of(letter), Some(*role));
         }
-        for other in [0, b'A', b'`', b'm', b'z', 0xFF] {
+        for other in [
+            0,
+            SLATE_NO_ROLES.as_bytes()[0],
+            b'A',
+            b'`',
+            b'm',
+            b'z',
+            0xFF,
+        ] {
             assert_eq!(slate_role_of(other), None);
         }
     }

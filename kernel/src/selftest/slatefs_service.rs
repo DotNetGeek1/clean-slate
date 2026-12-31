@@ -57,8 +57,8 @@ use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan}
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_of, SlateAsk, SlateCall, SlateLine, SlateReport, SlateRole, SLATE_BLOCK_HOOK_MARKER,
     SLATE_BOOT_FAIL, SLATE_BOOT_PASS, SLATE_COUNTS_LINE, SLATE_HOLD_DURABLE,
-    SLATE_HOLD_NOT_REACHED, SLATE_HOLD_REDONE, SLATE_PROBE_ALIAS_KEY, SLATE_RESTART_LINE,
-    SLATE_ROLES_FILE, SLATE_ROLES_MAX, SLATE_SUBOP_LANE_CHECK,
+    SLATE_HOLD_NOT_REACHED, SLATE_HOLD_REDONE, SLATE_NO_ROLES, SLATE_PROBE_ALIAS_KEY,
+    SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_ROLES_MAX, SLATE_SUBOP_LANE_CHECK,
 };
 use clean_slate_service_fixtures::{
     BlockTransportOp, BlockTransportRequest, BlockTransportStatus, STORAGE_SERVICE_HEAP_ADDRESS,
@@ -66,7 +66,9 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_service_lifecycle::{ControlRequest, ControlRequestKind, LifecycleMessage};
 
-const SUPERVISOR_TEST_PID: u64 = 62;
+/// Who holds the lifecycle capability: no process of any case comes to this pid, whose exit would
+/// take the capability with it.
+const SUPERVISOR_TEST_PID: u64 = 1 << 32;
 /// What [`SlateAsk::ChangeDisk`] makes read as zeros.
 const ZEROED_BYTES: u64 = 1024 * 1024;
 
@@ -856,8 +858,11 @@ pub(crate) fn start_slatefs_service_self_test(page_allocator: PageAllocator) -> 
         *scheduler_mut() = Scheduler::new();
     }
     let lane = lane();
-    lane.role_count = read_self_test_file(SLATE_ROLES_FILE.as_bytes(), &mut lane.roles)
+    let count = read_self_test_file(SLATE_ROLES_FILE.as_bytes(), &mut lane.roles)
         .unwrap_or_else(|| fatal_kernel_error("[SLATE] fw_cfg does not say which roles to run"));
+    if &lane.roles[..count] != SLATE_NO_ROLES.as_bytes() {
+        lane.role_count = count;
+    }
     let kernel_root = current_root_frame_address();
     install_service_lifecycle_syscall_allocator(page_allocator);
     lane.lifecycle_capability = {
