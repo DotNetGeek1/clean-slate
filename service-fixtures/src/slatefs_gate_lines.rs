@@ -9,7 +9,7 @@
 //! [GATE] run program=shipped script=feeder sessions=4096
 //! [GATE] listing at=start names=18048
 //! [GATE] tables writers=1024 readers=1024 temporaries=1024 refused-writers=1 refused-readers=1 refused-temporaries=1
-//! [GATE] moment at=m2 before=request number=1 writers=65 readers=1024 waiting=959 cache=unread
+//! [GATE] moment at=m2 before=request number=1 writers=65 readers=1024 waiting=959 table-writers=unread table-readers=unread retiring=unread queued=unread cache=unread
 //! [GATE] call at=m2 number=1 requested=250000 pages=184320 payload=65536 working=110108
 //! [GATE] groups run=13 reached=yes joint=102 requested=1488391 pages=1200000 payload=65536 working=163271
 //! [GATE] progress sessions=1024 ended=2112 acknowledged=2112
@@ -24,8 +24,8 @@
 //!
 //! **The order of the feeder's lines** is the script's: `run`; the listing at `start`; `tables`; the
 //! listing at `m1`, then a `moment` before each measured request and, in the labelled build, a
-//! `call` after it; the same at `m2`, there with a `moment` before each group too, and then
-//! `groups`; `progress` and `reading` through the churn, then `planted`; `operations`; the listings
+//! `call` after it; the same at `m2`, with no listing before it, but with a `moment` before each
+//! group too, and then `groups`; the listing at `after-m2`; `progress` and `reading` through the churn, then `planted`; `operations`; the listings
 //! at `after-churn` and `last`; the service's own lines as it stops; `ends` and `heap-scan`; the
 //! verdict. With real programs it is `run`, any `listing at=program`, `operations`, `programs`, the
 //! service's lines, `ends` and `heap-scan`, the verdict.
@@ -56,7 +56,7 @@ pub const TEMPORARIES_EACH: u64 = 16;
 pub const MEASURED_REQUESTS: u64 = 7;
 /// Writers kept through M2: the one that makes the measured requests, and a group's members.
 pub const KEPT_WRITERS: u64 = 1 + 64;
-/// Writers ended back to back before M2: their records are what waits there.
+/// Writers ended back to back as M2 begins: their records are what waits there.
 pub const ENDED_WRITERS: u64 = GATE_WRITERS - KEPT_WRITERS;
 /// Readers that stay bound through the churn, after 64 ended with the kept writers.
 pub const KEPT_READERS: u64 = GATE_READERS - 64;
@@ -225,7 +225,8 @@ words! {
     ListedAt {
         Start = "start",
         M1 = "m1",
-        M2 = "m2",
+        /// Once the measurements of M2 are made.
+        AfterM2 = "after-m2",
         AfterChurn = "after-churn",
         /// By the last reader, the feeder's last act.
         Last = "last",
@@ -236,7 +237,8 @@ words! {
     Moment {
         /// Both session tables full.
         M1 = "m1",
-        /// The ended writers' records wait too, and the largest transactions run.
+        /// The writer table is as full, but of ended writers whose records wait, and the largest
+        /// transactions run.
         M2 = "m2",
     }
     /// What a moment's line comes before.
@@ -366,6 +368,12 @@ lines! {
         readers: u64 = "readers",
         /// Sessions ended and not yet acknowledged: the record of each still waits.
         waiting: u64 = "waiting",
+        /// What the service's own tables hold, `unread` in the shipped build: its writers and
+        /// readers, the ended ones whose record waits, and the ends it has not presented yet.
+        table_writers: Option<u64> = "table-writers",
+        table_readers: Option<u64> = "table-readers",
+        retiring: Option<u64> = "retiring",
+        queued: Option<u64> = "queued",
         /// Bytes the page cache holds, `unread` in the shipped build.
         cache: Option<u64> = "cache",
     }
@@ -576,7 +584,8 @@ mod tests {
     fn an_unread_figure_is_not_zero() {
         let line = |cache: &str| {
             let text = std::format!(
-                "[GATE] moment at=m1 before=group number=1 writers=1 readers=2 waiting=3 cache={cache}"
+                "[GATE] moment at=m1 before=group number=1 writers=1 readers=2 waiting=3 \
+                 table-writers=4 table-readers=2 retiring=3 queued=0 cache={cache}"
             );
             let line = GateLine::parse(&text).unwrap();
             assert_eq!(std::format!("{line}"), text);

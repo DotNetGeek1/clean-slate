@@ -1,12 +1,36 @@
 //! #550, #719: the request feeder of the SlateFS memory gate (`cargo xtask slatefs-memory-gate`).
 //! The kernel tracks 48 sessions and runs 24 processes; the gate needs 1,024 writers and 1,024
 //! readers. So this gives the storage service requests and session ends of its own, in the frames the
-//! kernel uses, and checks every answer.
+//! kernel uses, and checks the answers.
+//!
+//! **What it checks.** Of every answer the status, the sequence and the length. Of one record the
+//! kind, the name, the size and, where it is known, the ID and epoch. That each name of a listing
+//! comes after the one before it, and that every full listing has the first one's names and object
+//! IDs ([`Feeder::listing_hash`]). Every byte of the churn's reads and of the largest writes, which
+//! are read back once the last measurement of their moment is made. **What it does not check:** the
+//! names and IDs of the first full listing, but for their number and order; the contents of the
+//! loaded files; the sizes and revisions in a listing; a file's size after a truncate; and what the
+//! labelled program's groups wrote.
 //!
 //! **Where it stands.** One gated call each in `handle_service_next`, `handle_service_complete` and
 //! `session_end_done`, after the role check. With nothing to hand out it lets the call go on to the
-//! real queue with the service's own deadline: it never says "timed out" itself, so a service that
-//! forgets its deadline while work is pending stays blocked and the run has no verdict.
+//! real queue with the service's own deadline, and never says "timed out" itself. A service that
+//! forgets its deadline looks quiet: the run then fails with [`Fault::Unacknowledged`] if a session
+//! end is unfinished. Other housekeeping left pending is seen only in the labelled build's readings
+//! and in the lane's Q10.
+//!
+//! **The measured moments.** At M1 both session tables are full of live sessions. M2 comes directly
+//! after [`ENDED_WRITERS`] writers ended back to back: they keep their places in the writer table
+//! until their records are retired, so it is still full, of live and of waiting sessions. Every
+//! request brings the service's next maintenance step nearer, so nothing comes in between, and what
+//! is not measured (the reads, the full listing) comes after. The labelled build has its cache
+//! filled before each measurement, by private commands that count as no request, and says what the
+//! service's own tables hold.
+//!
+//! **What the shipped build cannot show:** its moments carry the feeder's count of the sessions, not
+//! the service's, and its cache is read only when it stops. What its cache holds at a moment is
+//! known from the labelled build alone, whose first `Measure` there comes before anything fills it.
+//! MEASURED: all of its 4 MiB at M1, and 5 pages fewer at M2.
 //!
 //! **What it knows.** Only what a client could: the probe folder's fixed ID, and the object IDs of
 //! `Lookup`, `List` and create answers. Holder and session numbers are its own. It writes the frame
@@ -33,7 +57,7 @@ use crate::selftest::slatefs_service::{end_boot, on_service_next};
 use crate::sync::global_cell::GlobalCell;
 use crate::time::monotonic_ns;
 use clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID;
-use clean_slate_native_abi::object::OBJECT_STATUS_OK;
+use clean_slate_native_abi::object::{FolderEntryKind, OBJECT_STATUS_OK};
 use clean_slate_native_abi::storage_session::{
     ServiceNextArgs, SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END,
 };
@@ -68,7 +92,7 @@ const LISTER: u64 = 1;
 const LARGEST: u64 = GATE_READERS + 1;
 /// The 64 writers a coordinator group runs on.
 const GROUP: u64 = LARGEST + 1;
-/// The writers ended before M2. The first [`TEMPORARY_WRITERS`] of them hold the temporaries.
+/// The writers whose ends begin M2. The first [`TEMPORARY_WRITERS`] of them hold the temporaries.
 const ENDED: u64 = GROUP + MEMORY_GATE_GROUP_SESSIONS as u64;
 const CHURN: u64 = GATE_READERS + GATE_WRITERS + 1;
 /// One past the last session there can be.
@@ -99,10 +123,14 @@ const FIRST_REQUEST: u64 = 1 << 48;
 
 /// Places in the first listing of the files the feeder changes. They are loaded files, empty, and
 /// none that a coordinator group writes or truncates (`slatefs_group_driver`).
-const LARGEST_AT: u64 = 2;
+const LARGEST_AT: [u64; 2] = [2, 6];
 const TRUNCATED_AT: u64 = 4;
 /// The churn's readers start their listings this many names apart.
 const CURSOR_STRIDE: u64 = LISTED_NAMES / BATCH_READERS;
+/// Where the hash of a listing starts (FNV-1a).
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// The name in every record of a temporary (the store's `TEMPORARY_NAME`).
+const TEMPORARY: &[u8] = b"temporary";
 /// Longer than any name on the disk.
 const CURSOR_BYTES: usize = 96;
 /// The longest name there is, in one of the largest requests.
@@ -112,6 +140,9 @@ const LONGEST_NEW_NAME: [u8; V2_NAME_MAX] = [b'r'; V2_NAME_MAX];
 const STRADDLING: u64 = 2048;
 /// A write far behind the file's end.
 const SPARSE: u64 = (1 << 30) + STRADDLING;
+/// The writes of [`Stage::Prepare`], and those of a moment. Every write has a content of its own.
+const PREPARED: u64 = 3;
+const LARGEST_WRITES: u64 = 3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Object {
@@ -236,6 +267,15 @@ const fn churn_file(session: u64) -> u8 {
     session as u8
 }
 
+/// The file of a churn's writer, and the name it is renamed to or its temporary is linked under.
+fn churn_name(session: u64) -> Name {
+    Name::new(format_args!("churn-{session:08}"))
+}
+
+fn changed_name(session: u64) -> Name {
+    Name::new(format_args!("churn-{session:08}-moved"))
+}
+
 // --- The script -----------------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,8 +284,12 @@ enum Stage {
     Writers,
     Readers,
     Temporaries,
+    /// Gives the largest requests of M1 what those of M2 find: a file to overwrite and one to cut.
+    Prepare,
     /// The largest single requests at a moment.
     Largest(Moment),
+    /// The writes among them, once the moment's last measurement is made.
+    ReadBack(Moment),
     /// Back to back, so that no idle step drains what waits.
     EndWriters,
     /// The labelled build's groups.
@@ -303,6 +347,8 @@ enum Fault {
     /// The output is not what the request asks for.
     Output,
     Names(u64),
+    /// A full listing has other names or IDs than the first one.
+    Changed,
     /// The private operation failed.
     Command,
     /// The acknowledgement of an end never handed out, or of one that had it already.
@@ -338,14 +384,18 @@ struct Feeder {
     /// The next sequence of [`LARGEST`] and of the group's sessions.
     largest_sequence: u64,
 
-    /// The full listing that is running: the names so far, the last of them, and whether the
-    /// answer that ends it came.
+    /// The full listing that is running: the names so far, the last of them, whether the answer
+    /// that ends it came, and a hash of every name and object ID.
     listed: u64,
+    listing_hash: u64,
+    /// The first listing's, which every later one must have.
+    first_hash: Option<u64>,
     last: [u8; CURSOR_BYTES],
     last_len: usize,
     listed_all: bool,
     cursors: [([u8; CURSOR_BYTES], usize); BATCH_READERS as usize],
-    largest: Object,
+    /// The files of the largest requests, which change places between the moments.
+    largest: [Object; 2],
     truncated: Object,
     /// The files of the batch's writers, and the temporaries to link.
     files: [Object; BATCH_WRITERS as usize],
@@ -392,11 +442,13 @@ impl Feeder {
             },
             largest_sequence: 2,
             listed: 0,
+            listing_hash: FNV_OFFSET,
+            first_hash: None,
             last: [0; CURSOR_BYTES],
             last_len: 0,
             listed_all: false,
             cursors: [([0; CURSOR_BYTES], 0); BATCH_READERS as usize],
-            largest: Object { id: 0, epoch: 0 },
+            largest: [Object { id: 0, epoch: 0 }; 2],
             truncated: Object { id: 0, epoch: 0 },
             files: [Object { id: 0, epoch: 0 }; BATCH_WRITERS as usize],
             links: [Object { id: 0, epoch: 0 }; BATCH_WRITERS as usize],
@@ -432,7 +484,7 @@ impl Feeder {
                 }
                 Stage::Temporaries if self.step == TEMPORARY_WRITERS * TEMPORARIES_EACH + 1 => {
                     say(self.tables);
-                    self.enter(Stage::Listing(ListedAt::M1));
+                    self.enter(Stage::Prepare);
                 }
                 Stage::Temporaries => {
                     let (writer, sequence) = match self.step {
@@ -446,23 +498,49 @@ impl Feeder {
                         header: on(V2Op::CreateTemporary, FOLDER, sequence),
                     };
                 }
+                Stage::Prepare if self.step == PREPARED => {
+                    self.enter(Stage::Listing(ListedAt::M1));
+                }
+                Stage::Prepare => {
+                    let [first, second] = self.largest;
+                    let (file, offset) =
+                        [(first, STRADDLING), (second, STRADDLING), (second, SPARSE)]
+                            [self.step as usize];
+                    let number = 2 * LARGEST_WRITES + 1 + self.step;
+                    let (sequence, most) = (self.largest_sequence, V2_MAX_DATA_BYTES as u64);
+                    return Work::Request {
+                        session: LARGEST,
+                        header: self.write(file, sequence, offset, number as u8, most),
+                    };
+                }
                 Stage::Largest(at) => match self.next_largest(at) {
                     Some(work) => return work,
-                    None => match at {
-                        Moment::M1 => self.enter(Stage::EndWriters),
-                        Moment::M2 if self.labelled => self.enter(Stage::Groups),
-                        Moment::M2 => self.enter(Stage::EndKept),
-                    },
+                    None if at == Moment::M2 && self.labelled => self.enter(Stage::Groups),
+                    None => self.enter(Stage::ReadBack(at)),
                 },
+                Stage::ReadBack(at) if self.step == LARGEST_WRITES => self.enter(match at {
+                    Moment::M1 => Stage::EndWriters,
+                    Moment::M2 => Stage::Listing(ListedAt::AfterM2),
+                }),
+                Stage::ReadBack(at) => {
+                    let (file, offset, _) = self.largest_write(at, self.step);
+                    let header = V2Header {
+                        arg: offset,
+                        input_len: V2_MAX_DATA_BYTES as u64,
+                        ..on(V2Op::ReadAt, file, 0)
+                    };
+                    let session = LISTER;
+                    return Work::Request { session, header };
+                }
                 Stage::EndWriters if self.step == ENDED_WRITERS => {
-                    self.enter(Stage::Listing(ListedAt::M2));
+                    self.enter(Stage::Largest(Moment::M2));
                 }
                 Stage::EndWriters => return Work::End(ENDED + self.step),
                 Stage::Groups => {
                     // The last answer was a group's, and it was the last one.
                     if self.step > 0 && self.figures.group != 0 && self.figures.group_more == 0 {
                         say(self.groups);
-                        self.enter(Stage::EndKept);
+                        self.enter(Stage::ReadBack(Moment::M2));
                         continue;
                     }
                     if self.step % 2 == 0 {
@@ -528,6 +606,7 @@ impl Feeder {
         self.step = 0;
         if matches!(stage, Stage::Listing(_)) {
             self.listed = 0;
+            self.listing_hash = FNV_OFFSET;
             self.last_len = 0;
             self.listed_all = false;
         }
@@ -541,7 +620,7 @@ impl Feeder {
         self.enter(match at {
             ListedAt::Start => Stage::Writers,
             ListedAt::M1 => Stage::Largest(Moment::M1),
-            ListedAt::M2 => Stage::Largest(Moment::M2),
+            ListedAt::AfterM2 => Stage::EndKept,
             ListedAt::AfterChurn => Stage::EndReaders,
             ListedAt::Last | ListedAt::Program => Stage::Done,
         });
@@ -642,8 +721,8 @@ impl Feeder {
         Work::Request { session, header }
     }
 
-    /// The largest single requests the service takes, as the host's stress test makes them. In the
-    /// labelled build the cache is filled before each and the memory it took is read after it.
+    /// The largest single requests the service takes, of the shapes the host's stress test makes.
+    /// In the labelled build the cache is filled before each and the memory it took is read after it.
     fn next_largest(&mut self, at: Moment) -> Option<Work> {
         loop {
             let (request, part) = (self.step / 4, self.step % 4);
@@ -651,8 +730,8 @@ impl Feeder {
                 return None;
             }
             match part {
-                // Once, for the record: the cache as the listing and the ends left it, which is
-                // how the shipped program meets the first request.
+                // Once, for the record: the cache as what came before left it, which is how the
+                // shipped program meets the first request.
                 0 if self.labelled && request == 0 => {
                     return Some(Work::Command(MemoryGateCommand::Measure))
                 }
@@ -662,7 +741,7 @@ impl Feeder {
                     self.moment(at, Measured::Request, request + 1);
                     return Some(Work::Request {
                         session: LARGEST,
-                        header: self.largest_request(request),
+                        header: self.largest_request(at, request),
                     });
                 }
                 _ => self.step += 1,
@@ -670,24 +749,38 @@ impl Feeder {
         }
     }
 
-    fn largest_request(&mut self, request: u64) -> V2Header {
-        let (file, sequence) = (self.largest, self.largest_sequence);
-        let most = V2_MAX_DATA_BYTES as u64;
+    /// Truncates the file that has two extents, then writes: so each write is still there when the
+    /// moment is over, and the next moment finds a file of either kind again.
+    fn largest_request(&mut self, at: Moment, request: u64) -> V2Header {
+        let sequence = self.largest_sequence;
         match request {
-            0 => self.write(file, sequence, STRADDLING, 1, most),
-            1 => self.write(file, sequence, STRADDLING, 2, most),
-            2 => self.write(file, sequence, SPARSE, 3, most),
-            3 => on(V2Op::Truncate, file, sequence),
+            0 => on(V2Op::Truncate, self.largest_write(at, 0).0, sequence),
+            1..=LARGEST_WRITES => {
+                let (file, offset, number) = self.largest_write(at, request - 1);
+                self.write(file, sequence, offset, number, V2_MAX_DATA_BYTES as u64)
+            }
             4 => self.named(V2Op::CreateFile, sequence, &LONGEST_NAME),
             5 => self.rename(sequence, &LONGEST_NAME, &LONGEST_NEW_NAME),
             _ => self.named(V2Op::Remove, sequence, &LONGEST_NEW_NAME),
         }
     }
 
+    /// Write `write` of a moment: the file, where it starts, and its content's number. The first is
+    /// into the file just cut to nothing, the second over another's bytes, the third far behind them.
+    fn largest_write(&self, at: Moment, write: u64) -> (Object, u64, u8) {
+        let ([kept, cut], first) = match at {
+            Moment::M1 => (self.largest, 1),
+            Moment::M2 => ([self.largest[1], self.largest[0]], 1 + LARGEST_WRITES),
+        };
+        let (file, offset) =
+            [(cut, STRADDLING), (kept, STRADDLING), (kept, SPARSE)][write as usize];
+        (file, offset, (first + write) as u8)
+    }
+
     fn churn_request(&mut self, batch: u64, first: u64, step: ChurnStep) -> Work {
         let reader = |reader: u64| first + BATCH_WRITERS + reader;
-        let file = |writer: u64| Name::new(format_args!("churn-{:08}", first + writer));
-        let changed = |writer: u64| Name::new(format_args!("churn-{:08}-moved", first + writer));
+        let file = |writer: u64| churn_name(first + writer);
+        let changed = |writer: u64| changed_name(first + writer);
         let (session, header) = match step {
             ChurnStep::Create(writer) => (
                 first + writer,
@@ -842,25 +935,57 @@ impl Feeder {
                 self.tables.refused_temporaries += 1;
             }
             Stage::Temporaries => {
-                self.record(output, 0)?;
+                self.record(output, TEMPORARY, 0)?;
                 self.tables.temporaries += 1;
             }
-            Stage::Largest(_) => self.largest_sequence += 1,
+            Stage::Prepare => self.largest_sequence += 1,
+            Stage::Largest(_) => {
+                self.largest_sequence += 1;
+                match self.step / 4 {
+                    4 => drop(self.record(output, &LONGEST_NAME, 0)?),
+                    5 => drop(self.record(output, &LONGEST_NEW_NAME, 0)?),
+                    _ => {}
+                }
+            }
+            Stage::ReadBack(at) => {
+                let (_, _, number) = self.largest_write(at, self.step);
+                self.bytes(output, number, V2_MAX_DATA_BYTES as u64)?;
+            }
             Stage::Churn(batch) => return self.churned(batch, output),
             _ => return Err(Fault::Completion),
         }
         Ok(())
     }
 
-    /// The object of an answer that is one record, `size` bytes long.
-    fn record(&self, output: core::ops::Range<usize>, size: u64) -> Checked<Object> {
+    /// The object of an answer that is one record: of a file `name`, `size` bytes long.
+    fn record(&self, output: core::ops::Range<usize>, name: &[u8], size: u64) -> Checked<Object> {
         let output = &self.io[output];
         match V2Record::decode(output) {
-            Some((record, len)) if len == output.len() && record.size == size => Ok(Object {
-                id: record.id,
-                epoch: record.epoch,
-            }),
+            Some((record, len))
+                if len == output.len()
+                    && (record.kind, record.name) == (FolderEntryKind::File, name)
+                    && record.size == size =>
+            {
+                Ok(Object {
+                    id: record.id,
+                    epoch: record.epoch,
+                })
+            }
             _ => Err(Fault::Output),
+        }
+    }
+
+    /// An answer that is the first `len` bytes of content `number`.
+    fn bytes(&self, output: core::ops::Range<usize>, number: u8, len: u64) -> Checked {
+        let read = &self.io[output];
+        let right = read.len() as u64 == len
+            && (0..)
+                .zip(read)
+                .all(|(offset, byte)| *byte == slate_byte(number, offset));
+        if right {
+            Ok(())
+        } else {
+            Err(Fault::Output)
         }
     }
 
@@ -894,10 +1019,12 @@ impl Feeder {
         self.tables.readers += u64::from(first);
         if output.is_empty() {
             self.listed_all = true;
-            return if self.listed == LISTED_NAMES {
-                Ok(())
-            } else {
-                Err(Fault::Names(self.listed))
+            if self.listed != LISTED_NAMES {
+                return Err(Fault::Names(self.listed));
+            }
+            return match self.first_hash.replace(self.listing_hash) {
+                Some(first) if first != self.listing_hash => Err(Fault::Changed),
+                _ => Ok(()),
             };
         }
         let before = self.last;
@@ -905,6 +1032,7 @@ impl Feeder {
         let (mut largest, mut truncated) = (self.largest, self.truncated);
         let mut cursors = self.cursors;
         let listed = self.listed;
+        let mut hash = self.listing_hash;
         let mut long = false;
         let count = self.names(output, &before[..self.last_len], |n, record| {
             let place = listed + n;
@@ -914,6 +1042,10 @@ impl Feeder {
             };
             kept.copy_from_slice(record.name);
             last.1 = record.name.len();
+            // No name holds a zero byte, so it ends one.
+            hash = hashed(hash, record.name);
+            hash = hashed(hash, &[0]);
+            hash = hashed(hash, &record.id.to_le_bytes());
             if at != ListedAt::Start {
                 return;
             }
@@ -921,10 +1053,11 @@ impl Feeder {
                 id: record.id,
                 epoch: record.epoch,
             };
-            match place {
-                LARGEST_AT => largest = object,
-                TRUNCATED_AT => truncated = object,
-                _ => {}
+            if let Some(file) = LARGEST_AT.iter().position(|at| *at == place) {
+                largest[file] = object;
+            }
+            if place == TRUNCATED_AT {
+                truncated = object;
             }
             if place % CURSOR_STRIDE == 0 && place / CURSOR_STRIDE < BATCH_READERS {
                 cursors[(place / CURSOR_STRIDE) as usize] = last;
@@ -935,6 +1068,7 @@ impl Feeder {
         }
         (self.last, self.last_len) = last;
         (self.largest, self.truncated, self.cursors) = (largest, truncated, cursors);
+        self.listing_hash = hash;
         self.listed += count;
         Ok(())
     }
@@ -948,7 +1082,8 @@ impl Feeder {
         match step {
             ChurnStep::Create(writer) => {
                 done.creates += 1;
-                self.files[writer as usize] = self.record(output, 0)?;
+                let name = churn_name(first + writer);
+                self.files[writer as usize] = self.record(output, name.as_bytes(), 0)?;
             }
             ChurnStep::Write(_) => done.writes += 1,
             ChurnStep::List(at) => {
@@ -962,7 +1097,8 @@ impl Feeder {
             ChurnStep::Lookup(at) => {
                 done.lookups += 1;
                 let writer = read_writer(at);
-                let found = self.record(output, file_bytes(batch, writer))?;
+                let name = churn_name(first + writer);
+                let found = self.record(output, name.as_bytes(), file_bytes(batch, writer))?;
                 if found != self.files[writer as usize] {
                     return Err(Fault::Output);
                 }
@@ -971,31 +1107,35 @@ impl Feeder {
                 done.reads += 1;
                 let writer = read_writer(at);
                 let number = churn_file(first + writer);
-                let read = &self.io[output];
-                let right = read.len() as u64 == file_bytes(batch, writer)
-                    && (0..)
-                        .zip(read)
-                        .all(|(offset, byte)| *byte == slate_byte(number, offset));
-                if !right {
+                self.bytes(output, number, file_bytes(batch, writer))?;
+            }
+            ChurnStep::Rename(writer) => {
+                done.renames += 1;
+                let name = changed_name(first + writer);
+                let size = file_bytes(batch, writer);
+                if self.record(output, name.as_bytes(), size)? != self.files[writer as usize] {
                     return Err(Fault::Output);
                 }
             }
-            ChurnStep::Rename(_) => done.renames += 1,
             ChurnStep::Truncate(_) => done.truncates += 1,
             ChurnStep::LinkedTemporary(writer) => {
                 done.temporaries += 1;
-                self.links[writer as usize] = self.record(output, 0)?;
+                self.links[writer as usize] = self.record(output, TEMPORARY, 0)?;
             }
             ChurnStep::Link(writer) => {
                 done.links += 1;
                 // It is the temporary, under a name now.
-                let linked = self.record(output, 0)?;
+                let name = changed_name(first + writer);
+                let linked = self.record(output, name.as_bytes(), 0)?;
                 if linked != self.links[writer as usize] {
                     return Err(Fault::Output);
                 }
             }
             ChurnStep::RemoveLink(_) | ChurnStep::Remove(_) => done.removes += 1,
-            ChurnStep::Temporary(_) => done.temporaries += 1,
+            ChurnStep::Temporary(_) => {
+                done.temporaries += 1;
+                self.record(output, TEMPORARY, 0)?;
+            }
         }
         Ok(())
     }
@@ -1077,6 +1217,11 @@ impl Feeder {
             writers: live(LARGEST..CHURN),
             readers: live(LISTER..LARGEST),
             waiting: self.waiting(),
+            // As the command just before this said, which is the last thing the service did.
+            table_writers: self.labelled.then_some(self.figures.writers),
+            table_readers: self.labelled.then_some(self.figures.readers),
+            retiring: self.labelled.then_some(self.figures.retiring_sessions),
+            queued: self.labelled.then_some(self.figures.queued_ends),
             cache: self.labelled.then_some(self.figures.cached),
         });
     }
@@ -1147,6 +1292,13 @@ impl Feeder {
             Work::End(_) | Work::Quiet | Work::Done => ObjectServiceRequest::new(number, 0, 0, 0),
         }
     }
+}
+
+/// FNV-1a: `hash` with `bytes` after what it holds.
+fn hashed(hash: u64, bytes: &[u8]) -> u64 {
+    bytes.iter().fold(hash, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
 }
 
 /// A request on `object` with nothing in its other fields.
@@ -1277,7 +1429,7 @@ pub(crate) fn on_idle(blocked: bool, quiet: bool) -> bool {
     }
 }
 
-/// `SERVICE_NEXT` of the instance `service`: hands out what comes next and answers the call. `None`
+/// `SERVICE_NEXT` of the instance `service`: hands out what comes next and answers the call. `false`
 /// if there is nothing: the real queue then answers it.
 pub(crate) fn service_next(service: u64, frame: &mut SyscallContext) -> bool {
     core::hint::black_box(SLATE_FEEDER_MARKER);

@@ -232,6 +232,7 @@ const CASES: [Case; 12] = [
 ];
 
 pub(crate) fn run() -> Result<(), XtaskError> {
+    crate::slatefs_memory_gate::refuse_another_target_dir()?;
     build_native_userspace_bin(
         "clean-slate-storage-probe",
         "clean-slate-storage-probe-userspace",

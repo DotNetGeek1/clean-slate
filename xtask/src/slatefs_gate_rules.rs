@@ -30,6 +30,7 @@ use clean_slate_store::slatefs_service::{
 };
 
 use crate::marker_spec::guest_failure;
+use crate::slatefs_disks::ScrubFigures;
 use crate::storage_stack::{stack_used, ENDED, EXITED};
 
 pub(crate) const HEAP: u64 = SERVICE_HEAP_BYTES as u64;
@@ -46,12 +47,18 @@ pub(crate) const MOST_STACK: u64 = 48 * 1024;
 /// cache's index moves by itself, by 8 KiB at most in what was measured (P7b). One smallest block
 /// leaked by each further session is 122,880 bytes.
 const SHIPPED_ALLOWANCE: u64 = 32 * 1024;
-/// The fewest ended sessions whose records wait at every measured moment of M2. The design asks for
-/// 256. MEASURED in the first full guest runs of both builds: 383 of the 959 that ended before the
-/// folder is listed. The count falls by 64, a retirement step, so one step more in between fails.
-/// Never to be lowered.
-const WAITING_FLOOR: u64 = 352;
-const _: () = assert!(WAITING_FLOOR >= 256);
+/// How far below its peak `in_use` of the shipped program must be at the stop of a feeder run: a
+/// figure that is the peak itself could not show a leak. MEASURED: 347,840 bytes under it and more.
+const IN_USE_MARGIN: u64 = 256 * 1024;
+/// The fewest ended sessions whose records wait at every measured moment of M2. MEASURED: all 959
+/// that ended just before it. A maintenance step that retires records takes 64 of them, so one such
+/// step in between fails. Never to be lowered.
+const WAITING_FLOOR: u64 = 927;
+/// The floor before M2 was put directly after the ends; the design asks for 256.
+const _: () = assert!(WAITING_FLOOR >= 352);
+/// The fewest places taken in the writer table at every measured moment, by live writers and by
+/// ended ones whose record waits. MEASURED: all 1,024; one such step fewer fails.
+const TABLE_FLOOR: u64 = GATE_WRITERS - 32;
 /// The fewest sessions of real programs.
 const PROGRAM_SESSIONS: u64 = 60;
 /// More groups than the search for the largest one can take: it halves a range of 448.
@@ -61,6 +68,9 @@ const MOST_GROUPS: u64 = 64;
 const AUX_HEAP_EXHAUSTED: u64 = 0xA110_C000;
 
 const REPORT: &str = "[STOR] service report ";
+/// The kernel prints a burst of reports and counts the others: one of those may have said anything.
+const REPORTS_TOO_FAST: &str = "[STOR] service reports come too fast";
+const REPORTS_DROPPED: &str = "[STOR] service reports dropped: ";
 const BLOCKS: &str = "[STOR] storage service blocks ";
 const REFUSED: &str = "[STOR] refusing data disk: ";
 
@@ -90,7 +100,7 @@ impl HighWaterFloor {
 pub(crate) struct ListedNames {
     pub start: u64,
     pub m1: u64,
-    pub m2: u64,
+    pub after_m2: u64,
     pub after_churn: u64,
     pub last: u64,
 }
@@ -114,12 +124,12 @@ pub(crate) struct ProgramRules {
     pub high_water: Option<HighWaterFloor>,
 }
 
-/// One boot: what the guest printed, and the host's scrub of its disk afterwards, `None` if it was
-/// not made.
+/// One boot: what the guest printed, and what the host's scrub of its disk found afterwards, `None`
+/// if it was not made.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Boot<'a> {
     pub serial: &'a str,
-    pub scrub: Option<Result<(), &'a str>>,
+    pub scrub: Option<Result<ScrubFigures, &'a str>>,
 }
 
 /// Why a run failed.
@@ -220,6 +230,18 @@ pub(crate) fn check_shipped(
         }
     }
     found.finish(baseline.zip(full))
+}
+
+/// The figures of a boot for the record, whatever its verdict; `None` if the service did not stop
+/// with all of them.
+pub(crate) fn known_figures(boot: &Boot<'_>) -> Option<BootFigures> {
+    let mut unjudged = Findings::default();
+    let lines = Transcript::read(boot.serial, &mut unjudged);
+    let figures = check_boot(&lines, boot, None, None, &mut unjudged)?;
+    Some(BootFigures {
+        least_waiting: lines.least_waiting(),
+        ..figures
+    })
 }
 
 /// Q9b: the labelled program under the same script with [`CHURN_SESSIONS`], and the groups at M2.
@@ -488,7 +510,7 @@ fn check_feeder(
     for (at, names) in [
         (ListedAt::Start, rules.names.start),
         (ListedAt::M1, rules.names.m1),
-        (ListedAt::M2, rules.names.m2),
+        (ListedAt::AfterM2, rules.names.after_m2),
         (ListedAt::AfterChurn, rules.names.after_churn),
         (ListedAt::Last, rules.names.last),
     ] {
@@ -501,7 +523,7 @@ fn check_feeder(
         }
     }
     lines.foreign::<Programs>("feeder", found);
-    let least_waiting = check_moments(lines, program, found);
+    check_moments(lines, program, found);
     if program == Program::Shipped {
         lines.not_labelled(found);
     }
@@ -541,14 +563,27 @@ fn check_feeder(
             figures.cache_held
         )
     });
+    // The labelled run is judged by its own readings.
+    let under_peak = figures.in_use.checked_add(IN_USE_MARGIN);
+    found.require(
+        program == Program::Labelled || under_peak.is_some_and(|most| most <= figures.peak),
+        || {
+            format!(
+                "{} bytes in use at the stop are not {IN_USE_MARGIN} under the peak of {}",
+                figures.in_use, figures.peak
+            )
+        },
+    );
     Some(BootFigures {
-        least_waiting,
+        least_waiting: lines.least_waiting(),
         ..figures
     })
 }
 
-/// The state before every measured request and group. The fewest records waiting at M2.
-fn check_moments(lines: &Transcript<'_>, program: Program, found: &mut Findings) -> Option<u64> {
+/// The state before every measured request and group: #719's conditions, all of them each time. The
+/// labelled build's own tables must agree with the feeder's count of the sessions; the shipped build
+/// cannot be asked, and its cache is judged at the stop alone.
+fn check_moments(lines: &Transcript<'_>, program: Program, found: &mut Findings) {
     for at in [Moment::M1, Moment::M2] {
         let numbers = lines.moments(at, Measured::Request);
         found.numbered(
@@ -557,12 +592,8 @@ fn check_moments(lines: &Transcript<'_>, program: Program, found: &mut Findings)
             MEASURED_REQUESTS,
         );
     }
-    let cache = match program {
-        Program::Shipped => None,
-        Program::Labelled => Some(FULL_CACHE),
-    };
-    let moments = lines.all::<MomentState>();
-    for moment in &moments {
+    let labelled = program == Program::Labelled;
+    for moment in lines.all::<MomentState>() {
         let writers = match moment.at {
             Moment::M1 => GATE_WRITERS,
             Moment::M2 => KEPT_WRITERS,
@@ -571,7 +602,22 @@ fn check_moments(lines: &Transcript<'_>, program: Program, found: &mut Findings)
             (moment.writers, moment.readers) == (writers, GATE_READERS),
             || format!("not {writers} writers and {GATE_READERS} readers: {moment}"),
         );
-        found.require(moment.cache == cache, || {
+        let taken = moment.writers.saturating_add(moment.waiting);
+        found.require(taken >= TABLE_FLOOR, || {
+            format!("fewer than {TABLE_FLOOR} places of the writer table are taken: {moment}")
+        });
+        let own = (
+            (moment.table_writers, moment.table_readers),
+            (moment.retiring, moment.queued),
+        );
+        let counted = (
+            (labelled.then_some(taken), labelled.then_some(GATE_READERS)),
+            (labelled.then_some(moment.waiting), labelled.then_some(0)),
+        );
+        found.require(own == counted, || {
+            format!("the service's own tables are not as this build must read them: {moment}")
+        });
+        found.require(moment.cache == labelled.then_some(FULL_CACHE), || {
             format!("the page cache is not as this build must read it: {moment}")
         });
         found.require(
@@ -584,8 +630,6 @@ fn check_moments(lines: &Transcript<'_>, program: Program, found: &mut Findings)
             || format!("a group that is not in the script: {moment}"),
         );
     }
-    let at_m2 = moments.iter().filter(|moment| moment.at == Moment::M2);
-    at_m2.map(|moment| moment.waiting).min()
 }
 
 fn check_operations(lines: &Transcript<'_>, expected: &Operations, found: &mut Findings) {
@@ -620,7 +664,13 @@ fn check_boot(
     }
     match boot.scrub {
         None => found.missing("the host's scrub".to_owned()),
-        Some(Ok(())) => {}
+        // The service was quiet when it was stopped, so its clean-up was done. Of a boot that was
+        // cut off this says nothing yet.
+        Some(Ok(disk)) => {
+            found.require(disk.orphans == 0 || lines.passed.is_empty(), || {
+                format!("{} temporaries or removed files are left", disk.orphans)
+            });
+        }
         Some(Err(why)) => found.broken(format!("the disk is not sound: {why}")),
     }
     for number in &lines.trouble {
@@ -751,6 +801,9 @@ fn check_blocks(lines: &Transcript<'_>, found: &mut Findings) -> Option<BlockCou
     found.require(failures == 0, || {
         format!("block requests of the service failed: {line}")
     });
+    found.require(counts.flushes > 0 || counts.writes == 0, || {
+        format!("the service wrote and never flushed the disk: {line}")
+    });
     Some(counts)
 }
 
@@ -839,7 +892,8 @@ struct Transcript<'a> {
     stopping: Option<usize>,
     /// The figures the service sent.
     reports: Vec<(StorageReportCode, u64)>,
-    /// Reports that something went wrong with the volume.
+    /// Reports that something went wrong with the volume or its room, and the kernel's word that
+    /// it dropped some.
     trouble: Vec<&'a str>,
     exits: Vec<&'a str>,
     blocks: Vec<&'a str>,
@@ -883,6 +937,8 @@ impl<'a> Transcript<'a> {
                 } else {
                     found.missing(format!("a line that cannot be read: {line:?}"));
                 }
+            } else if let Some(line) = from(REPORTS_TOO_FAST).or_else(|| from(REPORTS_DROPPED)) {
+                lines.trouble.push(line);
             } else if let Some(line) = from(REPORT) {
                 lines.report_line(at, line, found);
             } else if let Some(line) = from(EXITED) {
@@ -910,7 +966,8 @@ impl<'a> Transcript<'a> {
             StorageReportCode::HeapPeak => "heap peak=",
             StorageReportCode::HeapHighWater => "heap high-water=",
             StorageReportCode::PageCacheHeld => "page cache held=",
-            // The volume was refused, closed, reopened after a failed write, or not cleaned up.
+            // The volume was refused, closed, reopened after a failed write, not cleaned up, short
+            // of room for session ends or of a selector copy; or the service lost a notice.
             StorageReportCode::MountRefused
             | StorageReportCode::BootRefused
             | StorageReportCode::MissingFeatures
@@ -918,13 +975,13 @@ impl<'a> Transcript<'a> {
             | StorageReportCode::OpenFailed
             | StorageReportCode::CleanupFailedClosed
             | StorageReportCode::HousekeepingSuspended
-            | StorageReportCode::Reopened => return self.trouble.push(line),
-            StorageReportCode::OutcomeBacklog
+            | StorageReportCode::Reopened
             | StorageReportCode::BelowSessionEndReserve
-            | StorageReportCode::SmallVolume
-            | StorageReportCode::Serving
             | StorageReportCode::DegradedRedundancy
-            | StorageReportCode::NoticesDropped => return,
+            | StorageReportCode::NoticesDropped => return self.trouble.push(line),
+            StorageReportCode::OutcomeBacklog
+            | StorageReportCode::SmallVolume
+            | StorageReportCode::Serving => return,
         };
         self.stopping.get_or_insert(at);
         match text.strip_prefix(key).and_then(|value| value.parse().ok()) {
@@ -958,6 +1015,13 @@ impl<'a> Transcript<'a> {
             (Some((_, value)), None) => Some(*value),
             _ => None,
         }
+    }
+
+    /// The fewest records waiting at a measured moment of M2.
+    fn least_waiting(&self) -> Option<u64> {
+        let moments = self.all::<MomentState>().into_iter();
+        let at_m2 = moments.filter(|moment| moment.at == Moment::M2);
+        at_m2.map(|moment| moment.waiting).min()
     }
 
     /// The numbers of the moments of one kind.
@@ -1008,21 +1072,21 @@ const STOPPED: u8 = 20;
 fn feeder_place(line: &GateLine) -> u8 {
     let moment = |at| match at {
         Moment::M1 => 4,
-        Moment::M2 => 6,
+        Moment::M2 => 5,
     };
     match line {
         GateLine::Run(_) => 0,
         GateLine::Listing(listing) => match listing.at {
             ListedAt::Start => 1,
             ListedAt::M1 => 3,
-            ListedAt::M2 => 5,
+            ListedAt::AfterM2 => 7,
             ListedAt::AfterChurn => 11,
             ListedAt::Last | ListedAt::Program => 12,
         },
         GateLine::Tables(_) => 2,
         GateLine::MomentState(state) => moment(state.at),
         GateLine::Call(call) => moment(call.at),
-        GateLine::Groups(_) => 7,
+        GateLine::Groups(_) => 6,
         GateLine::Progress(_) | GateLine::Reading(_) => 8,
         GateLine::Planted(_) => 9,
         GateLine::Operations(_) | GateLine::Programs(_) => 10,
@@ -1048,7 +1112,7 @@ mod tests {
     const NAMES: ListedNames = ListedNames {
         start: 18_048,
         m1: 18_050,
-        m2: 18_050,
+        after_m2: 18_050,
         after_churn: 18_051,
         last: 18_052,
     };
@@ -1076,10 +1140,19 @@ mod tests {
         }
     }
 
+    const SOUND: ScrubFigures = ScrubFigures {
+        generation: 13,
+        boot_epoch: 3,
+        used_pages: 7,
+        free_pages: 16_356,
+        outcome_records: 0,
+        orphans: 0,
+    };
+
     fn boot(serial: &str) -> Boot<'_> {
         Boot {
             serial,
-            scrub: Some(Ok(())),
+            scrub: Some(Ok(SOUND)),
         }
     }
 
@@ -1152,15 +1225,16 @@ mod tests {
                 writers: if at == Moment::M1 { 1024 } else { 65 },
                 readers: 1024,
                 waiting,
+                table_writers: labelled.then_some(1024),
+                table_readers: labelled.then_some(1024),
+                retiring: labelled.then_some(waiting),
+                queued: labelled.then_some(0),
                 cache: labelled.then_some(4_194_304),
             };
             state.to_string()
         };
-        for (at, listed, names, waiting) in [
-            (Moment::M1, ListedAt::M1, NAMES.m1, 0),
-            (Moment::M2, ListedAt::M2, NAMES.m2, 830),
-        ] {
-            lines.push(listing(listed, names));
+        lines.push(listing(ListedAt::M1, NAMES.m1));
+        for (at, waiting) in [(Moment::M1, 0), (Moment::M2, 959)] {
             for number in 1..=7 {
                 lines.push(state(at, Measured::Request, number, waiting));
                 if labelled {
@@ -1178,7 +1252,7 @@ mod tests {
         }
         if labelled {
             for number in 1..=3 {
-                lines.push(state(Moment::M2, Measured::Group, number, 830));
+                lines.push(state(Moment::M2, Measured::Group, number, 959));
             }
             lines.push(
                 "[GATE] groups run=3 reached=yes joint=102 requested=1488391 pages=1200000 \
@@ -1186,6 +1260,7 @@ mod tests {
                     .to_owned(),
             );
         }
+        lines.push(listing(ListedAt::AfterM2, NAMES.after_m2));
         for quarter in 1..=4 {
             let done = sessions / 4 * quarter;
             if labelled && quarter == 1 {
@@ -1285,6 +1360,28 @@ mod tests {
         text(&lines)
     }
 
+    /// The verdict with so many records waiting at one moment, which the service's own tables of a
+    /// labelled run agree on.
+    fn planted_moment(
+        verdict: Verdict,
+        lines: &[String],
+        moment: &str,
+        waiting: u64,
+    ) -> Result<(), GateFailure> {
+        let changed = |line: &String| match line.contains(moment) {
+            true => line
+                .replace("waiting=959", &format!("waiting={waiting}"))
+                .replace("retiring=959", &format!("retiring={waiting}"))
+                .replace(
+                    "table-writers=1024",
+                    &format!("table-writers={}", KEPT_WRITERS + waiting),
+                ),
+            false => line.clone(),
+        };
+        let lines: Vec<String> = lines.iter().map(changed).collect();
+        verdict(&text(&lines))
+    }
+
     /// Each fault: the line, what it says and what it is changed to, and what the verdict names.
     type Fault = (&'static str, &'static str, &'static str, &'static str);
 
@@ -1315,7 +1412,7 @@ mod tests {
                 flushes: 7,
                 bytes: 69_632,
             },
-            least_waiting: Some(830),
+            least_waiting: Some(959),
             programs: None,
         };
         assert_eq!(figures, expected);
@@ -1455,6 +1552,7 @@ mod tests {
             ("exited", "result=1", "result=2", "did not stop cleanly"),
             ("exited", "stack>=32632", "stack>=49153", "over 49152"),
             ("blocks pid", "failures=0", "failures=1", "block requests"),
+            ("blocks pid", "flushes=7", "flushes=0", "never flushed"),
             ("[GATE] ends", "twice=0", "twice=1", "exactly once"),
             ("[GATE] ends", "unknown=0", "unknown=1", "exactly once"),
             (
@@ -1487,6 +1585,11 @@ mod tests {
             for (line, why) in [
                 ("[STOR] service report 13: a commit's outcome was unknown; the volume was reopened", "trouble"),
                 ("[STOR] service report 12: housekeeping suspended", "trouble"),
+                ("[STOR] service report 7: free space below the reserve", "trouble"),
+                ("[STOR] service report 10: selector copies were degraded", "trouble"),
+                ("[STOR] service report 14: notices dropped", "trouble"),
+                ("[STOR] service reports come too fast; dropping", "trouble"),
+                ("[STOR] service reports dropped: 900", "trouble"),
                 ("[STOR] storage service ended pid=4 stack>=11160/65536", "a fault"),
                 ("[STOR] refusing data disk: not a store", "a fault"),
                 ("[EXC ] vector=14 name=page-fault err=0x2", "a fault"),
@@ -1527,9 +1630,66 @@ mod tests {
             };
             check_labelled(&boot, &rules()).map(drop)
         };
-        assert_eq!(with(Some(Ok(()))), Ok(()));
+        assert_eq!(with(Some(Ok(SOUND))), Ok(()));
         assert_broken(with(Some(Err("leaked 7"))), "leaked 7", "scrub");
         assert_no_verdict(with(None), "no scrub");
+    }
+
+    /// Left on the disk of a whole boot they are the service's fault; one that was cut off had not
+    /// come to its clean-up.
+    #[test]
+    fn orphans_left_by_a_whole_boot_fail() {
+        for (lines, check) in [
+            (feeder(Program::Labelled, CHURN_SESSIONS), true),
+            (programs(), false),
+        ] {
+            let with = |lines: &[String], orphans| {
+                let serial = text(lines);
+                let scrub = Some(Ok(ScrubFigures { orphans, ..SOUND }));
+                let boot = Boot {
+                    serial: &serial,
+                    scrub,
+                };
+                match check {
+                    true => check_labelled(&boot, &rules()).map(drop),
+                    false => check_programs(&boot, &program_rules()).map(drop),
+                }
+            };
+            assert_eq!(with(&lines, 0), Ok(()));
+            assert_broken(with(&lines, 21), "21 temporaries", "orphans");
+            assert_no_verdict(with(&lines[..lines.len() - 1], 21), "cut off");
+        }
+    }
+
+    /// `in_use` wired to the peak passes the comparison of the two boots, and nothing else sees it.
+    #[test]
+    fn memory_in_use_is_well_under_the_peak_or_says_nothing() {
+        let peak = |sessions, in_use: u64| {
+            let lines = feeder(Program::Shipped, sessions);
+            planted(&lines, "heap in-use", "4579360", &in_use.to_string())
+        };
+        let verdict = |in_use| {
+            let (short, full) = (
+                peak(BASELINE_SESSIONS, in_use),
+                peak(CHURN_SESSIONS, in_use),
+            );
+            check_shipped(&boot(&short), &boot(&full), &rules()).map(drop)
+        };
+        assert_eq!(verdict(4_900_000 - IN_USE_MARGIN), Ok(()));
+        for in_use in [4_900_000 - IN_USE_MARGIN + 1, 4_900_000, u64::MAX] {
+            assert_broken(verdict(in_use), "under the peak", "in use");
+        }
+    }
+
+    /// The record of a run that failed has the figures too, and that of one cut off has none.
+    #[test]
+    fn the_figures_are_known_without_a_pass() {
+        let lines = feeder(Program::Labelled, CHURN_SESSIONS);
+        let good = check_labelled(&boot(&text(&lines)), &rules()).unwrap().boot;
+        let failed = planted(&lines, "[GATE] ends", "twice=0", "twice=1");
+        assert!(labelled(&failed).is_err());
+        assert_eq!(known_figures(&boot(&failed)), Some(good));
+        assert_eq!(known_figures(&boot(&text(&lines[..9]))), None);
     }
 
     /// No bound, no pass; and the bound cannot be one that says nothing.
@@ -1611,7 +1771,7 @@ mod tests {
             ),
             ("at=start", "names=18048", "names=18047", "18048 names"),
             ("listing at=m1", "names=18050", "names=18049", "18050 names"),
-            ("listing at=m2", "names=18050", "names=18051", "18050 names"),
+            ("at=after-m2", "names=18050", "names=18051", "18050 names"),
             ("at=after-churn", "names=18051", "names=0", "18051 names"),
             ("at=last", "names=18052", "names=18053", "18052 names"),
             (
@@ -1634,9 +1794,16 @@ mod tests {
             ),
             (
                 "at=m2 before=request number=7",
-                "waiting=830",
-                "waiting=351",
-                "fewer than 352",
+                "waiting=959",
+                "waiting=926",
+                "fewer than 927 records",
+            ),
+            // One retirement step.
+            (
+                "at=m2 before=request number=2",
+                "waiting=959",
+                "waiting=895",
+                "fewer than 992 places",
             ),
             (
                 "progress sessions=2048",
@@ -1685,10 +1852,7 @@ mod tests {
         for (verdict, lines) in runs().into_iter().take(2) {
             assert_each(verdict, &lines, faults);
             let floor = "at=m2 before=request number=7";
-            assert_eq!(
-                verdict(&planted(&lines, floor, "waiting=830", "waiting=352")),
-                Ok(())
-            );
+            assert_eq!(planted_moment(verdict, &lines, floor, 927), Ok(()));
         }
         // The other build, and what only it can print.
         let shipped_lines = feeder(Program::Shipped, CHURN_SESSIONS);
@@ -1707,6 +1871,12 @@ mod tests {
                     "cache=unread",
                     "cache=4194304",
                     "as this build must",
+                ),
+                (
+                    "at=m2 before=request number=2",
+                    "table-writers=unread",
+                    "table-writers=1024",
+                    "own tables",
                 ),
             ],
         );
@@ -1822,9 +1992,40 @@ mod tests {
                 ),
                 (
                     "before=group number=3",
-                    "waiting=830",
-                    "waiting=351",
-                    "fewer than 352",
+                    "waiting=959",
+                    "waiting=895",
+                    "fewer than 927",
+                ),
+                // The service's own tables say something else than the feeder's count.
+                (
+                    "before=group number=3",
+                    "table-writers=1024",
+                    "table-writers=960",
+                    "own tables",
+                ),
+                (
+                    "at=m2 before=request number=1",
+                    "table-readers=1024",
+                    "table-readers=1023",
+                    "own tables",
+                ),
+                (
+                    "at=m2 before=request number=1",
+                    "retiring=959",
+                    "retiring=958",
+                    "own tables",
+                ),
+                (
+                    "at=m2 before=request number=1",
+                    "queued=0",
+                    "queued=1",
+                    "own tables",
+                ),
+                (
+                    "at=m1 before=request number=1",
+                    "queued=0",
+                    "queued=unread",
+                    "own tables",
                 ),
                 (
                     "[GATE] groups",
@@ -2101,6 +2302,8 @@ mod tests {
             "\"heap peak={first}\"",
             "\"heap high-water={first}\"",
             "\"page cache held={first}\"",
+            "[STOR] service reports come too fast",
+            "\"[STOR] service reports dropped: {dropped}\\n\"",
         ] {
             assert!(reports.contains(text), "{text}");
         }

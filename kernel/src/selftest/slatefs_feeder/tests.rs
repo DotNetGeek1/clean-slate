@@ -23,8 +23,18 @@ enum Wrong {
     Nothing,
     /// The first name of each page is left out once a session has ended.
     LosesNames,
+    /// Once a session has ended, one name is another one that sorts the same.
+    ChangesAName,
+    /// The same with one object ID.
+    ChangesAnId,
     /// One byte of a file reads back changed.
     FlipsAByte,
+    /// The pages of a write that is not at a file's start are stored in another order.
+    TurnsPages,
+    /// A lookup's record has another file's name.
+    AnswersAnotherName,
+    /// A rename's record has the old name.
+    AnswersTheOldName,
     /// It admits one writer too many.
     AdmitsTooMany,
     /// It answers with another request's sequence.
@@ -36,14 +46,16 @@ enum Wrong {
 struct Fake {
     wrong: Wrong,
     names: BTreeMap<Vec<u8>, u64>,
-    /// Length, and the bytes of the last write at 0.
-    files: BTreeMap<u64, (u64, Vec<u8>)>,
+    /// Length, and the last write at each offset.
+    files: BTreeMap<u64, (u64, BTreeMap<u64, Vec<u8>>)>,
     next: u64,
     writers: BTreeSet<u64>,
     readers: BTreeSet<u64>,
     temporaries: BTreeMap<u64, u64>,
     sequences: BTreeMap<u64, u64>,
     ended: BTreeSet<u64>,
+    /// The ended writers whose end is not acknowledged: they keep their places.
+    retiring: BTreeSet<u64>,
     /// Coordinator groups still to run.
     groups: u64,
     leaked: u64,
@@ -61,6 +73,7 @@ impl Fake {
             temporaries: BTreeMap::new(),
             sequences: BTreeMap::new(),
             ended: BTreeSet::new(),
+            retiring: BTreeSet::new(),
             groups: 3,
             leaked: 0,
         };
@@ -76,7 +89,7 @@ impl Fake {
     fn make(&mut self) -> u64 {
         let id = FOLDER_ID_BASE + self.next;
         self.next += 1;
-        self.files.insert(id, (0, Vec::new()));
+        self.files.insert(id, (0, BTreeMap::new()));
         id
     }
 
@@ -149,17 +162,31 @@ impl Fake {
             V2Op::Commit => Vec::new(),
             V2Op::List => {
                 let after = (Bound::Excluded(input.to_vec()), Bound::Unbounded);
-                let lost = self.wrong == Wrong::LosesNames && !self.ended.is_empty();
-                self.names
+                let wrong = |wrong| self.wrong == wrong && !self.ended.is_empty();
+                let mut page: Vec<_> = self
+                    .names
                     .range(after)
                     .take(header.arg as usize)
-                    .skip(usize::from(lost))
-                    .flat_map(|(name, id)| self.record(*id, name))
-                    .collect()
+                    .skip(usize::from(wrong(Wrong::LosesNames)))
+                    .map(|(name, id)| (name.clone(), *id))
+                    .collect();
+                if let Some((name, id)) = page.first_mut() {
+                    if wrong(Wrong::ChangesAName) {
+                        name.push(b'+');
+                    }
+                    if wrong(Wrong::ChangesAnId) {
+                        *id += 1;
+                    }
+                }
+                let records = page.iter().map(|(name, id)| self.record(*id, name));
+                records.flatten().collect()
+            }
+            V2Op::Lookup if self.wrong == Wrong::AnswersAnotherName => {
+                self.record(self.names[input], b"another")
             }
             V2Op::Lookup => self.record(self.names[input], input),
             V2Op::ReadAt => {
-                let mut bytes = self.files[&header.object_id].1.clone();
+                let mut bytes = self.files[&header.object_id].1[&header.arg].clone();
                 bytes[0] ^= u8::from(self.wrong == Wrong::FlipsAByte);
                 bytes
             }
@@ -171,20 +198,25 @@ impl Fake {
             V2Op::WriteAt => {
                 let file = self.files.get_mut(&header.object_id).unwrap();
                 file.0 = file.0.max(header.arg + input.len() as u64);
-                if header.arg == 0 {
-                    file.1 = input.to_vec();
+                let mut bytes = input.to_vec();
+                if self.wrong == Wrong::TurnsPages && header.arg != 0 {
+                    bytes.rotate_left(4096);
                 }
+                file.1.insert(header.arg, bytes);
                 Vec::new()
             }
             V2Op::Truncate => {
-                self.files.get_mut(&header.object_id).unwrap().0 = header.arg;
+                let file = self.files.get_mut(&header.object_id).unwrap();
+                file.0 = header.arg;
+                file.1.retain(|offset, _| *offset < header.arg);
                 Vec::new()
             }
             V2Op::Rename => {
                 let (from, to) = decode_v2_rename(input).unwrap();
                 let id = self.names.remove(from).unwrap();
                 assert_eq!(self.names.insert(to.to_vec(), id), None);
-                self.record(id, to)
+                let old = self.wrong == Wrong::AnswersTheOldName;
+                self.record(id, if old { from } else { to })
             }
             V2Op::Remove => {
                 let id = self.names.remove(input).unwrap();
@@ -211,7 +243,8 @@ impl Fake {
 
     fn command(&mut self, frame: &ObjectServiceRequest) -> Vec<u8> {
         let mut figures = MemoryGateFigures {
-            writers: self.writers.len() as u64,
+            writers: (self.writers.len() + self.retiring.len()) as u64,
+            retiring_sessions: self.retiring.len() as u64,
             readers: self.readers.len() as u64,
             cached: FULL,
             high_requested: 9,
@@ -266,8 +299,9 @@ fn run(labelled: bool, sessions: u64, wrong: Wrong) -> Result<Vec<GateLine>, Fau
                 feeder.answered(OBJECT_STATUS_OK, answer.len())?;
             }
             Work::End(session) => {
-                let bound = fake.writers.remove(&session) | fake.readers.remove(&session);
-                assert!(bound && fake.ended.insert(session));
+                let writer = fake.writers.remove(&session) && fake.retiring.insert(session);
+                assert!(writer || fake.readers.remove(&session));
+                assert!(fake.ended.insert(session));
                 feeder.ended(session);
             }
             Work::Quiet => {
@@ -277,6 +311,7 @@ fn run(labelled: bool, sessions: u64, wrong: Wrong) -> Result<Vec<GateLine>, Fau
                         feeder.acknowledged(*session)?;
                     }
                 }
+                fake.retiring.clear();
                 let Stage::Settle(after) = feeder.stage else {
                     panic!("quiet at {:?}", feeder.stage);
                 };
@@ -307,7 +342,7 @@ fn the_shipped_run_makes_its_script() {
     let expected = [
         ListedAt::Start,
         ListedAt::M1,
-        ListedAt::M2,
+        ListedAt::AfterM2,
         ListedAt::AfterChurn,
         ListedAt::Last,
     ];
@@ -333,6 +368,7 @@ fn the_shipped_run_makes_its_script() {
         assert_eq!((moment.at, moment.writers, moment.waiting), expected);
         assert_eq!(moment.number, n % MEASURED_REQUESTS + 1);
         assert_eq!((moment.readers, moment.cache), (GATE_READERS, None));
+        assert_eq!((moment.table_writers, moment.retiring), (None, None));
     }
     let done = Operations::of_churn(BASELINE_SESSIONS);
     assert_eq!(all::<Operations>(&lines), [done]);
@@ -348,6 +384,14 @@ fn the_labelled_run_measures_groups_reads_and_plants_a_leak() {
     assert_eq!(all::<Call>(&lines).len() as u64, 2 * MEASURED_REQUESTS);
     let moments: Vec<MomentState> = all(&lines);
     assert!(moments.iter().all(|moment| moment.cache == Some(FULL)));
+    for moment in &moments {
+        // The table is as full at M2, of other sessions.
+        assert_eq!(moment.writers + moment.waiting, GATE_WRITERS);
+        assert_eq!(moment.table_writers, Some(GATE_WRITERS));
+        assert_eq!(moment.table_readers, Some(GATE_READERS));
+        assert_eq!(moment.retiring, Some(moment.waiting));
+        assert_eq!(moment.queued, Some(0));
+    }
     let before_group = |moment: &&MomentState| moment.before == Measured::Group;
     assert_eq!(moments.iter().filter(before_group).count(), 3);
     let groups: Vec<Groups> = all(&lines);
@@ -374,7 +418,17 @@ fn the_labelled_run_measures_groups_reads_and_plants_a_leak() {
 fn a_wrong_answer_ends_the_run() {
     let fault = |wrong| run(false, BASELINE_SESSIONS, wrong).unwrap_err();
     assert!(matches!(fault(Wrong::LosesNames), Fault::Names(_)));
-    assert_eq!(fault(Wrong::FlipsAByte), Fault::Output);
+    for wrong in [Wrong::ChangesAName, Wrong::ChangesAnId] {
+        assert_eq!(fault(wrong), Fault::Changed, "{wrong:?}");
+    }
+    for wrong in [
+        Wrong::FlipsAByte,
+        Wrong::TurnsPages,
+        Wrong::AnswersAnotherName,
+        Wrong::AnswersTheOldName,
+    ] {
+        assert_eq!(fault(wrong), Fault::Output, "{wrong:?}");
+    }
     assert_eq!(fault(Wrong::Sequence), Fault::Completion);
     let admitted = Fault::Status {
         got: V2Status::Ok,
@@ -416,4 +470,31 @@ fn the_lane_is_left_alone_without_a_script() {
     read_script();
     assert!(!has_script() && ends().is_none());
     assert!(!session_end_done(1));
+}
+
+/// The largest writes of a moment have three places that do not overlap, and the file the next
+/// moment cuts has two extents: so every one can be read back once the moment is over.
+#[test]
+fn the_largest_writes_are_all_there_when_their_moment_ends() {
+    let mut feeder = Box::new(Feeder::new());
+    let file = |id| Object { id, epoch: 1 };
+    feeder.largest = [file(1), file(2)];
+    let mut numbers = BTreeSet::new();
+    for (at, cut) in [(Moment::M1, 2), (Moment::M2, 1)] {
+        assert_eq!(feeder.largest_request(at, 0).object_id, cut);
+        let writes: Vec<_> = (0..LARGEST_WRITES)
+            .map(|write| feeder.largest_write(at, write))
+            .collect();
+        let places: BTreeSet<_> = writes
+            .iter()
+            .map(|(file, offset, _)| (file.id, *offset))
+            .collect();
+        let kept = 3 - cut;
+        assert_eq!(
+            places,
+            BTreeSet::from([(cut, STRADDLING), (kept, STRADDLING), (kept, SPARSE)])
+        );
+        numbers.extend(writes.iter().map(|(_, _, number)| *number));
+    }
+    assert_eq!(numbers.len(), 6);
 }
