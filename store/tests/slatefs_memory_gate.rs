@@ -11,8 +11,14 @@ use std::rc::Rc;
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::directory::STORAGE_PROBE_FOLDER_ID;
-use clean_slate_native_abi::object::{OBJECT_STATUS_OK, OBJECT_STATUS_STORE_ERROR};
-use clean_slate_native_abi::storage_session::OBJECT_SERVICE_NEXT_TIMED_OUT;
+use clean_slate_native_abi::object::{
+    OBJECT_STATUS_OK, OBJECT_STATUS_STORE_ERROR, SYSCALL_NR_CAP_OBJECT,
+};
+use clean_slate_native_abi::storage_report::{StorageReportCode, OBJECT_SUBOP_SERVICE_REPORT};
+use clean_slate_native_abi::storage_session::{
+    SessionEnd, OBJECT_SERVICE_NEXT_GOT_SESSION_END, OBJECT_SERVICE_NEXT_TIMED_OUT,
+    OBJECT_SUBOP_REPORT_BOOT_EPOCH,
+};
 use clean_slate_native_abi::storage_v2::{
     V2Attestation, V2Completion, V2Header, V2Op, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2,
     V2_ATTESTATION_BYTES, V2_COMPLETION_BYTES, V2_HEADER_BYTES, V2_MAX_SLICE_BYTES,
@@ -20,12 +26,12 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_service_fixtures::memory_gate::{
     MemoryGateCommand, MemoryGateFigures, MEMORY_GATE_GROUP_SESSIONS, MEMORY_GATE_OP,
 };
-use clean_slate_service_fixtures::ObjectServiceRequest;
+use clean_slate_service_fixtures::{encode_session_end, ObjectServiceRequest};
 use clean_slate_store::heap::FreeListHeap;
-use clean_slate_store::slatefs::MAX_SESSIONS;
+use clean_slate_store::slatefs::{CoordinatorFaults, MAX_SESSIONS};
 use clean_slate_store::slatefs_group_driver::{HeapAccess, GROUP};
 use clean_slate_store::slatefs_loop::{ServiceKernel, ServiceLoop};
-use clean_slate_store::slatefs_memory_gate::GateLoop;
+use clean_slate_store::slatefs_memory_gate::{self, GateLoop};
 use clean_slate_store::slatefs_probe_disk::{
     format_probe_disk, load_probe_disk, ProbeLoad, GROUP_FILES_MIN,
 };
@@ -118,26 +124,39 @@ impl BlockDevice for Ram {
 #[derive(Default)]
 struct Kernel {
     requests: VecDeque<ObjectServiceRequest>,
+    /// Session ends, handed out before any request.
+    ends: VecDeque<SessionEnd>,
+    /// Whether init has asked the service to stop, once nothing is queued.
+    stop: bool,
+    /// The object calls that are not for work: reports and acknowledgements.
+    calls: Vec<[u64; 6]>,
     /// Number, status and output of each completion.
     done: Vec<(u64, u64, Vec<u8>)>,
     now_ns: u64,
 }
 
 impl ServiceKernel for Kernel {
-    fn call(&mut self, nr: u64, _: [u64; 6]) -> u64 {
+    fn call(&mut self, nr: u64, args: [u64; 6]) -> u64 {
         if nr == SYSCALL_NR_CLOCK {
-            self.now_ns
-        } else {
-            0
+            return self.now_ns;
         }
+        if nr == SYSCALL_NR_CAP_OBJECT {
+            in_service(false, || self.calls.push(args));
+        }
+        0
     }
 
     fn service_next(&mut self, _: u64, r9: u64, frame: &mut [u8], _: &mut [u8]) -> u64 {
+        if let Some(end) = in_service(false, || self.ends.pop_front()) {
+            frame.copy_from_slice(&encode_session_end(end));
+            return OBJECT_SERVICE_NEXT_GOT_SESSION_END;
+        }
         in_service(false, || match self.requests.pop_front() {
             Some(request) => {
                 frame.copy_from_slice(&request.encode());
                 1
             }
+            None if self.stop => 0,
             None if r9 >> 8 == 0 => QUIET,
             None => {
                 self.now_ns = self.now_ns.max((r9 >> 8) * 1_000);
@@ -169,10 +188,31 @@ fn command(command: u64) -> ObjectServiceRequest {
 
 /// Session `session` makes a temporary, with sequence 1.
 fn create(session: u64) -> ObjectServiceRequest {
+    v2(
+        session,
+        V2Header {
+            sequence: 1,
+            ..V2Header::new(V2Op::CreateTemporary)
+        },
+    )
+}
+
+/// Session `session` reads the start of the folder, which binds it as a reader.
+fn list(session: u64) -> ObjectServiceRequest {
+    v2(
+        session,
+        V2Header {
+            arg: 1,
+            ..V2Header::new(V2Op::List)
+        },
+    )
+}
+
+/// Session `session`'s request on the probe's folder.
+fn v2(session: u64, header: V2Header) -> ObjectServiceRequest {
     let header = V2Header {
-        sequence: 1,
         object_id: STORAGE_PROBE_FOLDER_ID,
-        ..V2Header::new(V2Op::CreateTemporary)
+        ..header
     };
     let attestation = V2Attestation {
         holder: session,
@@ -200,6 +240,15 @@ fn ask(
     let (number, status, output) = kernel.done.pop().unwrap();
     assert_eq!(number, request.request_id);
     (status, output)
+}
+
+/// Hands the end of `session` to the service.
+fn end(service: &mut GateLoop<Ram>, kernel: &mut Kernel, session: u64) {
+    kernel.ends.push_back(SessionEnd {
+        holder: session,
+        session,
+    });
+    assert_eq!(in_service(true, || service.pass(kernel)), Ok(true));
 }
 
 fn figures(
@@ -245,8 +294,11 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
     drop(shipped);
     assert_eq!(kernel.with(|heap| heap.stats().live_bytes), 0);
 
-    let mut service = in_service(true, || GateLoop::start(ram, None, ROLE, &mut kernel)).unwrap();
-    let service = &mut service;
+    let mut gate = in_service(true, || {
+        GateLoop::start(ram.clone(), None, ROLE, &mut kernel)
+    })
+    .unwrap();
+    let service = &mut gate;
     let kernel = &mut kernel;
     // Requests, so that an idle step is due and housekeeping has work throughout.
     let sessions: [u64; GROUP] = std::array::from_fn(|n| 100 + n as u64);
@@ -325,4 +377,58 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
     let (_, output) = ask(service, kernel, create(500));
     let completion = V2Completion::decode(&output[..V2_COMPLETION_BYTES]).unwrap();
     assert_eq!(completion.status, V2Status::Ok);
+
+    // Four figures that all differ, so that none can stand in for another. No idle step runs
+    // meanwhile, so what waits stays: three ended sessions' records, then two ends refused for
+    // space.
+    let (_, output) = ask(service, kernel, list(600));
+    let completion = V2Completion::decode(&output[..V2_COMPLETION_BYTES]).unwrap();
+    assert_eq!(completion.status, V2Status::Ok);
+    for session in &sessions[..3] {
+        end(service, kernel, *session);
+    }
+    let coordinator = service.service_mut().coordinator_mut().unwrap();
+    coordinator.inject_faults(CoordinatorFaults {
+        abandonment_always_refused_for_space: true,
+        ..CoordinatorFaults::default()
+    });
+    for session in &sessions[3..5] {
+        end(service, kernel, *session);
+    }
+    let ended = figures(service, kernel, command(MemoryGateCommand::Measure as u64));
+    assert_eq!((ended.retiring_sessions, ended.queued_ends), (3, 2));
+    // The groups' sessions and session 500: an ended writer stays bound until its record is gone.
+    assert_eq!((ended.writers, ended.readers), (GROUP as u64 + 1, 1));
+
+    // `run` as the program calls it, after a restart in the same boot.
+    let epoch = service.service_mut().boot_epoch();
+    drop(gate);
+    kernel.calls.clear();
+    kernel.stop = true;
+    let ran = in_service(true, || {
+        slatefs_memory_gate::run(ram, Some(epoch), ROLE, kernel)
+    });
+    assert_eq!(ran, Ok(()));
+    // It resumed the boot it was handed and reports no new one.
+    assert!(kernel
+        .calls
+        .iter()
+        .all(|call| call[0] != OBJECT_SUBOP_REPORT_BOOT_EPOCH));
+    let report = |code: StorageReportCode, first, second| {
+        [
+            OBJECT_SUBOP_SERVICE_REPORT,
+            ROLE,
+            code.as_u64(),
+            first,
+            second,
+            0,
+        ]
+    };
+    assert!(kernel
+        .calls
+        .contains(&report(StorageReportCode::Serving, epoch, 1)));
+    // The page cache's bytes are the last thing it says.
+    let last = *kernel.calls.last().unwrap();
+    assert_eq!(last, report(StorageReportCode::PageCacheHeld, last[3], 0));
+    assert!(last[3] > 0);
 }
