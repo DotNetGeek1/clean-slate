@@ -237,6 +237,44 @@ fn rotate_ties_and_probe_only_live_unasked_bindings() {
 }
 
 #[test]
+fn uncapped_splits_follow_linear_yield_and_rotate_half_page_ties() {
+    // For two recipients largest remainder is nearest-integer rounding.
+    // Use that independent oracle through second_round so a nonlinear change
+    // to either the verified weight or its allocation fails this sweep.
+    for a in 1..=16 {
+        for b in 1..=16 {
+            let bindings = [returned(a, 128), returned(b, 128)];
+            for deficit in 1..=64 {
+                let numerator = deficit * a;
+                let total = a + b;
+                let twice_remainder = 2 * (numerator % total);
+                for rotation in 0..2 {
+                    let round_up =
+                        twice_remainder > total || (twice_remainder == total && rotation == 0);
+                    let expected = numerator / total + Pages::from(round_up);
+                    assert_eq!(
+                        second_round(deficit, &[16, 16], &bindings, rotation),
+                        [expected, deficit - expected],
+                        "yields {a}/{b}, deficit {deficit}, rotation {rotation}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn saturation_redistributes_in_the_remaining_yield_ratio() {
+    let mut bindings = [returned(1, 100), returned(2, 100), returned(3, 100)];
+    assert_eq!(second_round(60, &[10; 3], &bindings, 0), [10, 20, 30]);
+    // Give the first binding its last four pages. The other two should
+    // divide the remaining 50 pages in the original 2:3 ratio.
+    bindings[0] = returned(1, 4);
+    assert_eq!(second_round(54, &[10; 3], &bindings, 0), [4, 20, 30]);
+    assert_eq!(second_round(55, &[10; 3], &bindings, 0), [4, 20, 31]);
+}
+
+#[test]
 fn shares_conserve_assignable_pages_and_respect_caps() {
     // Sixteen application work sets and one separate storage binding.
     for n in 1..=17 {
