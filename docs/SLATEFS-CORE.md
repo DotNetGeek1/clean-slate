@@ -1975,6 +1975,53 @@ FS3 storage service: SlateFS in the shipped storage program (#550, piece P8, PR 
 12. **Programs can wait long for a turn.** The kernel takes two requests of ordinary programs at a time and keeps no place for one it told to try again. With 23 programs asking at once, and with four that were replaced as they ended, one program got no turn in 10 s. The gate's launcher starts its programs in groups of three to stay clear of it. v1 requests share the same two slots, so today's apps can be refused too; a wait this long was only seen with the gate's v2 programs. Proven, from the code and the transcripts: a freed slot is kept for nobody, so a program that was refused can lose it every time to one that asks again at once. Only likely, not proven: the storage service was also short of processor time, because some of the waiting programs watched the clock instead of sleeping.
 13. **Not covered here.** Other programs' progress during a large write, clean-up on a full disk, and many programs ending during a write: the cases Q3, Q6 and Q7 (P9). The known limit in item 8 of the PR A entry: a service that restarted, served, and only then found its volume damaged keeps its session ends until a reboot. No shipped client uses v2, and no app has run on a SlateFS disk.
 
+FS3 storage service: progress and session ends under load, and on a full disk (#550, piece P9), 2027-01-01, built in `kernel/src/selftest/slatefs_load.rs`, `storage-probe/src/slatefs.rs`, `service-fixtures/src/slatefs_lane.rs` and `xtask/src/slatefs_service_lane.rs`. Test code only: nothing in the engine, the service, the kernel's limits or the shipped storage image (still 123 pages) changed.
+
+1. **What was added.** The cases Q3, Q7 and Q6, in two new boots of `cargo xtask test-slatefs-service`, which has 15 now. A script in the test kernel starts real programs beside one another, counts what the service does by its own calls, and prints the figures. The host judges them.
+2. **Q3, progress beside a large write.** One program writes 8 MiB in 128 requests. Meanwhile a second creates and reads small files, and a third only computes. At least 32 creates and reads are answered `Ok` during the write, none of the second program's requests is overtaken twice, and the third gets on in each quarter of the write.
+3. **Q7, many ends during a large write.** 60 programs, each with four temporaries, end in four rounds of 15, while two others write. Each end must be acknowledged within 64 completions: the bound of item 5 of "ADOPTED: housekeeping frees before it fences more, and takes turns (#747, #742)", with no older record and an end taken on delivery. It must also see at least six flushes that no client request made. That is two commits, the temporaries given up and the record removed, so an acknowledgement before the work is done is caught. Ends released together can count each other's commits; the rule takes the fewest of all 60, and the last end of a round has only its own. The second writer must have a write answered in each round.
+4. **Q6, ends on a full disk,** which is below the session-end reserve at the start. In both waves four programs with temporaries end and no request is made.
+   - **Wave 1 has no fault** and covers the full disk. The ends are finished without a wait for the timer: a healthy full disk does not need it.
+   - **Wave 2 covers the timer after read errors.** Every block read fails from right after the first end's own commit, until housekeeping was suspended, the other three ends came, and three timer periods passed. While reads fail nothing is written and nothing acknowledged. Then reads work again, and the timer alone gets all four finished.
+   - Reads are failed, and not writes, because a failed write followed by failed reads can end in a volume that is not mounted again. A step that cannot read fails before it writes. A failing step makes about 12 reads, and the first page that fails is the one of the deferred list. The host proof is `ends_held_back_by_failing_reads_are_finished_by_the_timer` (`store/tests/slatefs_service_loop.rs`).
+5. **Measured** (Windows development host, release test kernel; six runs, five of them in a row, and one with all 32 logical processors kept busy; every run passed; CI's times are not in it yet):
+
+| | Six runs | Processors busy | Rule |
+|---|---|---|---|
+| Q3: 8 MiB written in | 12.3 to 15.4 s | 20.5 s | none |
+| Q3: creates and reads during it | 42 or 43, and 42 | 43 and 42 | 32 together |
+| Q3: most overtaking of one request | 0 or 1 | 1 | at most 1 |
+| Q3: units of computing in a quarter, fewest | 1,166 | 798 | 1 |
+| Q7: longest wait for an acknowledgement, in completions | 27 or 28 | 27 | at most 64 |
+| Q7: fewest flushes of its own | 6 | 6 | at least 6 |
+| Q7: ends finished with no idle step in between (`under-load`) | 60 of 60 | 60 of 60 | none |
+| Q7: writes of the stream, and of the second writer during ends | 520 and 35 | 520 and 35 | 128 and 4 |
+| Q7: most sessions at once | 17 | 17 | at least 17 |
+| Q6: wave 1 | 0.14 to 0.16 s | 0.31 s | 30 s |
+| Q6: wave 2 | 3.1 to 3.2 s | 3.2 s | 30 s |
+| Q6: failed reads in wave 2 | 82 to 90 | 82 | at least 6 |
+| Boot of Q3 and Q7 | 44.0 to 47.6 s | 87.1 s | 180 s |
+| Boot of Q6 | 8.0 to 9.2 s | 13.1 s | 180 s |
+| The whole lane | 210 to 232 s | 457 s | none |
+
+   The deepest stack was 26,896 bytes in the boot of Q3 and Q7 and 26,696 in Q6's. The lane's deepest is still Q10's 28,184, of the 48 KiB allowed. No submit was refused in the boot of Q3 and Q7, and no program in either boot had to try again.
+6. **Negative controls** (run on the same host and not committed; each broke one thing on purpose):
+
+| Broken | Result |
+|---|---|
+| The loop no longer calls `timer_tick` | Wave 1 passes. In wave 2 reads work again, and the service goes on with a step each second, 29 waits in 30 s, but acknowledges none of the 4 ends: Q6 fails as stalled. Q3 and Q7 pass |
+| An end is acknowledged on delivery | Q7 fails: 0 flushes. Acknowledged after the commit that gives up the temporaries, before the record is removed: 3, which fails too. That one also fails Q8c, which the lane runs first |
+| No end is acknowledged | Q7 fails: an end waited 128 completions |
+| The loop no longer calls `after_completion` | Q7 fails the same way, with none of the first 15 ends acknowledged |
+| The kernel hands out the newest request first | Q3 and Q7 **pass**. With two programs the order does not show; the rule on overtaking confirms the figure and is no test of the order |
+
+7. **What this shows of #729.** The scheduled step after every 16th completion (`after_completion`) does the clean-up in a real guest: all 60 ends were finished by it alone, in each of the seven runs, and none is without it. The timer's tick is shown for a service without requests, after read errors. The tick under load is **not** shown by Q7.
+8. **Not shown.**
+   - The progress of three or more storage programs, or the order among them. At most two make requests at once, for the two places ordinary programs have, so #808 cannot hold these cases up, and they say nothing about it.
+   - A full table of 48 sessions in a guest: the host test `a_service_that_never_acknowledges_refuses_new_sessions_only` has that.
+   - A healthy full disk that needs the timer: there is none.
+   - The tick under load, and clean-up under a queue that is guaranteed never to be empty: the host tests `the_timer_ticks_under_load_too` and `a_flood_of_refused_frames_does_not_hold_clean_up_back`, both in `store/tests/slatefs_service_loop.rs`.
+
 ## References
 
 - [Original vision](SLATEFS.md) and [review baseline #528](https://github.com/DotNetGeek1/clean-slate/pull/528).
