@@ -213,6 +213,9 @@ clean-slate-graphics = { path = "../graphics", features = ["fake"] }
 # #509: host tests run a folder handle's requests through the storage service's checks.
 clean-slate-block = { path = "../block", features = ["alloc"] }
 clean-slate-store = { path = "../store" }
+# #826: host tests run the native shell's commands through the object queue.
+clean-slate-nsh = { path = "../nsh" }
+clean-slate-runtime = { path = "../runtime" }
 # #446: host tests write packages and reseal them after a fault is injected.
 clean-slate-package = { path = "../package", features = ["alloc"] }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

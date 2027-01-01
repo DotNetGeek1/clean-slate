@@ -530,6 +530,11 @@ pub const OBJECT_POLL_NO_DEADLINE: u64 = 0;
 pub const OBJECT_STATUS_PENDING: u64 = u64::MAX - 200;
 pub const OBJECT_STATUS_OK: u64 = 0;
 pub const OBJECT_STATUS_NOT_FOUND: u64 = 1;
+/// The store could not do it. For an [`OBJECT_OP_RENAME`], [`OBJECT_OP_REMOVE`],
+/// [`OBJECT_OP_DELETE`], [`OBJECT_OP_CREATE_FILE`] or [`OBJECT_OP_CREATE_FOLDER`] the outcome
+/// is not known (`EIO` from [`OBJECT_SUBOP_SUBMIT_AT`]'s poll): it may have been done, when its
+/// commit failed or when the storage service ended while it had the request, which is never
+/// carried out a second time (#826). Look the names up before repeating it.
 pub const OBJECT_STATUS_STORE_ERROR: u64 = 2;
 pub const OBJECT_STATUS_TOO_LARGE: u64 = 3;
 /// The request's capability is bound to an object epoch, and the object it names is gone
