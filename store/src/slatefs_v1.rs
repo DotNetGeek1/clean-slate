@@ -12,10 +12,10 @@
 //! wrong one. So the object is found by its ID, and its own epoch is used within the same read.
 //!
 //! **Listing.** v1 asks for the entries from number N on, and the engine lists after a name. So the
-//! folder is walked from its start to entry N, but for the one place kept ([`ListPlace`]), where a
-//! page that follows the last one goes on. A walk holds the service until it is done. The order is
-//! by name. A name longer than [`FOLDER_NAME_MAX`] does not fit a v1 record and fails the request
-//! that meets it: it is neither cut nor left out.
+//! folder is walked from its start to entry N, but for the places kept of the last listings
+//! ([`ListPlaces`]), where a page that follows another goes on. A walk holds the service until it is
+//! done (#818 is to split it). The order is by name. A name longer than [`FOLDER_NAME_MAX`] does
+//! not fit a v1 record and fails the request that meets it: it is neither cut nor left out.
 
 use clean_slate_block::BlockDevice;
 use clean_slate_native_abi::directory::{
@@ -38,8 +38,17 @@ use crate::slatefs::{
 };
 use crate::slatefs_service::{kind_of, status_of, CapabilityScopes, SlateService};
 
+/// The places kept: one for each slot of the kernel's queue, where a client has one request at a
+/// time. A client holds no slot between two pages, so more listings than this can be under way;
+/// then one that lost its place walks again.
+const LIST_PLACES: usize = 4;
+
+/// The places of the last listings, the one used last first. They hold nothing of who listed.
+pub(crate) type ListPlaces = [Option<ListPlace>; LIST_PLACES];
+
 /// How far a listing has come: the entries of one folder, at one revision of it, that are before
 /// `next`, and the last of them.
+#[derive(Clone, Copy)]
 pub(crate) struct ListPlace {
     dataset: u64,
     folder: u64,
@@ -114,9 +123,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     /// Serves one v1 request: its status, and the bytes of output written to the start of `out`.
     /// Damage it meets closes the volume and is told as for a v2 request.
     pub fn serve_v1(&mut self, request: &ObjectServiceRequest, out: &mut [u8]) -> (u64, usize) {
-        let mut place = self.list_place.take();
-        let answer = self.answer_v1(request, &mut place, out);
-        self.list_place = place;
+        let mut places = core::mem::take(&mut self.list_places);
+        let answer = self.answer_v1(request, &mut places, out);
+        self.list_places = places;
         self.check_health();
         match answer {
             Ok(len) => (OBJECT_STATUS_OK, len),
@@ -127,7 +136,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
     fn answer_v1(
         &mut self,
         request: &ObjectServiceRequest,
-        place: &mut Option<ListPlace>,
+        places: &mut ListPlaces,
         out: &mut [u8],
     ) -> Result<usize, u64> {
         let op = request.op;
@@ -191,7 +200,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
                     }
                     OBJECT_OP_LIST => {
                         step = Step::List;
-                        list(reader, &scope, &object, request.offset, place, out)
+                        list(reader, &scope, &object, request.offset, places, out)
                     }
                     _ => {
                         step = Step::ReadAt;
@@ -227,19 +236,28 @@ fn put(record: &FolderRecord, at: usize, out: &mut [u8]) -> Result<usize, u64> {
     Ok(end)
 }
 
-/// The records of `folder`'s entries from number `start` on, at most [`FOLDER_LIST_RECORDS`].
+/// The records of `folder`'s entries from number `start` on, at most [`FOLDER_LIST_RECORDS`]. It
+/// goes on from the nearest place kept. Its own place then takes that one's if it followed it, and
+/// else, as another listing's that only leads there is left alone, the one unused longest.
 fn list(
     reader: &mut ObjectReader<'_>,
     scope: &Scope,
     folder: &ObjectInfo,
     start: u64,
-    place: &mut Option<ListPlace>,
+    places: &mut ListPlaces,
     out: &mut [u8],
 ) -> Result<Result<usize, u64>, ObjectError> {
-    let mut at = place
-        .take()
-        .filter(|kept| kept.leads_to(folder, start))
-        .unwrap_or_else(|| ListPlace::start(folder));
+    let (mut at, mut given_up) = (ListPlace::start(folder), LIST_PLACES - 1);
+    for (index, kept) in places.iter().enumerate() {
+        if let Some(kept) = kept.filter(|kept| kept.leads_to(folder, start)) {
+            if kept.next >= at.next {
+                at = kept;
+            }
+            if kept.next == start {
+                given_up = index;
+            }
+        }
+    }
     loop {
         let before = start - at.next;
         let most = match before {
@@ -264,7 +282,8 @@ fn list(
         }
         at.next += entries.len() as u64;
         if before == 0 || entries.len() < most {
-            *place = Some(at);
+            places[..=given_up].rotate_right(1);
+            places[0] = Some(at);
             return Ok(Ok(listed));
         }
     }

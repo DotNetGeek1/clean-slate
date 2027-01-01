@@ -671,6 +671,124 @@ fn a_listing_gives_every_entry_once_in_name_order_however_many_there_are() {
     }
 }
 
+/// The tree nodes read so far, from the cache or the disk.
+fn nodes_read(service: &Service) -> u64 {
+    let stats = service.coordinator().unwrap().volume().cache_stats();
+    stats.hits + stats.misses
+}
+
+/// `count` files in home and `in_folders` in each of `folders` folders of it.
+fn large_folders(count: usize, folders: usize, in_folders: usize) -> (Dev, Dir, Vec<Dir>) {
+    let (device, home) = volume(|w| alias_root(w, HOME));
+    let fill = |dir: Dir, count: usize| {
+        for first in (0..count).step_by(200) {
+            change(&device, |w| {
+                for at in first..count.min(first + 200) {
+                    file(w, dir, &numbered(at), b"")?;
+                }
+                Ok(())
+            });
+        }
+    };
+    fill(home, count);
+    let mut made = Vec::new();
+    for at in 0..folders {
+        let name = format!("folder-{at}");
+        made.push(change(&device, |w| folder(w, home, name.as_bytes())));
+        fill(made[at], in_folders);
+    }
+    (device, home, made)
+}
+
+/// What the kept place saves: with nothing cached, a page that follows another reads only its own
+/// part of the folder, whatever else is asked in between.
+#[test]
+fn a_page_that_follows_another_reads_far_less_than_a_walk_to_it() {
+    const START: usize = 792;
+    let (device, ..) = large_folders(1_000, 0, 0);
+    let reads_of = |follows: bool| {
+        let mut service = start(&device, None);
+        if follows {
+            ask(&mut service, &list(HOME, HOME, START - PAGE)).unwrap();
+            ask(&mut service, &lookup(HOME, HOME, &numbered(3))).unwrap();
+            let refused = ask(&mut service, &frame(HOME, OBJECT_OP_READ, HOME, b""));
+            assert_eq!(refused, Err(OBJECT_STATUS_STORE_ERROR));
+            // Another that only jumps ahead from the place does not take it along.
+            ask(&mut service, &list(HOME, HOME, START + 100)).unwrap();
+            // Nor is the nearest place the one used last.
+            ask(&mut service, &list(HOME, HOME, 0)).unwrap();
+        }
+        empty_cache(&mut service, &device);
+        let before = device.reads.get();
+        let page = records(ask(&mut service, &list(HOME, HOME, START))).unwrap();
+        assert_eq!(page[0].name(), numbered(START));
+        device.reads.get() - before
+    };
+    let (walk, follows) = (reads_of(false), reads_of(true));
+    println!("MEASURED: to entry {START}: {walk} disk reads for a walk, {follows} for a page that follows");
+    assert!(follows * 3 < walk, "{follows} and {walk}");
+}
+
+/// Two programs, then four, each listing a large folder of its own, and programs that list the same
+/// one, a page each in turn: none takes another's place, so no page after the first walks.
+#[test]
+fn listings_that_take_turns_never_walk_again() {
+    const COUNT: usize = 240;
+    let (device, _, folders) = large_folders(0, 4, COUNT);
+    let [a, b, c, d] = [0, 1, 2, 3].map(|at| folders[at].id);
+    // The tree nodes one page reads.
+    let page = |service: &mut Service, folder, start| {
+        let before = nodes_read(service);
+        let page = records(ask(service, &list(HOME, folder, start))).unwrap();
+        let names: Vec<_> = page.iter().map(|entry| entry.name().to_vec()).collect();
+        let wanted: Vec<_> = (start..COUNT.min(start + PAGE)).map(numbered).collect();
+        assert_eq!(names, wanted);
+        nodes_read(service) - before
+    };
+    // With no place kept: a first page, and the shortest walk there is, over the page before.
+    let first = page(&mut start(&device, None), a, 0);
+    let walk = page(&mut start(&device, None), a, PAGE);
+    let between = (first + walk) / 2;
+    assert!(first + 10 < walk, "{first} and {walk} are not told apart");
+    for listed in [&[a][..], &[a, b], &[a, b, c, d], &[a, a], &[a, a, b, b]] {
+        let mut service = start(&device, None);
+        let mut most = 0;
+        for start in (0..=COUNT).step_by(PAGE) {
+            for folder in listed {
+                most = most.max(page(&mut service, *folder, start));
+            }
+        }
+        assert!(
+            most < between,
+            "{} listings: {most} nodes for a page; a first page reads {first}, a walk {walk}",
+            listed.len()
+        );
+    }
+}
+
+/// More listings than there are places: some walk again, and every page is right.
+#[test]
+fn a_fifth_listing_and_a_jump_ahead_still_give_the_right_pages() {
+    const COUNT: usize = 100;
+    let (device, _, folders) = large_folders(0, 5, COUNT);
+    let mut service = start(&device, None);
+    let mut page = |dir: &Dir, start: usize| {
+        let page = records(ask(&mut service, &list(HOME, dir.id, start))).unwrap();
+        let names: Vec<_> = page.iter().map(|entry| entry.name().to_vec()).collect();
+        let wanted: Vec<_> = (start..COUNT.min(start + PAGE)).map(numbered).collect();
+        assert_eq!(names, wanted, "from {start}");
+    };
+    for start in (0..=COUNT + PAGE).step_by(PAGE) {
+        let start = start.min(COUNT);
+        for dir in &folders {
+            page(dir, start);
+        }
+        // Ahead of every place, back again, and no multiple of a page.
+        page(&folders[start % 5], (start + 41).min(COUNT));
+        page(&folders[start % 5], start / 3);
+    }
+}
+
 /// A page is the folder's entries from that number on as the folder is now, as on v4: after a
 /// removal a listing misses an entry, after an insertion it repeats one, and it never ends early.
 #[test]

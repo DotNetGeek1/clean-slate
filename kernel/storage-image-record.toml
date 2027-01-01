@@ -54,7 +54,7 @@ reason = "One program has to serve both formats: v4 disks stay in use until they
 reference = "#550"
 
 [[entry]]
-pages = 124
+pages = 125
 change = "Old-protocol (v1) LOOKUP, LIST and READ_AT served on a SlateFS disk, with their access records"
-reason = "The package loader and picked files keep using v1, and today's programs do until #551 moves them, so without it nothing of today can read a SlateFS disk (owner decision, 2027-01-01: reads only). 123 pages to 124, and the memory gate's labelled build 127 to 128; the cap stays 131"
+reason = "The package loader and picked files keep using v1, and today's programs do until #551 moves them, so without it nothing of today can read a SlateFS disk (owner decision, 2027-01-01: reads only). 123 pages to 125, and the memory gate's labelled build 127 to 128; the cap stays 131"
 reference = "#550"

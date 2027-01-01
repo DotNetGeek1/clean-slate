@@ -201,7 +201,7 @@ use crate::slatefs::{
     MAX_SESSIONS, OBJECT_ID_BASE, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH,
     SELECTOR_MAGIC, TEMPORARY_NAME,
 };
-use crate::slatefs_v1::ListPlace;
+use crate::slatefs_v1::ListPlaces;
 use crate::{superblock_format_version, SLATEFS_SERVICE_MAX_TEMPORARIES, SUPERBLOCK_SLOTS};
 
 // --- Memory -------------------------------------------------------------------------------
@@ -1379,8 +1379,8 @@ pub struct SlateService<D, R> {
     cleanup_reported: bool,
     suspension_reported: bool,
     stats: ServiceStats,
-    /// Where the last v1 listing stopped (`slatefs_v1`).
-    pub(crate) list_place: Option<ListPlace>,
+    /// Where the last v1 listings stopped (`slatefs_v1`).
+    pub(crate) list_places: ListPlaces,
 }
 
 impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
@@ -1407,7 +1407,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             cleanup_reported: false,
             suspension_reported: false,
             stats: ServiceStats::default(),
-            list_place: None,
+            list_places: Default::default(),
         };
         // Every check that can refuse runs on a read-only mount first, which never writes: a
         // read-write mount may write (it restores degraded selector redundancy) before anything
@@ -2082,8 +2082,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
         };
-        // An error is the coordinator's own state, which `answer` has checked: were it one, what
-        // the ID means would not be known.
+        // An error is the coordinator's own state, which `answer` and `answer_v1` have checked:
+        // were it one, what the ID means would not be known.
         let found = self.scopes.resolve(attested, &mut |fixed| {
             coordinator
                 .resolve_alias(fixed)

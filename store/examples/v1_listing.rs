@@ -1,6 +1,7 @@
 //! Host timing of an old-protocol (v1) listing of a large folder on a SlateFS volume (#550, P10c):
 //! how long one request holds the storage service when nothing leads to the place it asks for, so
-//! that the folder is walked from its start, and what the whole listing takes a page at a time.
+//! that the folder is walked from its start, and what the whole listing takes a page at a time,
+//! alone and when two programs list the folder in turn.
 //!
 //! Not run at PR time, as `hot_paths`: run it by hand, in release, with CI's flags:
 //!
@@ -114,9 +115,16 @@ fn main() {
         let last = page(&mut service, ENTRIES - FOLDER_LIST_RECORDS, &mut out);
         let (walk, walk_reads) = (began.elapsed(), reads(&service) - before);
         assert_eq!(last, FOLDER_LIST_RECORDS);
+        let began = Instant::now();
+        for start in (0..=ENTRIES).step_by(FOLDER_LIST_RECORDS) {
+            for _ in 0..2 {
+                page(&mut service, start, &mut out);
+            }
+        }
+        let two = began.elapsed();
         println!(
             "run {run}: one walk to the last page {walk:?}, {walk_reads} disk reads; the whole \
-             listing {whole:?}, {whole_reads} disk reads"
+             listing {whole:?}, {whole_reads} disk reads; two listings in turn {two:?}"
         );
     }
 }
