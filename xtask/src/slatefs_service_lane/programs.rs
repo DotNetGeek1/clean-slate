@@ -262,7 +262,7 @@ fn type_steps(
         take(event, deadline, &mut talk.serial);
         // And what is queued behind it, as the reader may hand over a byte at a time; but not for
         // ever, if the guest never stops printing.
-        while talk.serial.len() - scanned < MAX_RECEIVE_BYTES {
+        while talk.serial.len() - scanned < MAX_RECEIVE_BYTES && Instant::now() < deadline {
             let Ok(event) = events.try_recv() else {
                 break;
             };
@@ -796,8 +796,13 @@ mod tests {
         let soon = now + Duration::from_millis(100);
         let (got, commands) = typed(&steps, &talk, None, soon, soon);
         assert_eq!((got.serial.as_str(), commands.as_str()), ("", ""));
-        let (_, commands) = typed(&steps, &talk, None, now, now);
-        assert_eq!(commands, "");
+        // The system was ready in time, but the limit is over when that is seen.
+        let deadline = now + Duration::from_millis(1);
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (got, commands) = typed(&steps, &talk, None, now, deadline);
+        assert_eq!((got.typed.len(), commands.as_str()), (0, ""));
     }
 
     /// The command is typed, and so the deadline looked at, before all that is queued was taken.
@@ -819,6 +824,44 @@ mod tests {
         let talk = type_steps(&events, &mut Vec::new(), &steps, now + BOOT_TIMEOUT);
         assert_eq!(talk.serial.len(), SYSTEM_IDLE.len() + 256 * 1024);
         assert!(talk.typed[0] < 2 * MAX_RECEIVE_BYTES, "{:?}", talk.typed);
+    }
+
+    /// Answers the first command in two reads, and the first one fills a turn.
+    struct SplitPrompt(Option<mpsc::Sender<OutputEvent>>);
+
+    impl Write for SplitPrompt {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if let Some(sender) = self.0.take() {
+                let noise = "x".repeat(MAX_RECEIVE_BYTES);
+                for text in [
+                    format!("[CON ] ls\n{noise}\n[CON ] pid=5: $"),
+                    " ".to_owned(),
+                ] {
+                    let chunk = OutputChunk {
+                        is_stderr: false,
+                        text,
+                        received_at: Instant::now(),
+                    };
+                    sender.send(OutputEvent::Chunk(chunk)).unwrap();
+                }
+            }
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_prompt_split_between_two_turns_is_seen() {
+        let (sender, events) = mpsc::channel();
+        let now = Instant::now();
+        send(&sender, SYSTEM_IDLE, now);
+        let steps = [step("ls", ""), step("nosuch", "")];
+        let mut port = SplitPrompt(Some(sender));
+        let talk = type_steps(&events, &mut port, &steps, now + BOOT_TIMEOUT);
+        assert_eq!(talk.typed.len(), 2, "the second command was not typed");
     }
 
     #[test]
