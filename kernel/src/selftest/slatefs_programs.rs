@@ -25,32 +25,24 @@ use crate::capability::object::session;
 use crate::diagnostics::log::kernel_log_fmt;
 use crate::diagnostics::qemu::fatal_kernel_error;
 use crate::limits::PROCESS_REGISTRY_CAPACITY;
-use crate::mm::user_access::copy_from_user;
 use crate::process::{current_process_id, process_registry_mut};
-use crate::sched::wait::{
-    block_current_thread_with_resume, wake_all_registered, BlockedResume, Deadline, WaitKey,
-};
 use crate::selftest::slatefs_feeder::say;
+use crate::selftest::slatefs_load::{
+    answered_status, served_request, sleep_until_woken, wake_waiting, Served,
+};
 use crate::selftest::slatefs_service::{allocator, end_boot};
 use crate::service::control::ServiceLifecycleController;
 use crate::service::service_lifecycle_controller_mut;
 use crate::service::spawn::launch_slatefs_probe;
 use crate::sync::global_cell::GlobalCell;
-use crate::time::monotonic_ns;
-use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_GRANT;
-use clean_slate_native_abi::object::OBJECT_STATUS_OK;
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EINVAL};
-use clean_slate_native_abi::storage_v2::{
-    V2Completion, V2Header, V2Op, V2Status, OBJECT_OP_V2_REQUEST, V2_COMPLETION_BYTES,
-    V2_HEADER_BYTES,
-};
+use clean_slate_native_abi::storage_v2::{V2Op, V2Status};
 use clean_slate_service_fixtures::slatefs_gate_lines::{
     ListedAt, Listing, Operations, Program, Programs, Run, Script, GATE_FAILED, PROGRAM_LISTINGS,
 };
 use clean_slate_service_fixtures::slatefs_lane::{
     SlateAsk, SlateCall, SlateFigure, SlateLine, SlateReport, SlateRole, SLATE_SESSIONS_MIN,
 };
-use clean_slate_service_fixtures::{ObjectServiceRequest, OBJECT_SERVICE_REQUEST_BYTES};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Probe {
@@ -78,8 +70,8 @@ struct Rounds {
     released: bool,
     programs: Programs,
     operations: Operations,
-    /// The v2 request the service has: its number and what it does.
-    served: Option<(u64, V2Op)>,
+    /// The v2 request the service has.
+    served: Option<Served>,
 }
 
 static ROUNDS: GlobalCell<Rounds> = GlobalCell::new(Rounds::new());
@@ -194,9 +186,6 @@ const ROUND: u64 = PROCESS_REGISTRY_CAPACITY as u64 - 1;
 /// More than the kernel admits, so that some are told to try again.
 const GROUP: u64 = 3;
 
-/// The programs that wait for their release sleep on this, for so long at a time.
-const RELEASE_KEY: WaitKey = WaitKey(0x53 << 56 | 0x719);
-const RELEASE_WAIT_NS: u64 = 30_000_000_000;
 /// As many whole rounds as it takes, and the two that list.
 const SESSIONS: u64 = (SLATE_SESSIONS_MIN as u64).div_ceil(ROUND) * ROUND + PROGRAM_LISTINGS;
 /// All but the one that lists last.
@@ -287,7 +276,7 @@ fn start(role: SlateRole) -> u64 {
 }
 
 /// Serves a call of one of these programs; `false` if the caller is none. One that may not go yet is
-/// put to sleep until its round is released, or told to ask again after [`RELEASE_WAIT_NS`].
+/// put to sleep until its round is released, or told to ask again after a while.
 pub(crate) fn handle_call(frame: &mut SyscallContext) -> bool {
     let caller = current_process_id().ok();
     let Some(answer) = lane_check(caller, frame.rsi, frame.rdx) else {
@@ -295,19 +284,7 @@ pub(crate) fn handle_call(frame: &mut SyscallContext) -> bool {
     };
     frame.rax = answer;
     if answer == STATUS_EAGAIN {
-        let asked = block_current_thread_with_resume(
-            frame,
-            RELEASE_KEY,
-            Some(Deadline::MonotonicNs(monotonic_ns() + RELEASE_WAIT_NS)),
-            BlockedResume::RestartSyscall {
-                nr: SYSCALL_NR_CAP_GRANT,
-                timeout_rax: STATUS_EAGAIN,
-            },
-        );
-        // It comes back only if it did not sleep: the program asks again.
-        if let Err(message) = asked {
-            fatal_kernel_error(message);
-        }
+        sleep_until_woken(frame);
     }
     true
 }
@@ -326,7 +303,7 @@ fn lane_check(caller: Option<u64>, check: u64, argument: u64) -> Option<u64> {
             rounds.programs.most_tracked = rounds.programs.most_tracked.max(tracked);
             let answer = rounds.release(caller?);
             if answer == 0 {
-                wake_all_registered(RELEASE_KEY);
+                wake_waiting();
             }
             return Some(answer);
         }
@@ -354,37 +331,20 @@ fn lane_check(caller: Option<u64>, check: u64, argument: u64) -> Option<u64> {
 
 /// `SERVICE_NEXT` was answered with `frame.rax`: notes the request that was handed out.
 pub(crate) fn on_service_next(frame: &SyscallContext) {
-    if frame.rax != 1 {
-        return;
+    if frame.rax == 1 {
+        rounds().served = served_request(frame);
     }
-    let mut bytes = [0; OBJECT_SERVICE_REQUEST_BYTES];
-    // What the kernel wrote there just now.
-    if copy_from_user(&mut bytes, frame.rdx).is_err() {
-        return;
-    }
-    let request = ObjectServiceRequest::decode(&bytes).ok();
-    rounds().served = request
-        .filter(|request| request.op == OBJECT_OP_V2_REQUEST)
-        .and_then(|request| {
-            let header = V2Header::decode(&request.payload[..V2_HEADER_BYTES]).ok()?;
-            Some((request.request_id, header.op))
-        });
 }
 
 /// `SERVICE_COMPLETE`, before the kernel looks at it: counts the answer.
 pub(crate) fn on_service_complete(frame: &SyscallContext) {
-    let Some((number, op)) = rounds().served.take() else {
+    let Some(Served { number, op, .. }) = rounds().served.take() else {
         fail(format_args!("an answer to no v2 request"));
     };
-    let mut bytes = [0; V2_COMPLETION_BYTES];
-    let read = copy_from_user(&mut bytes, frame.r8).is_ok();
-    let completion = V2Completion::decode(&bytes)
-        .ok()
-        .filter(|_| read && number == frame.rdx && frame.r10 == OBJECT_STATUS_OK);
-    let Some(completion) = completion else {
+    let Some(status) = answered_status(frame, number) else {
         fail(format_args!("an answer to {op:?} that is none"));
     };
-    if let Err(status) = rounds().answered(op, completion.status) {
+    if let Err(status) = rounds().answered(op, status) {
         fail(format_args!("{op:?} answered {status:?}"));
     }
 }

@@ -195,6 +195,8 @@ pub(crate) mod m9_userspace;
 pub(crate) mod serial_input;
 #[cfg(feature = "slatefs-memory-self-test")]
 pub(crate) mod slatefs_feeder;
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) mod slatefs_load;
 #[cfg(feature = "slatefs-memory-self-test")]
 pub(crate) mod slatefs_programs;
 #[cfg(clean_slate_userspace_selftest = "slatefs-service")]

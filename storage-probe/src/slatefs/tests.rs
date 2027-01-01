@@ -556,6 +556,25 @@ impl World {
             },
             SlateAsk::Release if self.is(Wrong::NeverReleased) => STATUS_EAGAIN,
             SlateAsk::Release => 0,
+            // One write more than fill the file, so the stream starts again once.
+            SlateAsk::StreamNext => match asked(&self.calls, ask) <= SLATE_STREAM_WRITES {
+                true => SLATE_STREAM_GOES_ON,
+                false => SLATE_STREAM_OVER,
+            },
+            // The second call is told to wait.
+            SlateAsk::StreamRuns => match asked(&self.calls, ask) {
+                1 => SLATE_TURN_CREATE,
+                2 => STATUS_EAGAIN,
+                3 => SLATE_TURN_OVERWRITE,
+                _ => SLATE_STREAM_OVER,
+            },
+            SlateAsk::HoldersReady | SlateAsk::EndWave => {
+                let asked = SlateCall::Ask(ask, argument);
+                match self.calls[..self.calls.len() - 1].last() == Some(&asked) {
+                    true => 0,
+                    false => STATUS_EAGAIN,
+                }
+            }
         }
     }
 }
@@ -1165,4 +1184,464 @@ fn an_unknown_role_fails() {
 #[test]
 fn the_fixed_ids_include_the_other_datasets() {
     assert!(slate_other_fixed_ids().contains(&HOME_DIRECTORY_ID));
+}
+
+// --- Q3, Q7 and Q6 ------------------------------------------------------------------------
+
+/// How often `ask` is among the `calls` of a role.
+fn asked(calls: &[SlateCall], ask: SlateAsk) -> u64 {
+    let same = |call: &&SlateCall| matches!(call, SlateCall::Ask(is, _) if *is == ask);
+    calls.iter().filter(same).count() as u64
+}
+
+/// One fault of the load cases' service or kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadFault {
+    /// The byte at this offset of every file is stored wrong.
+    StoredByte(usize),
+    /// The kernel always answers this ask so.
+    Asked(SlateAsk, u64),
+    /// Nothing is ever refused for want of space.
+    NeverFull,
+    /// The full disk refuses a delete.
+    DeleteRefused,
+    /// The deletes are done and the holders end, and neither frees anything.
+    NothingFreed,
+    /// The disk has room again after the deletes, and then without end.
+    EndlessRoom,
+    /// A `NoSpace` uses its number and says that it does not.
+    NumberUsedInSecret,
+}
+
+/// What [`World`] has no notion of: the space on the disk, and what was asked of the service.
+struct LoadDisk {
+    fault: Option<LoadFault>,
+    /// The bytes that files can still grow by; `None` for a disk that never fills.
+    room: Option<u64>,
+    /// A `NoSpace` is recorded and uses its write number. The service may do either.
+    records_no_space: bool,
+    /// Every request, with its answer.
+    requests: Vec<(V2Header, V2Status)>,
+}
+
+thread_local! {
+    static LOAD: RefCell<LoadDisk> = const {
+        RefCell::new(LoadDisk {
+            fault: None,
+            room: None,
+            records_no_space: false,
+            requests: Vec::new(),
+        })
+    };
+}
+
+fn load<T>(with: impl FnOnce(&mut LoadDisk) -> T) -> T {
+    LOAD.with(|load| with(&mut load.borrow_mut()))
+}
+
+/// The service, on a disk with an end.
+fn serve_load(header: &V2Header, input: &[u8]) -> Vec<u8> {
+    let (fault, room, records) = load(|load| (load.fault, load.room, load.records_no_space));
+    let size_of = |world: &World, id| {
+        let bytes = world.objects.get(&id).and_then(|o| o.bytes.as_ref());
+        bytes.map_or(0, Vec::len) as u64
+    };
+    let size = world(|world| size_of(world, header.object_id));
+    let growth = match header.op {
+        V2Op::WriteAt => (header.arg + input.len() as u64).saturating_sub(size),
+        _ => 0,
+    };
+    let freed = match header.op {
+        V2Op::Remove => world(|world| {
+            let child = world.child(world.root, input);
+            child.map_or(0, |id| size_of(world, id))
+        }),
+        _ => 0,
+    };
+    let full = room.is_some_and(|room| growth > room)
+        || header.op == V2Op::Remove && fault == Some(LoadFault::DeleteRefused);
+    if full {
+        // In its turn, or the service would have said so.
+        assert_eq!(header.sequence, world(|world| world.latest.0) + 1);
+        let generation = world(|world| {
+            world.handed += 1;
+            if records {
+                world.commit();
+                world.latest = (header.sequence, Vec::new(), Vec::new());
+            }
+            match records && fault != Some(LoadFault::NumberUsedInSecret) {
+                true => world.generation,
+                false => 0,
+            }
+        });
+        load(|load| load.requests.push((*header, V2Status::NoSpace)));
+        return V2Completion {
+            status: V2Status::NoSpace,
+            sequence: header.sequence,
+            generation,
+            returned: 0,
+        }
+        .encode()
+        .to_vec();
+    }
+    let reply = world(|world| world.serve(header, input));
+    let status = V2Completion::decode(&reply).unwrap().status;
+    if let (V2Op::WriteAt, Some(LoadFault::StoredByte(at))) = (header.op, fault) {
+        world(|world| {
+            let bytes = world.objects.get_mut(&header.object_id).unwrap();
+            if let Some(byte) = bytes.bytes.as_mut().unwrap().get_mut(at) {
+                *byte ^= 1;
+            }
+        });
+    }
+    load(|load| {
+        load.requests.push((*header, status));
+        if let Some(room) = load.room.as_mut().filter(|_| status == V2Status::Ok) {
+            *room -= growth;
+            if fault != Some(LoadFault::NothingFreed) {
+                *room += freed;
+            }
+        }
+        if fault == Some(LoadFault::EndlessRoom) && freed > 0 {
+            load.room = None;
+        }
+    });
+    reply
+}
+
+/// [`Kernel`] with the faults of the load cases, and with holders whose end frees space.
+struct LoadKernel(Kernel);
+
+impl Syscalls for LoadKernel {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        let call = match nr {
+            SYSCALL_NR_CAP_GRANT => SlateCall::decode(args[1], args[2]),
+            _ => None,
+        };
+        let Some(SlateCall::Ask(ask, argument)) = call else {
+            return self.0.syscall(nr, args);
+        };
+        if ask == SlateAsk::Release {
+            assert_eq!(self.0 .0.live_buffers(), 0, "a waiting program has buffers");
+        }
+        let fault = load(|load| load.fault);
+        match fault {
+            Some(LoadFault::Asked(wrong, answer)) if wrong == ask => {
+                world(|world| world.calls.push(SlateCall::Ask(ask, argument)));
+                return answer;
+            }
+            _ => {}
+        }
+        let answer = self.0.syscall(nr, args);
+        if (ask, answer) == (SlateAsk::EndWave, 0) && fault != Some(LoadFault::NothingFreed) {
+            let held = SLATE_WAVE_PROGRAMS * SLATE_HOLDER_TEMPORARIES * SLATE_HOLDER_BYTES;
+            load(|load| load.room = load.room.map(|room| room + held));
+        }
+        answer
+    }
+}
+
+/// The verdict of one process with `role` on the volume as it is, with `fault`.
+fn load_verdict(
+    role: SlateRole,
+    pid: u64,
+    fault: impl Into<Option<LoadFault>>,
+) -> Result<(), SlateFailure> {
+    let mut kernel = LoadKernel(Kernel(FakeKernel::new()));
+    kernel.0 .0.grant_directory(HANDLE, STORAGE_PROBE_FOLDER_ID);
+    kernel.0 .0.v2_answer(serve_load);
+    world(|world| {
+        world.latest = (0, Vec::new(), Vec::new());
+        world.calls.clear();
+    });
+    load(|load| {
+        load.fault = fault.into();
+        load.requests.clear();
+    });
+    let page = SlateProbeBootstrap {
+        probe: StorageProbeBootstrap {
+            self_pid: pid,
+            directory_handle: 0,
+            directory_id: 0,
+            folder_handle: HANDLE,
+            folder_id: STORAGE_PROBE_FOLDER_ID,
+        },
+        role: role.code(),
+    };
+    let passed = run(&mut kernel, &page);
+    assert_eq!(kernel.0 .0.live_buffers(), 0, "{role:?} kept a buffer");
+    match world(|world| *world.calls.last().unwrap()) {
+        SlateCall::Report(SlateReport::Passed(said)) => {
+            assert!(passed && said == role);
+            Ok(())
+        }
+        SlateCall::Report(SlateReport::Failed(failure)) => {
+            assert!(!passed);
+            Err(failure)
+        }
+        other => panic!("{role:?} ended with {other:?}"),
+    }
+}
+
+/// A fresh volume on a disk that never fills, and the failure of `role` there.
+fn load_fails(role: SlateRole, fault: LoadFault) -> SlateFailure {
+    fresh(None);
+    load(|load| load.room = None);
+    load_verdict(role, 7, fault).expect_err(&format!("{role:?} passed with {fault:?}"))
+}
+
+/// The bytes of the file `name` in the probe's folder.
+fn stored(name: &[u8]) -> Option<Vec<u8>> {
+    world(|world| {
+        let id = world.child(world.root, name)?;
+        world.objects[&id].bytes.clone()
+    })
+}
+
+fn content(number: u8, len: u64) -> Vec<u8> {
+    (0..len).map(|at| slate_byte(number, at)).collect()
+}
+
+/// Q3 and Q7 each start one, on the same disk.
+#[test]
+fn a_stream_fills_its_file_and_starts_again() {
+    fresh(None);
+    for pid in [7, 0x1F] {
+        assert_eq!(load_verdict(SlateRole::Stream, pid, None), Ok(()));
+        let offsets: Vec<u64> = load(|load| {
+            let writes = load
+                .requests
+                .iter()
+                .filter(|(header, _)| header.op == V2Op::WriteAt);
+            writes
+                .map(|(header, status)| {
+                    assert_eq!(*status, V2Status::Ok);
+                    assert_eq!(header.input_len, SLATE_REQUEST_BYTES as u64);
+                    header.arg
+                })
+                .collect()
+        });
+        let file = (0..SLATE_STREAM_WRITES).map(|n| n * SLATE_REQUEST_BYTES as u64);
+        assert!(offsets.into_iter().eq(file.chain([0])));
+        let name = format!("stream-{pid:016x}");
+        assert!(stored(name.as_bytes()).unwrap() == content(STREAMED, SLATE_STREAM_BYTES));
+    }
+}
+
+#[test]
+fn a_stream_fails_on_a_refused_write_and_an_unknown_answer() {
+    assert_eq!(
+        fails(SlateRole::Stream, Wrong::NoSpace),
+        answered(SlateStep::Write, V2Status::NoSpace, V2Status::Ok)
+    );
+    let asked = |answer| {
+        let fault = LoadFault::Asked(SlateAsk::StreamNext, answer);
+        load_fails(SlateRole::Stream, fault)
+    };
+    assert_eq!(asked(2), value(SlateStep::Write, 2));
+    assert_eq!(asked(STATUS_EIO), status(SlateStep::Write, STATUS_EIO));
+}
+
+/// Two on one disk, as in Q3 and Q7. Each is told to create, to wait, to overwrite and to end.
+#[test]
+fn a_peer_creates_reads_and_overwrites_as_it_is_told() {
+    fresh(None);
+    for pid in [7, 8] {
+        assert_eq!(load_verdict(SlateRole::Peer, pid, None), Ok(()));
+        for name in [format!("peer-{pid:016x}"), format!("peer-{pid:016x}-001")] {
+            let bytes = stored(name.as_bytes());
+            assert!(bytes == Some(content(OWN, SLATE_PEER_BYTES)), "{name}");
+        }
+        let ops: Vec<V2Op> = load(|load| load.requests.iter().map(|sent| sent.0.op).collect());
+        let turns = [V2Op::CreateFile, V2Op::WriteAt, V2Op::ReadAt, V2Op::WriteAt];
+        assert_eq!(ops, [&[V2Op::CreateFile][..], &turns].concat());
+    }
+    // Its names are its pid's, and one that is taken is not written over.
+    assert_eq!(
+        load_verdict(SlateRole::Peer, 7, None),
+        Err(answered(
+            SlateStep::CreateFile,
+            V2Status::Conflict,
+            V2Status::Ok
+        ))
+    );
+}
+
+#[test]
+fn a_peer_fails_on_a_wrong_byte_a_refused_write_and_an_unknown_answer() {
+    assert_eq!(
+        load_fails(SlateRole::Peer, LoadFault::StoredByte(1234)),
+        value(SlateStep::ReadBack, 1234)
+    );
+    assert_eq!(
+        fails(SlateRole::Peer, Wrong::NoSpace),
+        answered(SlateStep::CreateFile, V2Status::NoSpace, V2Status::Ok)
+    );
+    let asked = |answer| {
+        let fault = LoadFault::Asked(SlateAsk::StreamRuns, answer);
+        load_fails(SlateRole::Peer, fault)
+    };
+    assert_eq!(asked(3), value(SlateStep::CreateFile, 3));
+    assert_eq!(
+        asked(STATUS_EAGAIN),
+        status(SlateStep::CreateFile, STATUS_ETIMEDOUT)
+    );
+    // Only overwrites, on a disk with no room for the first.
+    fresh(None);
+    load(|load| load.room = Some(SLATE_PEER_BYTES - 1));
+    let overwrite = LoadFault::Asked(SlateAsk::StreamRuns, SLATE_TURN_OVERWRITE);
+    assert_eq!(
+        load_verdict(SlateRole::Peer, 7, overwrite),
+        Err(answered(SlateStep::Write, V2Status::NoSpace, V2Status::Ok))
+    );
+}
+
+#[test]
+fn compute_asks_after_each_unit_and_sends_the_service_nothing() {
+    fresh(None);
+    assert_eq!(load_verdict(SlateRole::Compute, 7, None), Ok(()));
+    world(|world| {
+        assert_eq!(asked(&world.calls, SlateAsk::StreamRuns), 4);
+        assert_eq!(world.handed, 0);
+    });
+    for (answer, failed_with) in [(STATUS_EIO, STATUS_EIO), (STATUS_EAGAIN, STATUS_ETIMEDOUT)] {
+        let fault = LoadFault::Asked(SlateAsk::StreamRuns, answer);
+        assert_eq!(
+            load_fails(SlateRole::Compute, fault),
+            status(SlateStep::Setup, failed_with)
+        );
+    }
+}
+
+#[test]
+fn a_holder_leaves_its_temporaries_and_waits_without_buffers() {
+    fresh(None);
+    assert_eq!(load_verdict(SlateRole::Holder, 7, None), Ok(()));
+    world(|world| {
+        assert_eq!(asked(&world.calls, SlateAsk::Release), 1);
+        let left: Vec<_> = world
+            .objects
+            .values()
+            .filter(|object| object.name == b"temporary")
+            .collect();
+        assert_eq!(left.len() as u64, SLATE_HOLDER_TEMPORARIES);
+        for object in left {
+            assert_eq!(object.parent, None);
+            assert!(object.bytes == Some(content(OWN, SLATE_HOLDER_BYTES)));
+        }
+    });
+    assert_eq!(
+        fails(SlateRole::Holder, Wrong::NoSpace),
+        answered(SlateStep::Temporary, V2Status::NoSpace, V2Status::Ok)
+    );
+    assert_eq!(
+        fails(SlateRole::Holder, Wrong::NeverReleased),
+        status(SlateStep::Release, STATUS_ETIMEDOUT)
+    );
+}
+
+/// Q6's disk: the spare files, the filler, and less room than one request needs.
+fn nearly_full(records_no_space: bool) {
+    fresh(None);
+    world(|world| {
+        let mut name = [0; 16];
+        for number in 1..=SLATE_SPARE_FILES as u64 {
+            let name = slate_numbered(SLATE_SPARE_PREFIX, number, &mut name);
+            world.insert(Some(ROOT), name, Some(vec![1; SLATE_REQUEST_BYTES]));
+        }
+        world.insert(Some(ROOT), SLATE_FILLER_FILE, Some(vec![2; 300_000]));
+    });
+    load(|load| {
+        load.room = Some(40_000);
+        load.records_no_space = records_no_space;
+    });
+}
+
+/// Whether a `NoSpace` used its write number or not, the next write has the right one.
+#[test]
+fn fill_finds_the_disk_full_in_each_wave_and_has_room_at_the_end() {
+    for records_no_space in [false, true] {
+        nearly_full(records_no_space);
+        assert_eq!(load_verdict(SlateRole::Fill, 7, None), Ok(()));
+        load(|load| {
+            let refused: Vec<u64> = load
+                .requests
+                .iter()
+                .filter(|(_, status)| *status == V2Status::NoSpace)
+                .map(|(header, _)| header.arg)
+                .collect();
+            // The append, then the fill file's end: the spares' room, and what wave 1 gave back.
+            let spares = (SLATE_SPARE_FILES * SLATE_REQUEST_BYTES) as u64;
+            let second = spares + SLATE_REQUEST_BYTES as u64;
+            assert_eq!(refused, [300_000, spares, second]);
+        });
+        world(|world| {
+            let waves: Vec<u64> = world
+                .calls
+                .iter()
+                .filter_map(|call| match call {
+                    SlateCall::Ask(SlateAsk::EndWave, wave) => Some(*wave),
+                    _ => None,
+                })
+                .collect();
+            // Each twice, as the stand-in's first answer is to wait.
+            assert_eq!(waves, [1, 1, 2, 2]);
+        });
+        let own = stored(SLATE_OWN_FILE);
+        assert!(own == Some(content(OWN, SLATE_REQUEST_BYTES as u64)));
+        assert_eq!(
+            stored(SLATE_FILLER_FILE).map(|bytes| bytes.len()),
+            Some(300_000)
+        );
+        let names = world(|world| {
+            let children = world.objects.values().filter(|o| o.parent == Some(ROOT));
+            children.count()
+        });
+        assert_eq!(names, 2, "the spare files and the fill file are gone");
+    }
+}
+
+#[test]
+fn fill_fails_on_a_disk_that_is_not_full_or_stays_full() {
+    let fails = |records_no_space, fault| {
+        nearly_full(records_no_space);
+        if fault == LoadFault::NeverFull {
+            load(|load| load.room = None);
+        }
+        load_verdict(SlateRole::Fill, 7, fault).expect_err(&format!("passed with {fault:?}"))
+    };
+    let no_space = |step| answered(step, V2Status::NoSpace, V2Status::Ok);
+    assert_eq!(
+        fails(false, LoadFault::NeverFull),
+        answered(SlateStep::Refusals, V2Status::Ok, V2Status::NoSpace)
+    );
+    assert_eq!(
+        fails(false, LoadFault::DeleteRefused),
+        no_space(SlateStep::Remove)
+    );
+    assert_eq!(
+        fails(false, LoadFault::EndlessRoom),
+        value(SlateStep::Write, FILL_BYTES_MAX)
+    );
+    // The fill file never gets a byte, and there is none for the last file either.
+    assert_eq!(
+        fails(false, LoadFault::NothingFreed),
+        no_space(SlateStep::Write)
+    );
+    assert_eq!(
+        fails(false, LoadFault::StoredByte(50_000)),
+        value(SlateStep::ReadBack, 50_000)
+    );
+    assert_eq!(
+        fails(true, LoadFault::NumberUsedInSecret),
+        answered(SlateStep::Remove, V2Status::SequenceUsed, V2Status::Ok)
+    );
+    for ask in [SlateAsk::HoldersReady, SlateAsk::EndWave] {
+        for (answer, failed_with) in [(STATUS_EIO, STATUS_EIO), (STATUS_EAGAIN, STATUS_ETIMEDOUT)] {
+            assert_eq!(
+                fails(false, LoadFault::Asked(ask, answer)),
+                status(SlateStep::Release, failed_with)
+            );
+        }
+    }
 }

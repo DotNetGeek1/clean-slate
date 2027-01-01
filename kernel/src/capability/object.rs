@@ -444,6 +444,13 @@ impl ObjectRequestQueue {
         }
     }
 
+    /// Whether a request of `client` is queued and not handed to the service yet.
+    #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+    pub(crate) fn has_pending(&self, client: HolderId) -> bool {
+        let mut slots = self.slots.iter();
+        slots.any(|slot| slot.state == SlotState::Pending && slot.client == client)
+    }
+
     /// #665: the refusals for want of a slot so far, by reason.
     #[cfg(test)]
     fn busy_count(&self, busy: Busy) -> u64 {
@@ -3168,7 +3175,10 @@ fn handle_service_next(frame: &mut SyscallContext) {
         },
     }
     #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
-    crate::selftest::slatefs_service::on_service_next(holder.0, frame.rax);
+    {
+        crate::selftest::slatefs_service::on_service_next(holder.0, frame.rax);
+        crate::selftest::slatefs_load::on_service_next(frame);
+    }
     #[cfg(feature = "slatefs-memory-self-test")]
     crate::selftest::slatefs_programs::on_service_next(frame);
 }
@@ -3313,6 +3323,22 @@ pub(crate) fn service_waits_for_work(pid: u64) -> bool {
     crate::sched::wait::has_waiter_where(pid, |key| key == OBJECT_SERVICE_WORK_KEY)
 }
 
+/// [`ObjectRequestQueue::has_pending`] of the kernel's queue, for the process `pid`.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn client_waits(pid: u64) -> bool {
+    queue_mut().has_pending(HolderId(pid))
+}
+
+/// The submits refused so far for want of a slot, and for want of a session.
+#[cfg(clean_slate_userspace_selftest = "slatefs-service")]
+pub(crate) fn refused_submits() -> (u64, u64) {
+    let refused = Busy::ALL.iter().zip(queue_mut().busy);
+    refused.fold((0, 0), |(slots, sessions), (busy, count)| match busy {
+        Busy::Sessions => (slots, sessions + count),
+        _ => (slots + count, sessions),
+    })
+}
+
 fn handle_service_complete(frame: &mut SyscallContext) {
     let request_id = frame.rdx;
     let status = frame.r10;
@@ -3337,7 +3363,10 @@ fn handle_service_complete(frame: &mut SyscallContext) {
     }
     queue_mut().sessions.request_done(request_id);
     #[cfg(clean_slate_userspace_selftest = "slatefs-service")]
-    crate::selftest::slatefs_service::on_service_complete();
+    {
+        crate::selftest::slatefs_service::on_service_complete();
+        crate::selftest::slatefs_load::on_service_complete(frame);
+    }
     let len = match usize::try_from(frame.r9) {
         Ok(len) => len,
         Err(_) => {

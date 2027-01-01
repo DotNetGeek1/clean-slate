@@ -7,6 +7,10 @@
 //! where it needs one a role there. The last boot (Q12) is the default image's, with its own init and
 //! services, on a disk the storage service refuses.
 //!
+//! Two boots (Q3 with Q7, and Q6) run many programs at once. They name no roles but a script of the
+//! test kernel, in a second `fw_cfg` file ([`Expect::scripts`]). The kernel prints what it counted,
+//! and the host judges the figures ([`check_load`]).
+//!
 //! The test kernel ends each boot through the debug-exit device after one verdict line. The host then
 //! judges what the guest cannot say about itself ([`judge`]) by what the row expects ([`Expect`]):
 //! that the verdict is there and each role passed, the boot epochs, launches and restarts, which
@@ -28,8 +32,13 @@ use clean_slate_native_abi::storage_report::StorageReportCode;
 use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan, GATE_TAG};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_letter, SlateRole, SLATE_BLOCK_HOOK_MARKER, SLATE_BOOT_FAIL, SLATE_BOOT_PASS,
-    SLATE_CLEANUP_LINE, SLATE_CLOSED_PROGRAMS, SLATE_COUNTS_LINE, SLATE_LAUNCHER_MARKER,
-    SLATE_NO_ROLES, SLATE_RESTART_LINE, SLATE_ROLES_FILE,
+    SLATE_CLEANUP_LINE, SLATE_CLOSED_PROGRAMS, SLATE_COUNTS_LINE,
+    SLATE_ENDING_PROGRAMS as ENDING_PROGRAMS, SLATE_ENDING_ROUNDS,
+    SLATE_FULL_DISK_LINE as FULL_DISK_LINE, SLATE_LAUNCHER_MARKER,
+    SLATE_MANY_ENDS_LINE as MANY_ENDS_LINE, SLATE_NO_ROLES, SLATE_PROGRESS_LINE as PROGRESS_LINE,
+    SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_SCRIPTS_FILE, SLATE_SCRIPT_FULL_DISK,
+    SLATE_SCRIPT_MANY_ENDS, SLATE_SCRIPT_PROGRESS, SLATE_STREAM_WRITES as STREAM_WRITES,
+    SLATE_WAVE_PROGRAMS as WAVE_PROGRAMS,
 };
 use clean_slate_service_fixtures::{DiskRefusal, STORAGE_SERVICE_RESULT_OK};
 
@@ -61,6 +70,42 @@ const BLOCKS_LINE: &str = "[STOR] storage service blocks ";
 const REPORT_LINE: &str = "[STOR] service report ";
 const TOO_FAST_LINE: &str = "[STOR] service reports come too fast";
 const DROPPED_LINE: &str = "[STOR] service reports dropped: ";
+
+/// How often each role passes in the boot of Q3 and Q7. Each of the two has a stream and a peer.
+const LOAD_PASSES: [(&str, usize); 4] = [
+    (SlateRole::Stream.name(), 2),
+    (SlateRole::Peer.name(), 2),
+    (SlateRole::Compute.name(), 1),
+    (SlateRole::Holder.name(), 60),
+];
+/// Its sessions: `compute` makes no storage request.
+const LOAD_SESSIONS: usize = 64;
+/// The same of Q6.
+const FULL_DISK_PASSES: [(&str, usize); 2] =
+    [(SlateRole::Fill.name(), 1), (SlateRole::Holder.name(), 8)];
+const FULL_DISK_SESSIONS: usize = 9;
+
+/// Q3: the peer's requests answered during the stream, at least.
+const PEER_REQUESTS_MIN: u64 = 32;
+/// Q3: the writer's requests handed out while one of the peer's waited, at most.
+const OVERTAKEN_MAX: u64 = 1;
+/// Q7: the completions between an end's hand-out and its acknowledgement, at most: four steps of
+/// housekeeping, one every 16 completions (`docs/SLATEFS-CORE.md`, #747, item 5).
+const LONGEST_WAIT_MAX: u64 = 64;
+/// Q7: the flushes outside a request that an end needs: two commits of three each.
+const FLUSHES_MIN: u64 = 6;
+/// Q7: 15 programs waiting to end, the writer and the peer.
+const MOST_TRACKED_MIN: u64 = 17;
+/// Q7: the peer's writes while ends were waited for, in all rounds together. That alone does not say
+/// that there was one in each.
+const PEER_WRITES_MIN: u64 = SLATE_ENDING_ROUNDS;
+/// Q7: the same in the round that has the fewest: with none its clean-up was not under the peer's load.
+const FEWEST_PEER_MIN: u64 = 1;
+/// Q6: three housekeeping steps before the suspension and three idle steps after it, each with one
+/// failed read at least. On the host a step had 12.
+const FAILED_READS_MIN: u64 = 6;
+/// Q6: the waits that the kernel lets end while reads fail.
+const WAITS_WHILE_FAILING: u64 = 3;
 
 /// The service's reports that nothing is served, or no longer. A boot has the one its case expects.
 const NOTHING_SERVED: [StorageReportCode; 6] = [
@@ -101,6 +146,10 @@ enum Expect {
     CleanUpFaults,
     /// It is served, and the first block write of many requests fails.
     RequestFaults,
+    /// It is served to programs that run beside a large write, and to many that end during one.
+    Load,
+    /// It is served nearly full, and block reads fail while programs end.
+    FullDisk,
 }
 
 impl Expect {
@@ -120,6 +169,15 @@ impl Expect {
 
     fn has_faults(self) -> bool {
         matches!(self, Self::CleanUpFaults | Self::RequestFaults)
+    }
+
+    /// What [`SLATE_SCRIPTS_FILE`] names.
+    fn scripts(self) -> &'static [&'static str] {
+        match self {
+            Self::Load => &[SLATE_SCRIPT_PROGRESS, SLATE_SCRIPT_MANY_ENDS],
+            Self::FullDisk => &[SLATE_SCRIPT_FULL_DISK],
+            _ => &[],
+        }
     }
 }
 
@@ -141,7 +199,7 @@ const CLOSED_ROLES: [SlateRole; 1 + SLATE_CLOSED_PROGRAMS] = {
     roles
 };
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 14] = [
     Case {
         id: "Q2 Q1 Q11",
         what:
@@ -230,6 +288,20 @@ const CASES: [Case; 12] = [
         disk: Disk::Fresh(LaneDisk::Clean),
         roles: &[SlateRole::Faults],
         expect: Expect::RequestFaults,
+    },
+    Case {
+        id: "Q3 Q7",
+        what: "two programs get on beside an 8 MiB write; then 60 programs end during one",
+        disk: Disk::Fresh(LaneDisk::Clean),
+        roles: &[],
+        expect: Expect::Load,
+    },
+    Case {
+        id: "Q6",
+        what: "programs end on a full disk, also while every block read fails",
+        disk: Disk::Fresh(LaneDisk::NearlyFull),
+        roles: &[],
+        expect: Expect::FullDisk,
     },
 ];
 
@@ -335,14 +407,22 @@ fn vm_config(case: &Case, disk: PathBuf) -> VmLaunchConfig {
     if roles.is_empty() {
         roles.push_str(SLATE_NO_ROLES);
     }
+    let mut extra_args = vec![
+        "-fw_cfg".to_owned(),
+        format!("name={SLATE_ROLES_FILE},string={roles}"),
+    ];
+    let scripts = case.expect.scripts();
+    if !scripts.is_empty() {
+        // QEMU takes a doubled comma for one in the value.
+        let scripts = scripts.join(",,");
+        extra_args.push("-fw_cfg".to_owned());
+        extra_args.push(format!("name={SLATE_SCRIPTS_FILE},string={scripts}"));
+    }
     VmLaunchConfig {
         m5_data_disk: Some(disk),
         reset_ovmf_vars: true,
         kernel_release: true,
-        extra_args: vec![
-            "-fw_cfg".to_owned(),
-            format!("name={SLATE_ROLES_FILE},string={roles}"),
-        ],
+        extra_args,
         ..VmLaunchConfig::default()
     }
 }
@@ -420,6 +500,7 @@ struct Figures {
     /// The figures the roles printed, times among them.
     roles: Vec<String>,
     clean_ups: Vec<CleanUp>,
+    load: Load,
     /// The scrub of a disk that was served.
     disk: Option<ScrubFigures>,
 }
@@ -469,6 +550,78 @@ struct CleanUp {
     failed: u64,
     block_writes: u64,
     requests: u64,
+    real_waits: u64,
+    us: u64,
+}
+
+/// The figures of the load scripts that could be read.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Load {
+    progress: Option<Progress>,
+    many_ends: Option<ManyEnds>,
+    waves: Vec<Wave>,
+}
+
+/// Q3, as the kernel's line has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Printed whole.
+struct Progress {
+    /// Writes of the stream answered `Ok`.
+    stream: u64,
+    /// Requests of the peer answered `Ok` between the stream's first and last write.
+    peer_creates: u64,
+    peer_reads: u64,
+    /// Those answered otherwise.
+    peer_failed: u64,
+    overtaken: u64,
+    /// What `compute` finished in each quarter of the stream.
+    units: [u64; 4],
+    refused_clients: u64,
+    refused_sessions: u64,
+    compute_ticks: u64,
+    us: u64,
+}
+
+/// Q7, as the kernel's line has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Printed whole.
+struct ManyEnds {
+    programs: u64,
+    handed: u64,
+    acknowledged: u64,
+    /// Completions from an end's hand-out to its acknowledgement.
+    longest_wait: u64,
+    /// Flushes between the two while no request was in service.
+    fewest_flushes: u64,
+    /// Ends acknowledged with no wait of the service that timed out in between.
+    under_load: u64,
+    stream: u64,
+    /// Writes of the peer answered `Ok` while ends were waited for: in all, and in the round that has
+    /// the fewest.
+    peer: u64,
+    fewest_peer: u64,
+    most_tracked: u64,
+    refused_clients: u64,
+    refused_sessions: u64,
+    us: u64,
+}
+
+/// One wave of Q6, as the kernel's line has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // Printed whole.
+struct Wave {
+    wave: u64,
+    programs: u64,
+    /// Writes answered `NoSpace` since the last wave.
+    refused_writes: u64,
+    handed: u64,
+    acknowledged: u64,
+    requests: u64,
+    failed_reads: u64,
+    writes_while_failing: u64,
+    acknowledged_while_failing: u64,
+    suspended: u64,
+    waits_while_failing: u64,
     real_waits: u64,
     us: u64,
 }
@@ -590,12 +743,26 @@ fn judge(case: &Case, epoch: u64, guest: &Guest, after: &After) -> Result<Figure
         Expect::CleanUpFaults => clean_ups.len(),
         _ => 1,
     };
-    check_roles(&case.roles.repeat(runs), &mut boot);
+    let sessions = match expect {
+        Expect::Load => {
+            check_passes(&LOAD_PASSES, &mut boot);
+            LOAD_SESSIONS
+        }
+        Expect::FullDisk => {
+            check_passes(&FULL_DISK_PASSES, &mut boot);
+            FULL_DISK_SESSIONS
+        }
+        _ => {
+            check_roles(&case.roles.repeat(runs), &mut boot);
+            case.roles.len() * runs
+        }
+    };
+    let load = check_load(&mut boot);
     let launches = check_epochs(epoch, &mut boot);
-    let counts = check_counts(case.roles.len() * runs, &mut boot);
+    let counts = check_counts(sessions, &mut boot);
     let service = check_service(launches, &mut boot);
     if let (Some(counts), Some(service)) = (counts, service) {
-        check_faults(&counts, &service, &clean_ups, &mut boot);
+        check_faults(&counts, &service, &clean_ups, &load.waves, &mut boot);
     }
     let found = &mut boot.found;
     let disk = match after {
@@ -628,6 +795,7 @@ fn judge(case: &Case, epoch: u64, guest: &Guest, after: &After) -> Result<Figure
         service,
         roles: role_figures(serial),
         clean_ups,
+        load,
         disk,
     });
     boot.found.finish(figures)
@@ -639,12 +807,32 @@ fn check_unchanged([before, after]: &[[u8; 32]; 2], found: &mut Findings) {
     });
 }
 
-/// Every one of `roles` passed, in this order and once.
-fn check_roles(roles: &[SlateRole], boot: &mut Boot<'_>) {
-    let passed: Vec<&str> = kernel_lines(boot.serial, "[SLATE] ")
+/// The name of each role that passed, in the order of the lines.
+fn passed_roles(serial: &str) -> Vec<&str> {
+    kernel_lines(serial, "[SLATE] ")
         .filter(|line| *line != SLATE_BOOT_PASS)
         .filter_map(|line| line.strip_suffix(" PASS")?.split(' ').nth(1))
-        .collect();
+        .collect()
+}
+
+/// Each role of `passes` passed that often, in any order, and no other did.
+fn check_passes(passes: &[(&str, usize)], boot: &mut Boot<'_>) {
+    let passed = passed_roles(boot.serial);
+    for (role, wanted) in passes {
+        let count = passed.iter().filter(|name| *name == role).count();
+        boot.exactly(&format!("the role {role} passed"), count, *wanted);
+    }
+    for name in passed {
+        let known = passes.iter().any(|(role, _)| *role == name);
+        boot.found.require(known, || {
+            format!("the role {name} does not belong to this boot")
+        });
+    }
+}
+
+/// Every one of `roles` passed, in this order and once.
+fn check_roles(roles: &[SlateRole], boot: &mut Boot<'_>) {
+    let passed = passed_roles(boot.serial);
     let expected: Vec<&str> = roles.iter().map(|role| role.name()).collect();
     if passed == expected {
         return;
@@ -909,10 +1097,21 @@ fn check_blocks(opened: usize, boot: &mut Boot<'_>) -> Option<Blocks> {
 }
 
 /// Only the block writes failed on purpose failed, and only in a boot that has some. Each reopened the
-/// volume once, every one of those reports was printed or counted, and housekeeping went on.
-fn check_faults(counts: &Counts, service: &Service, clean_ups: &[CleanUp], boot: &mut Boot<'_>) {
+/// volume once, every one of those reports was printed or counted, and housekeeping went on. Q6 fails
+/// reads and has rules of its own.
+fn check_faults(
+    counts: &Counts,
+    service: &Service,
+    clean_ups: &[CleanUp],
+    waves: &[Wave],
+    boot: &mut Boot<'_>,
+) {
     let failed = counts.failed_writes;
     let failures = service.blocks.map_or(0, |blocks| blocks.failures);
+    if boot.expect == Expect::FullDisk {
+        check_full_disk(failed, failures, waves, boot);
+        return;
+    }
     boot.found.require(failures == failed, || {
         format!("{failures} block requests of the service failed, {failed} on purpose")
     });
@@ -965,6 +1164,314 @@ fn check_faults(counts: &Counts, service: &Service, clean_ups: &[CleanUp], boot:
             )
         },
     );
+}
+
+/// Q6: the disk was below the reserve at the start, which the service said once. Only the reads the
+/// kernel failed did fail, housekeeping was suspended once, and the volume was never reopened.
+fn check_full_disk(failed_writes: u64, failures: u64, waves: &[Wave], boot: &mut Boot<'_>) {
+    let warnings = boot.reports(StorageReportCode::BelowSessionEndReserve);
+    boot.exactly("the warning of the reserve", warnings.len(), 1);
+    for warning in warnings {
+        match reserve_warning(warning) {
+            Some((available, required)) => boot.found.require(available < required, || {
+                format!("the disk was not below the reserve: {warning}")
+            }),
+            None => boot.found.missing(format!("a readable {warning:?}")),
+        }
+    }
+    let suspended = boot.reports(StorageReportCode::HousekeepingSuspended).len();
+    boot.exactly("the report HousekeepingSuspended", suspended, 1);
+    let reopened = boot.reports(StorageReportCode::Reopened).len();
+    boot.exactly("the report Reopened", reopened, 0);
+    let dropped = boot.lines(DROPPED_LINE).len()
+        + boot.lines(TOO_FAST_LINE).len()
+        + boot.reports(StorageReportCode::NoticesDropped).len();
+    boot.exactly("a line about dropped reports", dropped, 0);
+    boot.found.require(failed_writes == 0, || {
+        format!("{failed_writes} block writes failed, and only reads were to")
+    });
+    // Without both lines the sum is not known, which is already said.
+    if waves.len() == 2 {
+        let reads: u128 = waves.iter().map(|wave| u128::from(wave.failed_reads)).sum();
+        boot.found.require(u128::from(failures) == reads, || {
+            format!("{failures} block requests of the service failed, {reads} reads on purpose")
+        });
+    }
+}
+
+/// The pages available and the pages required in the service's warning.
+fn reserve_warning(text: &str) -> Option<(u64, u64)> {
+    let text = text.strip_prefix("WARNING: the volume is too full, ")?;
+    let (available, text) = text.split_once(" pages available of ")?;
+    let (required, _) = text.split_once(" needed to end sessions reliably;")?;
+    Some((number(available)?, number(required)?))
+}
+
+/// The lines of the load scripts are there as often as belongs to the case, and their figures hold.
+fn check_load(boot: &mut Boot<'_>) -> Load {
+    let loads = usize::from(boot.expect == Expect::Load);
+    let waves = 2 * usize::from(boot.expect == Expect::FullDisk);
+    let mut load = Load::default();
+    for line in boot.exact_lines(PROGRESS_LINE, loads) {
+        load.progress = read_or_missing(line, progress(line), &mut boot.found);
+        if let Some(progress) = &load.progress {
+            check_progress(progress, &mut boot.found);
+        }
+    }
+    for line in boot.exact_lines(MANY_ENDS_LINE, loads) {
+        load.many_ends = read_or_missing(line, many_ends(line), &mut boot.found);
+        if let Some(ends) = &load.many_ends {
+            check_many_ends(ends, &mut boot.found);
+        }
+    }
+    for (number, line) in (1..).zip(boot.exact_lines(FULL_DISK_LINE, waves)) {
+        if let Some(wave) = read_or_missing(line, wave(line), &mut boot.found) {
+            check_wave(number, &wave, &mut boot.found);
+            load.waves.push(wave);
+        }
+    }
+    load
+}
+
+fn read_or_missing<T>(line: &str, read: Option<T>, found: &mut Findings) -> Option<T> {
+    if read.is_none() {
+        found.missing(format!("a readable {line:?}"));
+    }
+    read
+}
+
+fn progress(line: &str) -> Option<Progress> {
+    let keys = [
+        "stream",
+        "peer-creates",
+        "peer-reads",
+        "peer-failed",
+        "overtaken",
+        "units",
+        "refused-clients",
+        "refused-sessions",
+        "compute-ticks",
+        "us",
+    ];
+    let [stream, creates, reads, failed, overtaken, units, clients, sessions, ticks, us] =
+        values(line, PROGRESS_LINE, keys)?;
+    let units: Option<Vec<u64>> = units.split(',').map(number).collect();
+    Some(Progress {
+        stream: number(stream)?,
+        peer_creates: number(creates)?,
+        peer_reads: number(reads)?,
+        peer_failed: number(failed)?,
+        overtaken: number(overtaken)?,
+        units: units?.try_into().ok()?,
+        refused_clients: number(clients)?,
+        refused_sessions: number(sessions)?,
+        compute_ticks: number(ticks)?,
+        us: number(us)?,
+    })
+}
+
+/// Q3: the peer and `compute` got on while the stream ran, and the peer was not overtaken twice.
+fn check_progress(progress: &Progress, found: &mut Findings) {
+    let Progress {
+        stream,
+        peer_creates: creates,
+        peer_reads: reads,
+        peer_failed: failed,
+        overtaken,
+        units,
+        refused_clients,
+        refused_sessions,
+        ..
+    } = *progress;
+    found.require(stream == STREAM_WRITES, || {
+        format!("Q3: {stream} writes of the stream, not {STREAM_WRITES}")
+    });
+    found.require(creates >= 1 && reads >= 1, || {
+        format!("Q3: {creates} creates and {reads} reads of the peer, not one of each")
+    });
+    found.require(creates.saturating_add(reads) >= PEER_REQUESTS_MIN, || {
+        format!("Q3: {creates} creates and {reads} reads of the peer, under {PEER_REQUESTS_MIN}")
+    });
+    found.require(failed == 0, || {
+        format!("Q3: {failed} requests of the peer were not answered Ok")
+    });
+    found.require(overtaken <= OVERTAKEN_MAX, || {
+        format!("Q3: a request of the peer was overtaken {overtaken} times")
+    });
+    found.require(!units.contains(&0), || {
+        format!("Q3: no unit of compute in a quarter of the stream: {units:?}")
+    });
+    found.require(refused_clients == 0, || {
+        format!("Q3: {refused_clients} submits were refused for want of a slot")
+    });
+    found.require(refused_sessions == 0, || {
+        format!("Q3: {refused_sessions} submits were refused for want of a session")
+    });
+}
+
+fn many_ends(line: &str) -> Option<ManyEnds> {
+    let keys = [
+        "programs",
+        "handed",
+        "acknowledged",
+        "longest-wait",
+        "fewest-flushes",
+        "under-load",
+        "stream",
+        "peer",
+        "fewest-peer",
+        "most-tracked",
+        "refused-clients",
+        "refused-sessions",
+        "us",
+    ];
+    // The fields below are in the order of the keys.
+    let mut numbers = values(line, MANY_ENDS_LINE, keys)?.into_iter().map(number);
+    let mut next = || numbers.next().flatten();
+    Some(ManyEnds {
+        programs: next()?,
+        handed: next()?,
+        acknowledged: next()?,
+        longest_wait: next()?,
+        fewest_flushes: next()?,
+        under_load: next()?,
+        stream: next()?,
+        peer: next()?,
+        fewest_peer: next()?,
+        most_tracked: next()?,
+        refused_clients: next()?,
+        refused_sessions: next()?,
+        us: next()?,
+    })
+}
+
+/// Q7: each end was finished in time, and not before two commits outside a request. Which commits they
+/// were is not known here. That no end was acknowledged twice, and none unknown, is in the line of the
+/// boot's session ends.
+fn check_many_ends(ends: &ManyEnds, found: &mut Findings) {
+    for (what, count) in [
+        ("programs passed", ends.programs),
+        ("ends were handed out", ends.handed),
+        ("ends were acknowledged", ends.acknowledged),
+    ] {
+        found.require(count == ENDING_PROGRAMS, || {
+            format!("Q7: {count} {what}, not {ENDING_PROGRAMS}")
+        });
+    }
+    found.require(ends.longest_wait <= LONGEST_WAIT_MAX, || {
+        let wait = ends.longest_wait;
+        format!("Q7: an end waited {wait} completions, over {LONGEST_WAIT_MAX}")
+    });
+    found.require(ends.fewest_flushes >= FLUSHES_MIN, || {
+        let flushes = ends.fewest_flushes;
+        format!("Q7: an end was acknowledged after {flushes} flushes, under {FLUSHES_MIN}")
+    });
+    found.require(ends.stream >= STREAM_WRITES, || {
+        let stream = ends.stream;
+        format!("Q7: {stream} writes of the stream, under {STREAM_WRITES}")
+    });
+    found.require(ends.peer >= PEER_WRITES_MIN, || {
+        let peer = ends.peer;
+        format!("Q7: {peer} writes of the peer, under {PEER_WRITES_MIN}")
+    });
+    found.require(ends.fewest_peer >= FEWEST_PEER_MIN, || {
+        let fewest = ends.fewest_peer;
+        format!("Q7: {fewest} writes of the peer in a round, under {FEWEST_PEER_MIN}")
+    });
+    found.require(ends.most_tracked >= MOST_TRACKED_MIN, || {
+        let tracked = ends.most_tracked;
+        format!("Q7: {tracked} sessions at once, under {MOST_TRACKED_MIN}")
+    });
+}
+
+fn wave(line: &str) -> Option<Wave> {
+    let keys = [
+        "wave",
+        "programs",
+        "refused-writes",
+        "handed",
+        "acknowledged",
+        "requests",
+        "failed-reads",
+        "writes-while-failing",
+        "acknowledged-while-failing",
+        "suspended",
+        "waits-while-failing",
+        "real-waits",
+        "us",
+    ];
+    // The fields below are in the order of the keys.
+    let mut numbers = values(line, FULL_DISK_LINE, keys)?.into_iter().map(number);
+    let mut next = || numbers.next().flatten();
+    Some(Wave {
+        wave: next()?,
+        programs: next()?,
+        refused_writes: next()?,
+        handed: next()?,
+        acknowledged: next()?,
+        requests: next()?,
+        failed_reads: next()?,
+        writes_while_failing: next()?,
+        acknowledged_while_failing: next()?,
+        suspended: next()?,
+        waits_while_failing: next()?,
+        real_waits: next()?,
+        us: next()?,
+    })
+}
+
+/// Q6: wave `number`, the first without a fault and the second with one. All four ends were finished
+/// without a request, and while reads failed nothing was written or acknowledged.
+fn check_wave(number: u64, wave: &Wave, found: &mut Findings) {
+    let faulty = number == 2;
+    let refused_min = if faulty { 1 } else { 2 };
+    let (reads_min, reads_max) = if faulty {
+        (FAILED_READS_MIN, u64::MAX)
+    } else {
+        (0, 0)
+    };
+    let waits = if faulty { WAITS_WHILE_FAILING } else { 0 };
+    for (what, is, least, most) in [
+        ("wave", wave.wave, number, number),
+        ("programs", wave.programs, WAVE_PROGRAMS, WAVE_PROGRAMS),
+        ("refused-writes", wave.refused_writes, refused_min, u64::MAX),
+        ("handed", wave.handed, WAVE_PROGRAMS, WAVE_PROGRAMS),
+        (
+            "acknowledged",
+            wave.acknowledged,
+            WAVE_PROGRAMS,
+            WAVE_PROGRAMS,
+        ),
+        ("requests", wave.requests, 0, 0),
+        ("failed-reads", wave.failed_reads, reads_min, reads_max),
+        ("writes-while-failing", wave.writes_while_failing, 0, 0),
+        (
+            "acknowledged-while-failing",
+            wave.acknowledged_while_failing,
+            0,
+            0,
+        ),
+        (
+            "suspended",
+            wave.suspended,
+            u64::from(faulty),
+            u64::from(faulty),
+        ),
+        (
+            "waits-while-failing",
+            wave.waits_while_failing,
+            waits,
+            waits,
+        ),
+    ] {
+        found.require((least..=most).contains(&is), || {
+            let limit = match (least, most) {
+                (least, u64::MAX) => format!("at least {least}"),
+                (least, _) => least.to_string(),
+            };
+            format!("Q6, wave {number}: {what}={is}, not {limit}")
+        });
+    }
 }
 
 /// Q10: write N of a clean-up failed for N from 1 until a clean-up made fewer, then two tries in a row;
@@ -1046,6 +1553,27 @@ fn check_clean_ups(boot: &mut Boot<'_>) -> Vec<CleanUp> {
 fn field(line: &str, key: &str) -> Option<u64> {
     line.split(' ')
         .find_map(|field| field.strip_prefix(key)?.parse().ok())
+}
+
+/// The values of a line that is `prefix` and then `key=value` for each of `keys`, in this order and
+/// nothing else. `None` for a field that is missing, repeated or not known.
+fn values<'a, const N: usize>(
+    line: &'a str,
+    prefix: &str,
+    keys: [&str; N],
+) -> Option<[&'a str; N]> {
+    let mut fields = line.strip_prefix(prefix)?.split(' ');
+    let mut values = [""; N];
+    for (value, key) in values.iter_mut().zip(keys) {
+        *value = fields.next()?.strip_prefix(key)?.strip_prefix('=')?;
+    }
+    fields.next().is_none().then_some(values)
+}
+
+/// A number in digits only: `parse` alone would take a sign.
+fn number(text: &str) -> Option<u64> {
+    let digits = text.bytes().all(|byte| byte.is_ascii_digit());
+    digits.then(|| text.parse().ok())?
 }
 
 fn gate_lines<T>(serial: &str, of: impl Fn(GateLine) -> Option<T>) -> Vec<T> {
@@ -1803,6 +2331,491 @@ mod tests {
             ),
         ] {
             assert!(source.contains(text), "{text}");
+        }
+    }
+
+    /// Each figure that has a limit is at it.
+    const PROGRESS: &str =
+        "[SLATE] progress stream=128 peer-creates=1 peer-reads=31 peer-failed=0 \
+         overtaken=1 units=1,1,1,1 refused-clients=0 refused-sessions=0 compute-ticks=700 \
+         us=4100200";
+    const MANY_ENDS: &str = "[SLATE] many-ends programs=60 handed=60 acknowledged=60 \
+         longest-wait=64 fewest-flushes=6 under-load=0 stream=128 peer=90 fewest-peer=1 \
+         most-tracked=17 refused-clients=0 refused-sessions=0 us=30100200";
+    const WAVES: [&str; 2] = [
+        "[SLATE] full-disk wave=1 programs=4 refused-writes=2 handed=4 acknowledged=4 requests=0 \
+         failed-reads=0 writes-while-failing=0 acknowledged-while-failing=0 suspended=0 \
+         waits-while-failing=0 real-waits=1 us=1100200",
+        "[SLATE] full-disk wave=2 programs=4 refused-writes=1 handed=4 acknowledged=4 requests=0 \
+         failed-reads=6 writes-while-failing=0 acknowledged-while-failing=0 suspended=1 \
+         waits-while-failing=3 real-waits=5 us=6100200",
+    ];
+    const RESERVE: &str = "[STOR] service report 7: WARNING: the volume is too full, 319 pages \
+         available of 320 needed to end sessions reliably; delete files to free space";
+
+    fn passes(role: &str, count: usize) -> String {
+        format!("[SLATE] {role} pid=3 PASS\r\n").repeat(count)
+    }
+
+    /// The boot of Q3 and Q7.
+    fn load() -> String {
+        [
+            OPENED,
+            &passes("compute", 1),
+            &passes("peer", 1),
+            &passes("stream", 1),
+            PROGRESS,
+            "\r\n",
+            &passes("holder", 60),
+            &passes("stream", 1),
+            &passes("peer", 1),
+            MANY_ENDS,
+            "\r\n",
+            STOPPED,
+            &blocks(0),
+            &closing(1056, 0, (64, 64, 0)),
+        ]
+        .concat()
+    }
+
+    /// The boot of Q6.
+    fn full_disk() -> String {
+        [
+            OPENED,
+            RESERVE,
+            "\r\n",
+            &passes("holder", 4),
+            WAVES[0],
+            "\r\n[STOR] service report 12: housekeeping suspended after repeated failures, \
+             reason=x\r\n",
+            &passes("holder", 4),
+            WAVES[1],
+            "\r\n",
+            &passes("fill", 1),
+            STOPPED,
+            &blocks(6),
+            &closing(1056, 0, (9, 9, 0)),
+        ]
+        .concat()
+    }
+
+    fn load_boots() -> [(&'static Case, String); 2] {
+        [(case("Q3 Q7"), load()), (case("Q6"), full_disk())]
+    }
+
+    /// `serial` with `from` as `to` in the first line that has `start`.
+    fn changed(serial: &str, start: &str, from: &str, to: &str) -> String {
+        let at = serial.find(start).unwrap_or_else(|| panic!("no {start:?}"));
+        let end = at + serial[at..].find("\r\n").unwrap();
+        let line = &serial[at..end];
+        assert_eq!(line.matches(from).count(), 1, "{from:?} in {line:?}");
+        [&serial[..at], &line.replacen(from, to, 1), &serial[end..]].concat()
+    }
+
+    /// Exactly one rule failed, nothing is missing, and the rule's text has `says`.
+    fn breaks_only(case: &Case, serial: &str, says: &str) {
+        match verdict_of(case, serial, Some(33)) {
+            Err(GateFailure::RuleFailed { broken, missing }) => {
+                let only = matches!(broken.as_slice(), [only] if only.contains(says));
+                assert!(
+                    only && missing.is_empty(),
+                    "{says:?}: {broken:?} {missing:?}"
+                );
+            }
+            other => panic!("{says:?}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_load_boots_pass_with_their_figures_and_as_no_other() {
+        let [(case, serial), _] = load_boots();
+        let figures = verdict_of(case, &serial, Some(33)).unwrap();
+        let progress = figures.load.progress.unwrap();
+        assert_eq!((progress.peer_creates, progress.peer_reads), (1, 31));
+        assert_eq!((progress.units, progress.us), ([1; 4], 4_100_200));
+        let ends = figures.load.many_ends.unwrap();
+        assert_eq!((ends.under_load, ends.peer, ends.us), (0, 90, 30_100_200));
+        assert!(figures.load.waves.is_empty());
+
+        let [_, (case, serial)] = load_boots();
+        let figures = verdict_of(case, &serial, Some(33)).unwrap();
+        let waves = figures.load.waves;
+        let real_waits: Vec<u64> = waves.iter().map(|wave| wave.real_waits).collect();
+        assert_eq!((real_waits, waves[1].us), (vec![1, 5], 6_100_200));
+
+        let mut boots = good();
+        boots.extend(load_boots());
+        for (case, serial) in &load_boots() {
+            for (other, other_serial) in boots.iter().filter(|(other, _)| other.id != case.id) {
+                let as_other = verdict_of(other, serial, Some(33));
+                assert!(is_broken(as_other), "{} as {}", case.id, other.id);
+                let other_as = verdict_of(case, other_serial, Some(33));
+                assert!(is_broken(other_as), "{} as {}", other.id, case.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_load_boot_cut_off_anywhere_has_no_verdict() {
+        for (case, whole) in &load_boots() {
+            // Inside a line too, but not inside the last one, whose start says nothing yet.
+            let lines = [PROGRESS, MANY_ENDS, WAVES[0], WAVES[1]];
+            let inside = lines.iter().filter_map(|line| {
+                let at = whole.find(line)?;
+                Some(at + 1..at + line.len())
+            });
+            let ends = whole.match_indices("\r\n").map(|(end, _)| end);
+            for end in ends.chain(inside.flatten()) {
+                let serial = &whole[..end];
+                if serial.ends_with(SLATE_BOOT_PASS) {
+                    continue;
+                }
+                let cut = verdict_of(case, serial, None);
+                let last = serial.lines().last();
+                if let Err(GateFailure::RuleFailed { broken, .. }) = &cut {
+                    panic!("{} cut at {last:?}: {broken:?}", case.id);
+                }
+                assert!(is_unknown(cut), "{} cut at {last:?}", case.id);
+            }
+        }
+    }
+
+    /// Q3 and Q7: each limit, passed by one.
+    #[test]
+    fn each_load_rule_fails_by_one_value() {
+        let [(case, serial), _] = load_boots();
+        for (line, from, to, says) in [
+            (PROGRESS_LINE, "stream=128", "stream=127", "Q3: 127 writes"),
+            (PROGRESS_LINE, "stream=128", "stream=129", "Q3: 129 writes"),
+            (PROGRESS_LINE, "peer-reads=31", "peer-reads=30", "under 32"),
+            (
+                PROGRESS_LINE,
+                "peer-creates=1 peer-reads=31",
+                "peer-creates=0 peer-reads=32",
+                "not one of each",
+            ),
+            (
+                PROGRESS_LINE,
+                "peer-creates=1 peer-reads=31",
+                "peer-creates=32 peer-reads=0",
+                "not one of each",
+            ),
+            (
+                PROGRESS_LINE,
+                "peer-failed=0",
+                "peer-failed=1",
+                "not answered Ok",
+            ),
+            (PROGRESS_LINE, "overtaken=1", "overtaken=2", "overtaken 2"),
+            (PROGRESS_LINE, "1,1,1,1", "0,1,1,1", "no unit"),
+            (PROGRESS_LINE, "1,1,1,1", "1,0,1,1", "no unit"),
+            (PROGRESS_LINE, "1,1,1,1", "1,1,0,1", "no unit"),
+            (PROGRESS_LINE, "1,1,1,1", "1,1,1,0", "no unit"),
+            (
+                PROGRESS_LINE,
+                "refused-clients=0",
+                "refused-clients=1",
+                "want of a slot",
+            ),
+            (
+                PROGRESS_LINE,
+                "refused-sessions=0",
+                "refused-sessions=1",
+                "want of a session",
+            ),
+            (MANY_ENDS_LINE, "programs=60", "programs=59", "59 programs"),
+            (MANY_ENDS_LINE, "programs=60", "programs=61", "61 programs"),
+            (MANY_ENDS_LINE, "handed=60", "handed=59", "59 ends were h"),
+            (MANY_ENDS_LINE, "handed=60", "handed=61", "61 ends were h"),
+            (
+                MANY_ENDS_LINE,
+                "acknowledged=60",
+                "acknowledged=59",
+                "59 ends were a",
+            ),
+            (
+                MANY_ENDS_LINE,
+                "acknowledged=60",
+                "acknowledged=61",
+                "61 ends were a",
+            ),
+            (
+                MANY_ENDS_LINE,
+                "longest-wait=64",
+                "longest-wait=65",
+                "waited 65",
+            ),
+            (
+                MANY_ENDS_LINE,
+                "fewest-flushes=6",
+                "fewest-flushes=5",
+                "after 5 flushes",
+            ),
+            (MANY_ENDS_LINE, "stream=128", "stream=127", "Q7: 127 writes"),
+            (
+                MANY_ENDS_LINE,
+                "most-tracked=17",
+                "most-tracked=16",
+                "16 sessions",
+            ),
+            ("[GATE] ends ", "handed=64", "handed=63", "session ends"),
+            ("[GATE] ends ", "twice=0", "twice=1", "session ends"),
+            ("[GATE] ends ", "unknown=0", "unknown=1", "session ends"),
+        ] {
+            breaks_only(case, &changed(&serial, line, from, to), says);
+        }
+        // What is printed and not judged.
+        for (line, from, to) in [
+            (PROGRESS_LINE, "compute-ticks=700", "compute-ticks=0"),
+            (PROGRESS_LINE, "us=4100200", "us=0"),
+            (MANY_ENDS_LINE, "under-load=0", "under-load=60"),
+            (MANY_ENDS_LINE, "stream=128", "stream=900"),
+            (MANY_ENDS_LINE, "refused-clients=0", "refused-clients=3"),
+            (MANY_ENDS_LINE, "refused-sessions=0", "refused-sessions=3"),
+        ] {
+            let serial = changed(&serial, line, from, to);
+            assert!(verdict_of(case, &serial, Some(33)).is_ok(), "{to:?}");
+        }
+    }
+
+    /// Q7: the peer wrote while ends were waited for, in all rounds together and in each.
+    #[test]
+    fn a_peer_that_misses_a_round_fails() {
+        let [(case, serial), _] = load_boots();
+        let with = |peer| changed(&serial, MANY_ENDS_LINE, " peer=90", peer);
+        assert!(verdict_of(case, &with(" peer=4"), Some(33)).is_ok());
+        breaks_only(case, &with(" peer=3"), "Q7: 3 writes of the peer");
+        let none = changed(&serial, MANY_ENDS_LINE, "fewest-peer=1", "fewest-peer=0");
+        breaks_only(case, &none, "Q7: 0 writes of the peer in a round");
+    }
+
+    /// Q6: each limit, passed by one.
+    #[test]
+    fn each_full_disk_rule_fails_by_one_value() {
+        let [_, (case, serial)] = load_boots();
+        for (start, rows) in [
+            (
+                "[SLATE] full-disk wave=1 ",
+                [
+                    ("wave=1", "wave=2"),
+                    ("programs=4", "programs=3"),
+                    ("refused-writes=2", "refused-writes=1"),
+                    (" handed=4", " handed=3"),
+                    (" acknowledged=4", " acknowledged=3"),
+                    ("requests=0", "requests=1"),
+                    ("writes-while-failing=0", "writes-while-failing=1"),
+                    (
+                        "acknowledged-while-failing=0",
+                        "acknowledged-while-failing=1",
+                    ),
+                    ("suspended=0", "suspended=1"),
+                    ("waits-while-failing=0", "waits-while-failing=1"),
+                ]
+                .as_slice(),
+            ),
+            (
+                "[SLATE] full-disk wave=2 ",
+                [
+                    ("wave=2", "wave=1"),
+                    ("programs=4", "programs=5"),
+                    ("refused-writes=1", "refused-writes=0"),
+                    (" handed=4", " handed=5"),
+                    (" acknowledged=4", " acknowledged=5"),
+                    ("requests=0", "requests=1"),
+                    ("writes-while-failing=0", "writes-while-failing=1"),
+                    (
+                        "acknowledged-while-failing=0",
+                        "acknowledged-while-failing=1",
+                    ),
+                    ("suspended=1", "suspended=0"),
+                    ("suspended=1", "suspended=2"),
+                    ("waits-while-failing=3", "waits-while-failing=2"),
+                    ("waits-while-failing=3", "waits-while-failing=4"),
+                ]
+                .as_slice(),
+            ),
+        ] {
+            for (from, to) in rows {
+                breaks_only(case, &changed(&serial, start, from, to), to.trim_start());
+            }
+        }
+        // The service's own count of failures goes with the reads, so that one rule breaks.
+        for (wave, from, reads, failures) in [
+            ("wave=1 ", "failed-reads=0", 1, 7),
+            ("wave=2 ", "failed-reads=6", 5, 5),
+        ] {
+            let to = format!("failed-reads={reads}");
+            let start = format!("{FULL_DISK_LINE}{wave}");
+            let serial = changed(&serial, &start, from, &to);
+            let failures = format!("failures={failures}");
+            let serial = changed(&serial, BLOCKS_LINE, "failures=6", &failures);
+            breaks_only(case, &serial, &to);
+        }
+        let more = changed(&serial, WAVES[1], "failed-reads=6", "failed-reads=82");
+        let more = changed(&more, BLOCKS_LINE, "failures=6", "failures=82");
+        assert!(verdict_of(case, &more, Some(33)).is_ok());
+
+        for (line, from, to, says) in [
+            (BLOCKS_LINE, "failures=6", "failures=7", "on purpose"),
+            (BLOCKS_LINE, "failures=6", "failures=5", "on purpose"),
+            (
+                SLATE_COUNTS_LINE,
+                "failed-writes=0",
+                "failed-writes=1",
+                "block writes failed",
+            ),
+            (RESERVE, "319 pages", "320 pages", "not below the reserve"),
+            (RESERVE, "report 7:", "report 8:", "0 times, not 1"),
+            (
+                "[STOR] service report 12:",
+                "report 12:",
+                "report 8:",
+                "0 times, not 1",
+            ),
+            ("[GATE] ends ", "handed=9", "handed=8", "session ends"),
+        ] {
+            breaks_only(case, &changed(&serial, line, from, to), says);
+        }
+        for line in [
+            RESERVE,
+            "[STOR] service report 12: suspended",
+            REOPENED.trim_end(),
+            "[STOR] service report 1: SlateFS volume refused",
+            "[STOR] service report 14: notices dropped",
+            TOO_FAST_LINE,
+            "[STOR] service reports dropped: 1",
+        ] {
+            let serial = serial.replacen(READY_LINE, &format!("{line}\r\n{READY_LINE}"), 1);
+            breaks_only(case, &serial, "times, not ");
+        }
+        // The scrub finds a temporary.
+        let (serial, status) = (serial, Some(33));
+        let left = ScrubFigures {
+            orphans: 1,
+            ..SOUND
+        };
+        let after = After::Scrubbed(Ok(left));
+        assert!(is_broken(judge(case, 1, &Guest { serial, status }, &after)));
+    }
+
+    /// Each role passes as often as it must, in any order, and no other does.
+    #[test]
+    fn the_passes_of_a_load_boot_are_counted() {
+        for (case, serial) in &load_boots() {
+            let passes = match case.expect {
+                Expect::Load => LOAD_PASSES.as_slice(),
+                _ => FULL_DISK_PASSES.as_slice(),
+            };
+            for (role, _) in passes {
+                let line = format!("[SLATE] {role} pid=3 PASS\r\n");
+                let says = format!("the role {role} passed");
+                breaks_only(case, &serial.replacen(&line, "", 1), &says);
+                breaks_only(case, &serial.replacen(&line, &line.repeat(2), 1), &says);
+            }
+            let other = format!("[SLATE] basic pid=3 PASS\r\n{serial}");
+            breaks_only(case, &other, "the role basic");
+            let holder = "[SLATE] holder pid=3 PASS\r\n";
+            let moved = format!("{holder}{}", serial.replacen(holder, "", 1));
+            assert!(verdict_of(case, &moved, Some(33)).is_ok());
+        }
+    }
+
+    /// A line of the load scripts that is missing, doubled or not as it must be is never a pass.
+    #[test]
+    fn a_load_line_that_cannot_be_read_is_no_pass() {
+        let boots = load_boots();
+        for (boot, line) in [(0, PROGRESS), (0, MANY_ENDS), (1, WAVES[0]), (1, WAVES[1])] {
+            let (case, serial) = &boots[boot];
+            let with = |other: &str| verdict_of(case, &serial.replacen(line, other, 1), Some(33));
+            assert!(with(line).is_ok());
+            assert!(is_broken(with("")), "{line}");
+            assert!(is_broken(with(&format!("{line}\r\n{line}"))), "{line}");
+            for field in line.split(' ').skip(2) {
+                let (key, value) = field.split_once('=').unwrap();
+                let swap = |other: &str| {
+                    let fields = line
+                        .split(' ')
+                        .map(|is| if is == field { other } else { is });
+                    fields.collect::<Vec<_>>().join(" ")
+                };
+                for other in [
+                    String::new(),
+                    key.to_owned(),
+                    format!("{key}="),
+                    format!("{key}=x"),
+                    format!("{key}=+{value}"),
+                    format!("{key}=-{value}"),
+                    format!("{key}={value}x"),
+                    format!("{key}={value},1"),
+                    format!("{key}=99999999999999999999"),
+                    format!("x{field}"),
+                    format!("{field} {field}"),
+                    format!("{field} other=1"),
+                ] {
+                    let result = with(&swap(&other));
+                    assert!(is_unknown(result), "{field:?} as {other:?}");
+                }
+                let without = line.replacen(&format!(" {field}"), "", 1);
+                assert!(is_unknown(with(&without)), "without {field:?}");
+                let again = format!("{line} {field}");
+                assert!(is_unknown(with(&again)), "{field:?} again at the end");
+            }
+        }
+        let (case, serial) = &boots[0];
+        for units in ["1,1,1", "1,1,1,", "1,,1,1", "1,1,1,1,1"] {
+            let serial = changed(serial, PROGRESS_LINE, "1,1,1,1", units);
+            assert!(is_unknown(verdict_of(case, &serial, Some(33))), "{units}");
+        }
+        let (case, serial) = &boots[1];
+        for (from, to) in [("319", "x"), ("320", ""), ("WARNING: ", "")] {
+            let serial = changed(serial, RESERVE, from, to);
+            assert!(is_unknown(verdict_of(case, &serial, Some(33))), "{to:?}");
+        }
+    }
+
+    /// Only the two load boots have the second file, and the comma in it is doubled for QEMU.
+    #[test]
+    fn only_the_load_boots_name_a_script() {
+        let args = |case: &Case| vm_config(case, PathBuf::from("disk")).extra_args;
+        let roles = "name=opt/clean-slate/slatefs-roles,string=-";
+        assert_eq!(
+            args(case("Q3 Q7")),
+            [
+                "-fw_cfg",
+                roles,
+                "-fw_cfg",
+                "name=opt/clean-slate/slatefs-load,string=progress,,many-ends"
+            ]
+        );
+        assert_eq!(
+            args(case("Q6")),
+            [
+                "-fw_cfg",
+                roles,
+                "-fw_cfg",
+                "name=opt/clean-slate/slatefs-load,string=full-disk"
+            ]
+        );
+        for case in &CASES {
+            let scripted = matches!(case.expect, Expect::Load | Expect::FullDisk);
+            assert_eq!(
+                args(case).len(),
+                if scripted { 4 } else { 2 },
+                "{}",
+                case.id
+            );
+        }
+    }
+
+    /// The warning that the judge of Q6 reads is the kernel's.
+    #[test]
+    fn the_reserve_warning_is_the_kernels() {
+        let report = include_str!("../../kernel/src/capability/object_report.rs");
+        for text in [
+            "WARNING: the volume is too full, {first} pages available of {second} needed to \\",
+            "end sessions reliably; delete files to free space",
+        ] {
+            assert!(report.contains(text), "{text}");
         }
     }
 }

@@ -1429,6 +1429,166 @@ fn an_end_is_acknowledged_once_its_clean_up_is_durable() {
     assert!(kernel.held.is_empty());
 }
 
+/// A [`Dev`] that also counts the reads that failed.
+struct Failing {
+    dev: Dev,
+    failed: Rc<Cell<u64>>,
+}
+
+impl BlockDevice for Failing {
+    fn geometry(&self) -> BlockGeometry {
+        self.dev.geometry()
+    }
+
+    fn read_blocks(&mut self, lba: u64, blocks: u32, out: &mut [u8]) -> Result<(), BlockIoError> {
+        let read = self.dev.read_blocks(lba, blocks, out);
+        self.failed
+            .set(self.failed.get() + u64::from(read.is_err()));
+        read
+    }
+
+    fn write_blocks(&mut self, lba: u64, blocks: u32, bytes: &[u8]) -> Result<(), BlockIoError> {
+        self.dev.write_blocks(lba, blocks, bytes)
+    }
+
+    fn flush(&mut self) -> Result<(), BlockIoError> {
+        self.dev.flush()
+    }
+}
+
+/// Passes until `done`, at most 100 times.
+fn pass_until(
+    service: &mut ServiceLoop<Failing>,
+    kernel: &mut Kernel,
+    what: &str,
+    done: impl Fn(&Kernel) -> bool,
+) {
+    for _ in 0..100 {
+        if done(kernel) {
+            return;
+        }
+        match service.pass(kernel) {
+            Ok(going) => assert!(going),
+            Err(status) => assert_eq!(status, QUIET),
+        }
+    }
+    panic!("{what}: {:?}", kernel.events);
+}
+
+/// The last call for work had no deadline and nothing was handed out.
+fn is_quiet(kernel: &Kernel) -> bool {
+    kernel.waits().last() == Some(&(None, QUIET))
+}
+
+/// The calls for work that waited for a tick, not those that only asked what is ready.
+fn real_waits(kernel: &Kernel) -> usize {
+    let waits = kernel.waits();
+    let timed_out = waits
+        .iter()
+        .filter(|(at, answer)| *at > Some(1) && *answer == OBJECT_SERVICE_NEXT_TIMED_OUT);
+    timed_out.count()
+}
+
+/// Every read fails from right after an end's own commit: housekeeping is suspended at once and
+/// nothing is written, so the volume is never reopened. Ends that come meanwhile wait too. Once
+/// reads work, the timer alone, with no client commit, gets all of them finished.
+#[test]
+fn ends_held_back_by_failing_reads_are_finished_by_the_timer() {
+    let device = Dev::new(probe_disk().0);
+    let failed = Rc::new(Cell::new(0));
+    let failing = Failing {
+        dev: device.clone(),
+        failed: failed.clone(),
+    };
+    let mut kernel = Kernel::new(None);
+    let mut service = ServiceLoop::start(failing, None, ROLE, &mut kernel).unwrap();
+    // Four sessions with four temporaries of a page each.
+    let sessions = [1, 2, 3, 4];
+    for session in sessions {
+        for sequence in 1..=4 {
+            kernel.request(session, on(V2Op::CreateTemporary, sequence), b"");
+        }
+    }
+    pass_until(&mut service, &mut kernel, "temporaries", is_quiet);
+    assert_eq!(kernel.statuses(), [V2Status::Ok; 16]);
+    let created = kernel.completions();
+    kernel.take();
+    let bytes = [1; PAGE_SIZE];
+    for (at, (_, _, output)) in (0..).zip(created) {
+        let file = V2Record::decode(&output[V2_COMPLETION_BYTES..]).unwrap().0;
+        let write = V2Header {
+            object_id: file.id,
+            epoch: file.epoch,
+            input_len: bytes.len() as u64,
+            ..on(V2Op::WriteAt, 5 + at % 4)
+        };
+        kernel.request(1 + at / 4, write, &bytes);
+    }
+    pass_until(&mut service, &mut kernel, "their contents", is_quiet);
+    assert_eq!(kernel.statuses(), [V2Status::Ok; 16]);
+    assert_eq!(durable_records(&device.inner), 4);
+
+    // The first end is taken on delivery, in a commit of its own.
+    let generation = |service: &mut ServiceLoop<Failing>| {
+        let coordinator = service.service_mut().coordinator().unwrap();
+        coordinator.volume().generation()
+    };
+    let before = generation(&mut service);
+    kernel.take();
+    kernel.end(1);
+    assert_eq!(service.pass(&mut kernel), Ok(true));
+    assert_eq!(service.service_mut().ended_sessions(), (1, 0));
+    assert_eq!(generation(&mut service), before + 1);
+    assert_eq!(kernel.acknowledged(), []);
+
+    device.fail_after.set(Some(0));
+    let written = |device: &Dev| (device.inner.write_count(), device.inner.flush_count());
+    let (at_fault, writes) = (generation(&mut service), written(&device));
+    let runs = service.service_mut().stats().housekeeping_runs;
+    pass_until(&mut service, &mut kernel, "no suspension", |kernel| {
+        !kernel.reports().is_empty()
+    });
+    let suspended = kernel.reports();
+    assert_eq!(suspended.len(), 1);
+    assert_eq!(suspended[0].0, StorageReportCode::HousekeepingSuspended);
+    assert_eq!(service.service_mut().stats().housekeeping_runs - runs, 3);
+    // 12 a step: two for each of retirement's four batch sizes, one for each of cleanup's three
+    // and one for the alias check after them.
+    assert_eq!(failed.get(), 3 * 12, "failed before the suspension");
+    assert_eq!(real_waits(&kernel), 0, "suspended before any sleep");
+
+    for session in [2, 3, 4] {
+        kernel.end(session);
+    }
+    pass_until(&mut service, &mut kernel, "ends not handed out", |kernel| {
+        kernel.ends.is_empty()
+    });
+    assert_eq!(service.service_mut().ended_sessions(), (1, 3));
+    let waited = real_waits(&kernel);
+    pass_until(&mut service, &mut kernel, "no three waits", |kernel| {
+        real_waits(kernel) == waited + 3
+    });
+    assert!(failed.get() >= 3 * 12 + 3, "{} failed", failed.get());
+    assert_eq!(generation(&mut service), at_fault);
+    assert_eq!(written(&device), writes, "written while reads fail");
+    assert_eq!(kernel.acknowledged(), []);
+    assert_eq!(kernel.held, BTreeSet::from(sessions));
+    assert_eq!(
+        kernel.reports(),
+        suspended,
+        "no reopen and no refused mount"
+    );
+
+    device.fail_after.set(None);
+    pass_until(&mut service, &mut kernel, "ends not finished", is_quiet);
+    let mut acknowledged = kernel.acknowledged();
+    acknowledged.sort_unstable();
+    assert_eq!(acknowledged, sessions, "each once");
+    assert!(kernel.held.is_empty());
+    assert_eq!(kernel.reports(), suspended);
+    assert_eq!(durable_records(&device.inner), 0);
+}
+
 /// Once the volume is closed, more sessions than the kernel's table holds end without filling it;
 /// a session that wrote is kept, and so is one whose end waited when the volume closed.
 #[test]

@@ -35,6 +35,14 @@ const LINKED: u8 = 1;
 const LONG_NAMED: u8 = 2;
 const MOVED: u8 = 3;
 const OWN: u8 = 4;
+const STREAMED: u8 = 5;
+const FILLING: u8 = 6;
+
+/// `fill` stops here if it never finds the disk full: no lane's disk is larger.
+const FILL_BYTES_MAX: u64 = 64 * 1024 * 1024;
+/// The additions of one unit of `compute`: 0.2 ms natively on the PC this was written on, and about
+/// 2 ms in the guest there (Q3's first run: 6,416 units in 14.2 s, for 28.3e9 ticks).
+const UNIT_STEPS: u64 = 1_000_000;
 
 type Checked<T = ()> = Result<T, SlateFailure>;
 
@@ -132,12 +140,17 @@ impl<S: Syscalls> Lane<'_, S> {
                 SlateRole::Faults => self.faults(&mut client, &writes, root),
                 SlateRole::Session => self.session(&mut client, data, root, page.probe.self_pid),
                 SlateRole::ListAll => self.list_all(&mut client, root),
+                SlateRole::Stream => self.stream(&mut client, data, root, page.probe.self_pid),
+                SlateRole::Peer => self.peer(&mut client, data, root, page.probe.self_pid),
+                SlateRole::Compute => self.compute(),
+                SlateRole::Holder => self.holder(&mut client, data, root),
+                SlateRole::Fill => self.fill(&mut client, data, root),
             }
         });
         // A session that waits must not keep others from starting: the kernel has 32 buffers for all.
         self.release(buffers);
         done?;
-        if role == SlateRole::Session {
+        if matches!(role, SlateRole::Session | SlateRole::Holder) {
             self.enter(SlateStep::Release);
             self.ask(SlateAsk::Release, 0)?;
         }
@@ -276,11 +289,16 @@ impl<S: Syscalls> Lane<'_, S> {
     /// A request answered `Ok`; every answer that is carries the volume's generation.
     fn done(&mut self, send: impl FnMut(&mut S) -> Result<Answer, Error>) -> Checked<Answer> {
         let answer = self.answer(send)?;
+        self.succeeded(answer)?;
+        Ok(answer)
+    }
+
+    fn succeeded(&self, answer: Answer) -> Checked {
         self.expect(answer, V2Status::Ok)?;
         if answer.generation == 0 {
             return Err(self.wrong(0));
         }
-        Ok(answer)
+        Ok(())
     }
 
     /// A request answered `wanted` with nothing returned.
@@ -383,18 +401,31 @@ impl<S: Syscalls> Lane<'_, S> {
         let mut offset = 0;
         while offset < len {
             let count = (len - offset).min(data.len() as u64);
-            let bytes = &mut data.bytes()[..count as usize];
-            for (at, byte) in (offset..).zip(bytes.iter_mut()) {
-                *byte = slate_byte(number, at);
-            }
-            self.done(|sys| {
-                client
-                    .write_at(sys, file, offset, bytes, ANY)
-                    .map(Answer::of)
-            })?;
+            let written = self.write_piece(client, data, file, number, (offset, count))?;
+            self.succeeded(written)?;
             offset += count;
         }
         Ok(())
+    }
+
+    /// One request that writes `count` bytes of content `number` at `offset`, and its answer.
+    fn write_piece(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        data: &mut SharedBuffer,
+        file: V2Target,
+        number: u8,
+        (offset, count): (u64, u64),
+    ) -> Checked<Answer> {
+        let bytes = &mut data.bytes()[..count as usize];
+        for (at, byte) in (offset..).zip(bytes.iter_mut()) {
+            *byte = slate_byte(number, at);
+        }
+        self.answer(|sys| {
+            client
+                .write_at(sys, file, offset, bytes, ANY)
+                .map(Answer::of)
+        })
     }
 
     /// Reads all of `file`: content `number` up to `len`, then zeros up to `end`, and there it ends.
@@ -1176,15 +1207,11 @@ impl<S: Syscalls> Lane<'_, S> {
         root: V2Target,
         pid: u64,
     ) -> Checked {
-        let mut name = [0; SLATE_SESSION_PREFIX.len() + 16];
-        name[..SLATE_SESSION_PREFIX.len()].copy_from_slice(SLATE_SESSION_PREFIX);
-        for (at, digit) in name[SLATE_SESSION_PREFIX.len()..].iter_mut().enumerate() {
-            let value = (pid >> (60 - 4 * at) & 0xF) as u8;
-            *digit = if value < 10 { b'0' } else { b'a' - 10 } + value;
-        }
+        let mut name = [0; 32];
+        let name = pid_name(SLATE_SESSION_PREFIX, pid, &mut name);
         let bytes = SLATE_REQUEST_BYTES as u64;
         self.enter(SlateStep::CreateFile);
-        let file = self.create(client, root, &name, FILE)?.target;
+        let file = self.create(client, root, name, FILE)?.target;
         self.enter(SlateStep::Write);
         self.write(client, data, file, pid as u8, bytes)?;
         self.enter(SlateStep::ReadBack);
@@ -1202,7 +1229,7 @@ impl<S: Syscalls> Lane<'_, S> {
         let temporary = self.temporary(client, root)?;
         self.write(client, data, temporary, pid as u8, bytes)?;
         self.enter(SlateStep::Remove);
-        self.remove(client, root, &name)
+        self.remove(client, root, name)
     }
 
     fn list_all(&mut self, client: &mut StorageV2<'_>, root: V2Target) -> Checked {
@@ -1211,6 +1238,176 @@ impl<S: Syscalls> Lane<'_, S> {
         self.figure(SlateFigure::Names, names);
         Ok(())
     }
+
+    // --- Q3, Q7 and Q6 --------------------------------------------------------------------
+
+    /// Two cases run one on the same disk, so its file is named by its pid, as the peer's are.
+    fn stream(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        data: &mut SharedBuffer,
+        root: V2Target,
+        pid: u64,
+    ) -> Checked {
+        let mut name = [0; 32];
+        self.enter(SlateStep::CreateFile);
+        let name = pid_name(b"stream-", pid, &mut name);
+        let file = self.create(client, root, name, FILE)?.target;
+        self.enter(SlateStep::Write);
+        let bytes = SLATE_REQUEST_BYTES as u64;
+        let mut offset = 0;
+        loop {
+            let written = self.write_piece(client, data, file, STREAMED, (offset, bytes))?;
+            self.succeeded(written)?;
+            offset = (offset + bytes) % SLATE_STREAM_BYTES;
+            match self.ask(SlateAsk::StreamNext, 0)? {
+                SLATE_STREAM_OVER => return Ok(()),
+                SLATE_STREAM_GOES_ON => {}
+                other => return Err(self.wrong(other)),
+            }
+        }
+    }
+
+    fn peer(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        data: &mut SharedBuffer,
+        root: V2Target,
+        pid: u64,
+    ) -> Checked {
+        let mut name = [0; 32];
+        let len = pid_name(b"peer-", pid, &mut name).len();
+        self.enter(SlateStep::CreateFile);
+        let own = self.create(client, root, &name[..len], FILE)?.target;
+        let mut created = 0;
+        loop {
+            match self.ask(SlateAsk::StreamRuns, 0)? {
+                SLATE_STREAM_OVER => return Ok(()),
+                SLATE_TURN_CREATE => {
+                    created += 1;
+                    let mut number = [0; 16];
+                    let number = slate_numbered(b"-", created, &mut number);
+                    let end = len + number.len();
+                    name[len..end].copy_from_slice(number);
+                    self.enter(SlateStep::CreateFile);
+                    let file = self.create(client, root, &name[..end], FILE)?.target;
+                    self.write(client, data, file, OWN, SLATE_PEER_BYTES)?;
+                    self.enter(SlateStep::ReadBack);
+                    self.read(client, file, OWN, SLATE_PEER_BYTES, SLATE_PEER_BYTES)?;
+                }
+                SLATE_TURN_OVERWRITE => {
+                    // Hundreds of these may follow one another: one line for them.
+                    if self.step != SlateStep::Write {
+                        self.enter(SlateStep::Write);
+                    }
+                    self.write(client, data, own, OWN, SLATE_PEER_BYTES)?;
+                }
+                other => return Err(self.wrong(other)),
+            }
+        }
+    }
+
+    /// Stays at the step `setup`, as it does nothing that a step names. A failure's value is a wrong
+    /// sum.
+    fn compute(&mut self) -> Checked {
+        loop {
+            let sum = (0..UNIT_STEPS).fold(0, |sum, n| core::hint::black_box(sum + n));
+            if sum != UNIT_STEPS * (UNIT_STEPS - 1) / 2 {
+                return Err(self.wrong(sum));
+            }
+            if self.ask(SlateAsk::StreamRuns, 0)? == SLATE_STREAM_OVER {
+                return Ok(());
+            }
+        }
+    }
+
+    fn holder(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        data: &mut SharedBuffer,
+        root: V2Target,
+    ) -> Checked {
+        self.enter(SlateStep::Temporary);
+        for _ in 0..SLATE_HOLDER_TEMPORARIES {
+            let temporary = self.temporary(client, root)?;
+            self.write(client, data, temporary, OWN, SLATE_HOLDER_BYTES)?;
+        }
+        Ok(())
+    }
+
+    /// The service may have used the write number of a request it answers `NoSpace`, or not: its
+    /// generation says which, and the write counter goes by that.
+    fn fill(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        data: &mut SharedBuffer,
+        root: V2Target,
+    ) -> Checked {
+        let bytes = SLATE_REQUEST_BYTES as u64;
+        self.enter(SlateStep::Refusals);
+        let mut filler = None;
+        let found = self.done(|sys| {
+            client.lookup(sys, root, SLATE_FILLER_FILE).map(|reply| {
+                filler = V2Record::decode(reply.output)
+                    .map(|(record, _)| (target_of(&record), record.size));
+                Answer::of(reply)
+            })
+        })?;
+        let (filler, size) = filler.ok_or(self.wrong(found.len as u64))?;
+        let appended = self.write_piece(client, data, filler, FILLING, (size, bytes))?;
+        self.expect(appended, V2Status::NoSpace)?;
+        self.enter(SlateStep::Remove);
+        let mut name = [0; 16];
+        for number in 1..=SLATE_SPARE_FILES as u64 {
+            let name = slate_numbered(SLATE_SPARE_PREFIX, number, &mut name);
+            self.remove(client, root, name)?;
+        }
+        // What the files held is free only after housekeeping, and the holders need some of it.
+        self.quiet()?;
+        self.enter(SlateStep::Release);
+        self.ask(SlateAsk::HoldersReady, 0)?;
+
+        self.enter(SlateStep::CreateFile);
+        let file = self.create(client, root, SLATE_FILL_FILE, FILE)?.target;
+        let mut offset = 0;
+        for wave in 1..=SLATE_WAVES {
+            self.enter(SlateStep::Write);
+            loop {
+                let written = self.write_piece(client, data, file, FILLING, (offset, bytes))?;
+                if written.status == V2Status::NoSpace {
+                    break;
+                }
+                self.succeeded(written)?;
+                offset += bytes;
+                if offset >= FILL_BYTES_MAX {
+                    return Err(self.wrong(offset));
+                }
+            }
+            self.enter(SlateStep::Release);
+            self.ask(SlateAsk::EndWave, wave)?;
+        }
+
+        self.enter(SlateStep::Remove);
+        self.remove(client, root, SLATE_FILL_FILE)?;
+        self.quiet()?;
+        self.enter(SlateStep::CreateFile);
+        let file = self.create(client, root, SLATE_OWN_FILE, FILE)?.target;
+        self.enter(SlateStep::Write);
+        self.write(client, data, file, OWN, bytes)?;
+        self.enter(SlateStep::ReadBack);
+        self.read(client, file, OWN, bytes, bytes)
+    }
+}
+
+/// `prefix` and `pid` in 16 hexadecimal digits, in `out`.
+fn pid_name<'n>(prefix: &[u8], pid: u64, out: &'n mut [u8; 32]) -> &'n [u8] {
+    let len = prefix.len() + 16;
+    out[..prefix.len()].copy_from_slice(prefix);
+    for (at, digit) in out[prefix.len()..len].iter_mut().enumerate() {
+        let value = (pid >> (60 - 4 * at) & 0xF) as u8;
+        *digit = if value < 10 { b'0' } else { b'a' - 10 } + value;
+    }
+    &out[..len]
 }
 
 fn target_of(record: &V2Record<'_>) -> V2Target {

@@ -6,14 +6,20 @@
 //! what the service does not serve; the tests ask the service's own code what each really is.
 
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_service_fixtures::slatefs_lane::{
+    slate_numbered, SLATE_FILLER_FILE as FILLER_NAME, SLATE_REQUEST_BYTES,
+    SLATE_SPARE_FILES as SPARE_FILES, SLATE_SPARE_PREFIX,
+};
 use clean_slate_store::slatefs::{
     alias_forward_key, check_orphan_records, check_outcome_records, check_volume_namespace,
-    selector_page, MountOptions, Selector, SlateError, Volume, GENESIS_RESERVED_PAGES,
-    INCOMPAT_ENCRYPTED_EXTENTS, MAX_SESSIONS, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_SLOTS,
+    commit_objects, selector_page, session_end_space, MountOptions, ObjectError, ObjectKind, Scope,
+    Selector, SlateError, Volume, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS, MAX_IO_BYTES,
+    MAX_SESSIONS, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_SLOTS,
 };
 use clean_slate_store::slatefs_probe_disk::{
     format_probe_disk, load_probe_disk, LoadedDisk, ProbeDisk, ProbeDiskError, ProbeLoad,
 };
+use clean_slate_store::slatefs_service::{service_options, ServiceNames};
 
 use crate::m8_fixture::sha256;
 
@@ -34,6 +40,12 @@ const USED: ProbeLoad = ProbeLoad {
 /// What [`LaneDisk::OtherData`] holds after two zero sectors.
 const OTHER_DATA: &[u8] = b"Another system's data, which the storage service must not erase.\n";
 
+/// What one write puts into the files of [`LaneDisk::NearlyFull`]; a spare file is one piece.
+static PIECE: [u8; MAX_IO_BYTES] = [0x46; MAX_IO_BYTES];
+const _: () = assert!(MAX_IO_BYTES == SLATE_REQUEST_BYTES);
+/// The pieces of the filler in one commit, until the disk is nearly full.
+const PIECES_PER_COMMIT: usize = 4;
+
 /// The disks of `test-slatefs-service`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LaneDisk {
@@ -51,6 +63,9 @@ pub(crate) enum LaneDisk {
     Encrypted,
     /// Q8b: a used volume without both copies of its newest selector.
     NewestSelectorLost,
+    /// Q6: [`LaneDisk::Clean`] with [`SPARE_FILES`] files and a filler in the probe's folder, just
+    /// below the space the service keeps for session ends.
+    NearlyFull,
 }
 
 /// A disk's bytes and the IDs of what was put on it, before any damage.
@@ -86,6 +101,7 @@ impl LaneDisk {
         match self {
             Self::Clean => return Ok(clean()?.bytes),
             Self::OtherData => return Ok(other_data()),
+            Self::NearlyFull => return nearly_full(),
             _ => {}
         }
         let mut bytes = loaded(&USED)?.bytes;
@@ -147,6 +163,60 @@ fn other_data() -> Vec<u8> {
         *byte = *data;
     }
     bytes
+}
+
+/// The name of spare file `index` of [`LaneDisk::NearlyFull`], from 1.
+fn spare_name(index: usize) -> String {
+    let mut out = [0; 16];
+    let name = slate_numbered(SLATE_SPARE_PREFIX, index as u64, &mut out);
+    String::from_utf8_lossy(name).into_owned()
+}
+
+/// Makes [`LaneDisk::NearlyFull`]. Commits without the coordinator keep no reserve, so the filler
+/// can go below it.
+fn nearly_full() -> Result<Vec<u8>, String> {
+    let objects = |error: ObjectError| format!("the disk was not filled: {error:?}");
+    let (disk, made) = format()?;
+    let mut volume = Volume::mount(disk, MountOptions::default())
+        .map_err(|refused| format!("the volume does not mount: {:?}", refused.error))?;
+    let folder = made.probe;
+    let scope = Scope::folder(folder.dataset, folder.object, folder.epoch);
+    for index in 1..=SPARE_FILES {
+        let name = spare_name(index);
+        commit_objects(&mut volume, &ServiceNames, |writer| {
+            let name = name.as_bytes();
+            let file = writer.create(&scope, folder.object, name, ObjectKind::File, None)?;
+            writer.write_at(&scope, file.id, file.epoch, 0, &PIECE, None)
+        })
+        .map_err(objects)?;
+    }
+    let (filler, _) = commit_objects(&mut volume, &ServiceNames, |writer| {
+        writer.create(&scope, folder.object, FILLER_NAME, ObjectKind::File, None)
+    })
+    .map_err(objects)?;
+    let many = (2 * PIECES_PER_COMMIT * MAX_IO_BYTES / PAGE_SIZE) as u64;
+    let mut offset = 0;
+    loop {
+        let space = session_end_space(volume.allocator(), service_options().max_temporaries);
+        if !space.is_met() {
+            return Ok(volume.into_device().bytes);
+        }
+        // One at a time near the end, to stop just below the line.
+        let pieces = if space.available >= space.required + many {
+            PIECES_PER_COMMIT
+        } else {
+            1
+        };
+        commit_objects(&mut volume, &ServiceNames, |writer| {
+            for piece in 0..pieces {
+                let at = offset + (piece * MAX_IO_BYTES) as u64;
+                writer.write_at(&scope, filler.id, filler.epoch, at, &PIECE, None)?;
+            }
+            Ok(())
+        })
+        .map_err(objects)?;
+        offset += (pieces * MAX_IO_BYTES) as u64;
+    }
 }
 
 /// Where copy `copy` of selector slot `slot` is.
@@ -666,6 +736,62 @@ mod tests {
             assert!(service.is_open(), "slot {slot} copy {copy}");
             assert!(!scrub(bytes).unwrap().redundant, "slot {slot} copy {copy}");
         }
+    }
+
+    /// Q6: the service warns once and refuses growth, but takes the deletes, and then has room.
+    #[test]
+    fn the_nearly_full_disk_takes_deletes_but_no_write_before_them() {
+        // Twice at once: each takes seconds in this build.
+        let again = std::thread::spawn(|| LaneDisk::NearlyFull.image().unwrap());
+        let bytes = LaneDisk::NearlyFull.image().unwrap();
+        assert_eq!(bytes.len(), DISK_BYTES);
+        assert!(again.join().unwrap() == bytes, "built the same");
+        let figures = scrub(bytes.clone()).unwrap();
+        assert!(figures.redundant);
+        assert_eq!(
+            (figures.boot_epoch, figures.outcome_records, figures.orphans),
+            (0, 0, 0)
+        );
+
+        let disk = Watched::new(bytes);
+        let mut service = Service::start(disk.clone(), None, AliasScopes);
+        let notices = service.take_notices();
+        let [Notice::Serving { .. }, Notice::BelowSessionEndReserve(space)] = notices[..] else {
+            panic!("{notices:?}");
+        };
+        // Less than one piece and its tree pages below.
+        assert!((1..32).contains(&space.shortfall()), "{space:?}");
+
+        let in_folder = |op, sequence| V2Header {
+            sequence,
+            object_id: STORAGE_PROBE_FOLDER_ID,
+            ..V2Header::new(op)
+        };
+        let (status, found) = send(&mut service, 1, in_folder(V2Op::Lookup, 0), FILLER_NAME);
+        assert_eq!(status, V2Status::Ok);
+        let filler = V2Record::decode(&found).unwrap().0;
+        let append = |sequence| V2Header {
+            sequence,
+            object_id: filler.id,
+            epoch: filler.epoch,
+            arg: filler.size,
+            ..V2Header::new(V2Op::WriteAt)
+        };
+        let refused = send(&mut service, 1, append(1), &PIECE).0;
+        assert_eq!(refused, V2Status::NoSpace);
+        // Another session, as the refusal may have used the first one's number.
+        for index in 1..=SPARE_FILES {
+            let remove = in_folder(V2Op::Remove, index as u64);
+            let name = spare_name(index);
+            let removed = send(&mut service, 2, remove, name.as_bytes()).0;
+            assert_eq!(removed, V2Status::Ok, "{name}");
+        }
+        while service.idle() {}
+        let written = send(&mut service, 2, append(SPARE_FILES as u64 + 1), &PIECE).0;
+        assert_eq!(written, V2Status::Ok);
+        assert_eq!(service.take_notices(), []);
+        drop(service);
+        assert_eq!(scrub(disk.bytes()).unwrap().orphans, 0);
     }
 
     /// The gate's disk: the folder lists as many names as the image says, after two boots.

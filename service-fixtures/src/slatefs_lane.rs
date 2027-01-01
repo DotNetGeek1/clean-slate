@@ -36,8 +36,9 @@
 //! # What a role asks
 //!
 //! A [`SlateAsk`] is the same call, and the role goes on once it is answered. The kernel must not
-//! block in it, but for [`SlateAsk::Release`], where it may keep the caller for less than
-//! [`SLATE_ASK_LIMIT_NS`]. It answers:
+//! block in it, but for [`SlateAsk::Release`], [`SlateAsk::StreamRuns`], [`SlateAsk::HoldersReady`]
+//! and [`SlateAsk::EndWave`], where it may keep the caller for less than [`SLATE_ASK_LIMIT_NS`]. It
+//! answers:
 //!
 //! - `EAGAIN` while what was asked is not done yet: the role sleeps [`SLATE_ASK_PAUSE_NS`] and asks again
 //!   with the same argument, for [`SLATE_ASK_LIMIT_NS`] at most. So the kernel starts the work at
@@ -66,6 +67,12 @@
 //! | Q9c | `list-all`, then `session`, as many at once as the tables allow, and again until at least [`SLATE_SESSIONS_MIN`] have passed, then `list-all` | Answers [`SlateAsk::Release`] once no more can be started |
 //! | Q10 | `leave-temporary`, named once; the kernel runs it again for each round | Fails block write N of the clean-up after each exit, N from 1 until a clean-up makes fewer, then of one more clean-up the first write of two tries. Prints [`SLATE_CLEANUP_LINE`] a round: N, the acknowledgements and the real waits are the kernel's to count, as the role's process is gone |
 //! | Q13 | `faults` on a fresh disk | Fails the writes it is asked to, and checks the sum at [`SlateAsk::LimitHeld`] |
+//! | Q3 | `stream`, `peer` and `compute` at once, on a fresh disk | Ends the stream after [`SLATE_STREAM_WRITES`] writes. Prints [`SLATE_PROGRESS_LINE`] |
+//! | Q7, in Q3's boot | `stream` and `peer`; beside them `holder`, one started after another, [`SLATE_ENDING_PROGRAMS`] in [`SLATE_ENDING_ROUNDS`] rounds | Releases a round's holders together and lets the peer overwrite. The next round starts once every end is acknowledged, the processes are gone and the peer has had one write of this round answered `Ok`. Ends the stream after the last round. Prints [`SLATE_MANY_ENDS_LINE`] |
+//! | Q6 | `fill` on the nearly full disk; beside it `holder`, one started after another, [`SLATE_WAVE_PROGRAMS`] for each of [`SLATE_WAVES`] waves | Releases a wave's holders at [`SlateAsk::EndWave`]; in the last wave block reads fail for a time. Prints [`SLATE_FULL_DISK_LINE`] a wave |
+//!
+//! Q3, Q7 and Q6 are the load scripts of [`SLATE_SCRIPTS_FILE`]: the roles file names no role, and
+//! the kernel starts the programs itself. It prints the figures and the host judges them.
 //!
 //! Q8a and Q12 run no role: the service exits before it serves, and the system image has its own
 //! programs.
@@ -172,6 +179,25 @@ codes! {
         Session = 12, "session";
         /// Q9c. Lists the probe's folder to its end and says how many names it holds.
         ListAll = 13, "list-all";
+        // 14, the letter `n`, and 0x2B below stay free: tests take them for no role and no ask.
+        /// Q3 and Q7. Creates a file of [`SLATE_STREAM_BYTES`] and writes it
+        /// [`SLATE_REQUEST_BYTES`] at a time, from the start again after its end. Asks
+        /// [`SlateAsk::StreamNext`] after each write.
+        Stream = 15, "stream";
+        /// Q3 and Q7. Asks [`SlateAsk::StreamRuns`] before each turn: creates a small file and reads
+        /// from it, or writes [`SLATE_PEER_BYTES`] over its own file, until the stream is over.
+        Peer = 16, "peer";
+        /// Q3. Arithmetic in short units, with no storage request. Asks [`SlateAsk::StreamRuns`]
+        /// after each unit until the stream is over.
+        Compute = 17, "compute";
+        /// Q7 and Q6. Makes [`SLATE_HOLDER_TEMPORARIES`] temporaries of [`SLATE_HOLDER_BYTES`],
+        /// gives its buffers back, and stays until [`SlateAsk::Release`] is answered.
+        Holder = 18, "holder";
+        /// Q6, on the nearly full disk. An append to [`SLATE_FILLER_FILE`] finds no space; the spare
+        /// files can be deleted; then [`SlateAsk::HoldersReady`]. For each wave it writes
+        /// [`SLATE_FILL_FILE`] until there is no space and asks [`SlateAsk::EndWave`]. At the end it
+        /// deletes that file, and after [`SlateAsk::Quiet`] a new file can be written and read back.
+        Fill = 19, "fill";
     }
 }
 
@@ -306,8 +332,30 @@ codes! {
         LimitHeld = 0x29, "limit-held";
         /// Answered once no more programs can be started beside the ones waiting here.
         Release = 0x2A, "release";
+        /// Whether [`SlateRole::Stream`] makes one more write: [`SLATE_STREAM_OVER`] or
+        /// [`SLATE_STREAM_GOES_ON`].
+        StreamNext = 0x2C, "stream-next";
+        /// What [`SlateRole::Peer`] does next: [`SLATE_STREAM_OVER`], [`SLATE_TURN_CREATE`] or
+        /// [`SLATE_TURN_OVERWRITE`]. It waits while it has no answer. To [`SlateRole::Compute`]
+        /// every answer but the first says that the stream still runs.
+        StreamRuns = 0x2D, "stream-runs";
+        /// Answered once the holders of all waves of Q6 wait for their release; the first call has
+        /// them started.
+        HoldersReady = 0x2E, "holders-ready";
+        /// Has the holders of one wave of Q6 released. The argument is the wave, from 1. Answered
+        /// once they are gone, their ends are acknowledged and the service is quiet.
+        EndWave = 0x2F, "end-wave";
     }
 }
+
+/// [`SlateAsk::StreamNext`] and [`SlateAsk::StreamRuns`]: no more writes of the stream.
+pub const SLATE_STREAM_OVER: u64 = 0;
+/// [`SlateAsk::StreamNext`]: one more write.
+pub const SLATE_STREAM_GOES_ON: u64 = 1;
+/// [`SlateAsk::StreamRuns`]: create a small file and read from it.
+pub const SLATE_TURN_CREATE: u64 = 1;
+/// [`SlateAsk::StreamRuns`]: one write over the peer's own file.
+pub const SLATE_TURN_OVERWRITE: u64 = 2;
 
 /// [`SlateAsk::HoldResult`]: the request completed before the hold.
 pub const SLATE_HOLD_NOT_REACHED: u64 = 0;
@@ -491,6 +539,24 @@ pub const fn slate_role_of(letter: u8) -> Option<SlateRole> {
     SlateRole::from_code((letter - b'a') as u64 + 1)
 }
 
+/// QEMU's `fw_cfg` file that names the load scripts the test kernel runs, in order, with commas
+/// between them. A boot without one has no such file.
+pub const SLATE_SCRIPTS_FILE: &str = "opt/clean-slate/slatefs-load";
+/// Q3, Q7 and Q6 in [`SLATE_SCRIPTS_FILE`].
+pub const SLATE_SCRIPT_PROGRESS: &str = "progress";
+pub const SLATE_SCRIPT_MANY_ENDS: &str = "many-ends";
+pub const SLATE_SCRIPT_FULL_DISK: &str = "full-disk";
+
+/// What the kernel's line with the figures of Q3 starts with; `key=value` fields follow, here and in
+/// the two below. The host's judge (`xtask/src/slatefs_service_lane.rs`) fixes which, and their
+/// order.
+pub const SLATE_PROGRESS_LINE: &str = "[SLATE] progress ";
+/// The same of Q7. Its `peer` counts the peer's writes answered `Ok` while ends were waited for, so
+/// not the one it makes before the first round.
+pub const SLATE_MANY_ENDS_LINE: &str = "[SLATE] many-ends ";
+/// The same of one wave of Q6.
+pub const SLATE_FULL_DISK_LINE: &str = "[SLATE] full-disk ";
+
 /// What the kernel's line starts with when it restarts a held service: the block write, from 1,
 /// after which it was held follows.
 pub const SLATE_RESTART_LINE: &str = "[SLATE] restart after-write=";
@@ -599,6 +665,30 @@ pub const SLATE_SESSION_PREFIX: &[u8] = b"session-";
 /// The least number of sessions Q9c runs.
 pub const SLATE_SESSIONS_MIN: usize = 60;
 
+/// The writes of [`SlateRole::Stream`] that fill its file. Q3 ends the stream there; in Q7 it goes on
+/// until the last end is acknowledged.
+pub const SLATE_STREAM_WRITES: u64 = 128;
+pub const SLATE_STREAM_BYTES: u64 = SLATE_STREAM_WRITES * SLATE_REQUEST_BYTES as u64;
+/// What [`SlateRole::Peer`] writes over its own file in one turn.
+pub const SLATE_PEER_BYTES: u64 = 4096;
+/// The temporaries of one [`SlateRole::Holder`], and the bytes of each.
+pub const SLATE_HOLDER_TEMPORARIES: u64 = 4;
+pub const SLATE_HOLDER_BYTES: u64 = 4096;
+/// Q7: the holders that end during the stream, and the rounds they end in, equally many in each.
+pub const SLATE_ENDING_PROGRAMS: u64 = 60;
+pub const SLATE_ENDING_ROUNDS: u64 = 4;
+/// Q6: the waves, and the holders that end in each.
+pub const SLATE_WAVES: u64 = 2;
+pub const SLATE_WAVE_PROGRAMS: u64 = 4;
+
+/// The files in the probe's folder on Q6's disk: `spare-001` and so on, of [`SLATE_REQUEST_BYTES`]
+/// each, for [`SlateRole::Fill`] to delete, and the one that fills the disk.
+pub const SLATE_SPARE_PREFIX: &[u8] = b"spare-";
+pub const SLATE_SPARE_FILES: usize = 24;
+pub const SLATE_FILLER_FILE: &[u8] = b"filler.bin";
+/// The file [`SlateRole::Fill`] makes there and fills what is left with.
+pub const SLATE_FILL_FILE: &[u8] = b"fill.bin";
+
 /// How long [`SlateRole::Faults`] waits first, for all 16 report tokens to be back (one a second).
 pub const SLATE_TOKENS_BACK_NS: u64 = 17_000_000_000;
 /// How many reports must be dropped before it waits for a token. Two in a row show that they are
@@ -616,6 +706,7 @@ pub const SLATE_TOKEN_NS: u64 = 3_000_000_000;
 const _: () = assert!(
     SLATE_FIRST_HOLD + SLATE_HOLDS_MAX < 1000 && SLATE_LOAD_FILES + SLATE_DAMAGE_WRITES_MAX < 1000
 );
+const _: () = assert!(SLATE_SPARE_FILES < 1000 && SLATE_ENDING_PROGRAMS % SLATE_ENDING_ROUNDS == 0);
 
 /// `prefix` and `number`, under 1,000, in three digits, in `out`.
 pub fn slate_numbered<'n>(prefix: &[u8], number: u64, out: &'n mut [u8; 16]) -> &'n [u8] {
@@ -851,6 +942,48 @@ mod tests {
         let mut out = [0; 16];
         assert_eq!(slate_numbered(SLATE_HELD_PREFIX, 1, &mut out), b"held-001");
         assert_eq!(slate_numbered(SLATE_LOAD_PREFIX, 80, &mut out), b"load-080");
+    }
+
+    /// The load cases' codes, letters, words and names are the ones their design fixes.
+    #[test]
+    fn the_load_cases_have_their_codes_and_names() {
+        for (letter, name) in [
+            (b'o', "stream"),
+            (b'p', "peer"),
+            (b'q', "compute"),
+            (b'r', "holder"),
+            (b's', "fill"),
+        ] {
+            assert_eq!(slate_role_of(letter).map(SlateRole::name), Some(name));
+        }
+        for (code, ask) in [
+            (0x2C, SlateAsk::StreamNext),
+            (0x2D, SlateAsk::StreamRuns),
+            (0x2E, SlateAsk::HoldersReady),
+            (0x2F, SlateAsk::EndWave),
+        ] {
+            assert_eq!(SlateAsk::from_code(code), Some(ask));
+        }
+        let scripts = [
+            SLATE_SCRIPT_PROGRESS,
+            SLATE_SCRIPT_MANY_ENDS,
+            SLATE_SCRIPT_FULL_DISK,
+        ];
+        assert_eq!(scripts.join(","), "progress,many-ends,full-disk");
+        for (script, line) in scripts.into_iter().zip([
+            SLATE_PROGRESS_LINE,
+            SLATE_MANY_ENDS_LINE,
+            SLATE_FULL_DISK_LINE,
+        ]) {
+            assert_eq!(line, format!("[SLATE] {script} "));
+        }
+        for name in [SLATE_FILLER_FILE, SLATE_FILL_FILE] {
+            assert_eq!(validate_v2_name(name), Ok(()));
+        }
+        let mut out = [0; 16];
+        let last = slate_numbered(SLATE_SPARE_PREFIX, SLATE_SPARE_FILES as u64, &mut out);
+        assert_eq!(last, b"spare-024");
+        assert_eq!(SLATE_STREAM_BYTES, 8 * 1024 * 1024);
     }
 
     /// The probe's folder is none of the IDs it must not reach.
