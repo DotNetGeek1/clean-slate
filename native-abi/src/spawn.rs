@@ -27,11 +27,12 @@
 //! | WAIT: a [`ChildStatus`] word | [`ChildStatus::Running`], or how it ended; an ended child's handle is then released |
 //! | BIND_WAKE, STOP: `0` | done (STOP: the child is ended; WAIT reports [`ChildStatus::Stopped`]) |
 //! | `STATUS_ENOENT` | START: no program by that name, in the table or installed |
+//! | `STATUS_EIO` | START: no program by that name in the table, and whether an app of that name is installed is not known: the storage service failed to look up its install record, or has run but is not running now (not audited) |
 //! | `STATUS_EACCES` | START: the caller may not spawn, or lacks a grant it names or the installed app would get, or the installed app asks for a grant its installer did not allow (each audited) |
 //! | `STATUS_EAGAIN` | START: the kernel's child table or scheduler is full, another installed app is loading, or a running program has the installed app's number under another name |
 //! | `STATUS_ETIMEDOUT` | START: reading the installed app took longer than the kernel allows (10 s) |
 //! | `STATUS_EBADF` | WAIT, BIND_WAKE, STOP: not a handle of a child the caller started, or already released |
-//! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block; START: an installed app whose record or package fails the kernel's checks |
+//! | `STATUS_EINVAL` | an unknown op or grant bit, a reserved register non-zero, a malformed name or argument block; START: an installed app whose record or package fails the kernel's checks, or cannot be read, or any app while another installed app's record cannot be read |
 //!
 //! **Installed apps (#446).** A name the program table does not have is looked up in the apps
 //! folder ([`crate::apps`]). The kernel reads the app's install record and package itself,
@@ -76,17 +77,17 @@
 //! installed app, or as many tickets are pending as the loader's line has places (8, at most 4
 //! for one manifest row). Otherwise it returns a ticket. Every other outcome START has arrives
 //! through LOAD_RESULT, with START's status and audit record: a [`ChildHandle`] (a program-table
-//! program is started at once, and its handle waits there), `STATUS_ENOENT`, `STATUS_EAGAIN`,
-//! `STATUS_ETIMEDOUT`, `STATUS_EINVAL` for an installed app's record or package, and
-//! `STATUS_EACCES` for its grants. Each time a queued start asks for the loader, the kernel checks
-//! again what a waiting START checks when it asks again (the caller may still pass on the
-//! grants it named, the child table has room, the storage service is there) and refuses it the
-//! same way. A queued start's load begins only in its caller's own LOAD_RESULT: when the loader
-//! frees with it first in line, the kernel keeps the turn for it and sets its bit. The kept turn
-//! and the load share one load's time: the load must end 10 s after the loader freed. A turn not
-//! taken by then is given up, and the start ends with `STATUS_ETIMEDOUT` there and then. A ticket whose outcome is
-//! known but unread holds no place in the line and counts
-//! toward neither bound; it is released when read or when its caller ends.
+//! program is started at once, and its handle waits there), `STATUS_ENOENT`, `STATUS_EIO`,
+//! `STATUS_EAGAIN`, `STATUS_ETIMEDOUT`, `STATUS_EINVAL` for an installed app's record or package
+//! or another app's unreadable record, and `STATUS_EACCES` for its grants. Each time a queued
+//! start asks for the loader, the kernel checks again what a waiting START checks when it asks
+//! again (the caller may still pass on the grants it named, the child table has room, the storage
+//! service is there) and refuses it the same way. A queued start's load begins only in its
+//! caller's own LOAD_RESULT: when the loader frees with it first in line, the kernel keeps the
+//! turn for it and sets its bit. The kept turn and the load share one load's time: the load must
+//! end 10 s after the loader freed. A turn not taken by then is given up, and the start ends with
+//! `STATUS_ETIMEDOUT` there and then. A ticket whose outcome is known but unread holds no place in
+//! the line and counts toward neither bound; it is released when read or when its caller ends.
 //!
 //! BIND_LOAD returns 0. LOAD_RESULT and BIND_LOAD return `STATUS_EBADF` for a ticket that is not
 //! the caller's or has been released.
@@ -218,7 +219,8 @@ pub mod package_refusal {
     pub const STACK: u64 = 16;
     /// A running program has the number under another name.
     pub const PROGRAM_IN_USE: u64 = 17;
-    /// The record is there but a file could not be read whole.
+    /// The record is there but a file could not be read whole, or another installed app's
+    /// record could not be read, so the name and number checks could not be made.
     pub const UNREADABLE: u64 = 18;
     /// The manifest asks for more heap or stack pages than the install record approved (#563).
     pub const MEMORY_NOT_APPROVED: u64 = 19;

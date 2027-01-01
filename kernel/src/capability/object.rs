@@ -1831,6 +1831,17 @@ fn queue_mut() -> &'static mut ObjectRequestQueue {
     unsafe { &mut *OBJECT_REQUEST_QUEUE.get() }
 }
 
+/// The storage service's side for other modules' host tests: takes the next request and
+/// completes it with `status` and `payload`.
+#[cfg(test)]
+#[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
+pub(crate) fn serve_next_for_tests(status: u64, payload: &[u8]) {
+    let request = queue_mut().service_next().expect("pending request");
+    queue_mut()
+        .service_complete(request.request_id, status, payload)
+        .expect("complete");
+}
+
 fn holder_holds_object_service_role(holder: HolderId) -> bool {
     let role = ResourceRef::object(OBJECT_SERVICE_ROLE_ID);
     with_capability_space(|table| {
