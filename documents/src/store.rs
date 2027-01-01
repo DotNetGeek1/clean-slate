@@ -445,7 +445,8 @@ impl<S: Syscalls> Store for DocStore<S> {
     }
 
     fn delete(&mut self, name: &[u8]) -> Result<(), Error> {
-        // At a stop, a delete only removes the file a rescue save made and could not write.
+        // At a stop, a delete only removes the empty file made for a rescue save that failed for
+        // certain (`App::stop`, #822).
         self.sys.step = Step::Cleanup;
         if let Some(folder) = self.folder {
             self.file(folder, name)?;

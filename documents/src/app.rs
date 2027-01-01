@@ -819,14 +819,16 @@ impl App {
     /// there is room, as for a Documents file's recovery: when `create` refuses for space, or
     /// every candidate is taken, nothing is written (`ENOSPC`) and the text is lost, since the
     /// app has no other place to put it. A file made whose write then fails is removed again
-    /// (best effort), so the next stop does not skip its name.
+    /// (best effort), so the next stop does not skip its name; but not after
+    /// [`SAVE_UNCONFIRMED`] (#822): the file may hold the whole text, and be its only copy. After
+    /// any other error it is as `create` made it, empty ([`Store::write`]).
     fn recover_other(&mut self, name: Name, store: &mut dyn Store) -> Result<(), Error> {
         for n in 1..=DIRECTORY_MAX_ENTRIES + 1 {
             let candidate = name.other_recovery(n);
             match store.create(candidate.as_bytes()) {
                 Ok(()) => {
                     let written = store.write(candidate.as_bytes(), self.editor.bytes());
-                    if written.is_err() {
+                    if written.is_err_and(|error| error != SAVE_UNCONFIRMED) {
                         let _ = store.delete(candidate.as_bytes());
                     }
                     return written;

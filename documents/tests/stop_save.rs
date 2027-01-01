@@ -64,12 +64,14 @@ struct Sim {
     taken: Vec<Taken>,
     /// From this request on (counted from 1), no place until this time.
     busy: Option<(usize, u64)>,
+    /// The first refusal at or after this time is the last one.
+    last_refusal_ns: u64,
     refused: usize,
     /// Refusals since the last sleep.
     refused_at_once: usize,
     sleeps: usize,
     sleep_fails: bool,
-    unclear: Option<(usize, Unclear)>,
+    unclear: Vec<(usize, Unclear)>,
     unclear_id: Option<u64>,
     no_buffers: bool,
 }
@@ -89,6 +91,9 @@ impl Sim {
             self.refused_at_once += 1;
             assert!(self.refused_at_once <= 4, "request {number}: no sleep");
             self.refused += 1;
+            if self.now_ns >= self.last_refusal_ns {
+                self.busy = None;
+            }
             return STATUS_EAGAIN;
         }
         self.taken.push(Taken {
@@ -97,7 +102,7 @@ impl Sim {
             buffer: submit.buffer != 0,
         });
         self.now_ns += self.cost_ns;
-        let unclear = self.unclear.filter(|(at, _)| *at == number);
+        let unclear = self.unclear.iter().copied().find(|(at, _)| *at == number);
         if let Some((_, Unclear::NotCarriedOut)) = unclear {
             self.unclear_id = Some(u64::MAX / 2);
             return u64::MAX / 2;
@@ -215,11 +220,12 @@ fn sim() -> Sim {
         cost_ns: MS,
         taken: Vec::new(),
         busy: None,
+        last_refusal_ns: u64::MAX,
         refused: 0,
         refused_at_once: 0,
         sleeps: 0,
         sleep_fails: false,
-        unclear: None,
+        unclear: Vec::new(),
         unclear_id: None,
         no_buffers: false,
     }
@@ -514,11 +520,11 @@ fn an_unclear_answer_is_never_repeated() {
             for unclear in [Unclear::CarriedOut, Unclear::NotCarriedOut] {
                 let when = format!("{rescue:?} request {n} {unclear:?}");
                 let mut before = setup(rescue, len);
-                before.store.sys_mut().unclear = Some((n, unclear));
+                before.store.sys_mut().unclear = vec![(n, unclear)];
                 let saved_before = before.app.stop(&mut before.store) == 1;
 
                 let mut setup = setup(rescue, len);
-                setup.store.sys_mut().unclear = Some((n, unclear));
+                setup.store.sys_mut().unclear = vec![(n, unclear)];
                 assert_eq!(setup.stop(), saved_before, "{when}");
                 let taken = setup.sim().taken.clone();
                 assert_eq!(taken, before.sim().taken, "{when}");
@@ -554,7 +560,7 @@ fn an_unclear_rename_beside_busy_programs_is_looked_up_not_repeated() {
                 u64::MAX
             };
             let sim = setup.store.sys_mut();
-            sim.unclear = Some((rename, unclear));
+            sim.unclear = vec![(rename, unclear)];
             sim.busy = Some((rename + 1, until));
             assert_eq!(setup.stop(), saved && place_comes, "{when}");
             let count = |op| setup.sim().taken.iter().filter(|t| t.op == op).count();
@@ -575,6 +581,67 @@ fn an_unclear_rename_beside_busy_programs_is_looked_up_not_repeated() {
                 let lines = setup.app.take_lines();
                 assert_eq!(lines[0], "[DOC ] error op=recover status=pending\n");
             }
+        }
+    }
+}
+
+/// #822: when the save of a file from elsewhere could not be confirmed, the file made for it may
+/// hold the whole text, and be its only copy: it is kept.
+#[test]
+fn a_rescue_not_confirmed_keeps_the_file_that_may_hold_the_text() {
+    let rename = Rescue::Other.requests(MIB);
+    let not_confirmed = [
+        "[DOC ] error op=recover-other status=pending\n",
+        "[DOC ] stop saved=0\n",
+    ];
+    // The rename is staged and its commit fails. Then the second commit, after the lookup, fails
+    // as well, or the queue has no place for the lookup or for that commit until the save has
+    // just given up on it: a delete would find one.
+    for (also_unclear, busy_from) in [(true, None), (false, Some(1)), (false, Some(2))] {
+        let when = format!("also_unclear={also_unclear} busy_from={busy_from:?}");
+        let mut setup = setup(Rescue::Other, MIB);
+        let sim = setup.store.sys_mut();
+        sim.unclear = vec![(rename, Unclear::CarriedOut)];
+        if also_unclear {
+            sim.unclear.push((rename + 2, Unclear::NotCarriedOut));
+        }
+        sim.busy = busy_from.map(|after| (rename + after, u64::MAX));
+        sim.last_refusal_ns = setup.deadline_ns - EXIT_MARGIN_NS;
+        assert!(!setup.stop(), "{when}");
+        assert_eq!(setup.app.take_lines(), not_confirmed, "{when}");
+        assert!(setup.sim().busy.is_none(), "{when}");
+        setup.others_commit();
+        setup.assert_saved(&when);
+        setup.assert_old_files_whole(&when);
+    }
+}
+
+/// #822: a save that failed for certain leaves no empty file, when there is a place in time.
+#[test]
+fn a_rescue_refused_for_certain_leaves_no_empty_file() {
+    // From the file made for it to the rename: storage fails the request, or never takes it.
+    for n in 2..=Rescue::Other.requests(MIB) {
+        for refused in [false, true] {
+            let when = format!("request {n} refused={refused}");
+            let mut setup = setup(Rescue::Other, MIB);
+            let until = setup.deadline_ns - CLEANUP_MARGIN_NS + 50 * MS;
+            let sim = setup.store.sys_mut();
+            if refused {
+                sim.busy = Some((n, until));
+            } else {
+                sim.unclear = vec![(n, Unclear::NotCarriedOut)];
+            }
+            let saved = setup.stop();
+            // The third is the lookup of the old file's length, which a save can do without.
+            assert_eq!(saved, n == 3 && !refused, "{when}");
+            setup.others_commit();
+            if saved {
+                setup.assert_saved(&when);
+            } else {
+                assert_eq!(setup.file(b"notes.other.unsaved"), None, "{when}");
+                assert_eq!(setup.file(SAVE_TEMP), None, "{when}");
+            }
+            setup.assert_old_files_whole(&when);
         }
     }
 }
