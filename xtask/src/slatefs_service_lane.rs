@@ -33,11 +33,12 @@ use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan,
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_letter, SlateRole, SLATE_BLOCK_HOOK_MARKER, SLATE_BOOT_FAIL, SLATE_BOOT_PASS,
     SLATE_CLEANUP_LINE, SLATE_CLOSED_PROGRAMS, SLATE_COUNTS_LINE,
-    SLATE_ENDING_PROGRAMS as ENDING_PROGRAMS, SLATE_FULL_DISK_LINE as FULL_DISK_LINE,
-    SLATE_LAUNCHER_MARKER, SLATE_MANY_ENDS_LINE as MANY_ENDS_LINE, SLATE_NO_ROLES,
-    SLATE_PROGRESS_LINE as PROGRESS_LINE, SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_SCRIPTS_FILE,
-    SLATE_SCRIPT_FULL_DISK, SLATE_SCRIPT_MANY_ENDS, SLATE_SCRIPT_PROGRESS,
-    SLATE_STREAM_WRITES as STREAM_WRITES, SLATE_WAVE_PROGRAMS as WAVE_PROGRAMS,
+    SLATE_ENDING_PROGRAMS as ENDING_PROGRAMS, SLATE_ENDING_ROUNDS,
+    SLATE_FULL_DISK_LINE as FULL_DISK_LINE, SLATE_LAUNCHER_MARKER,
+    SLATE_MANY_ENDS_LINE as MANY_ENDS_LINE, SLATE_NO_ROLES, SLATE_PROGRESS_LINE as PROGRESS_LINE,
+    SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_SCRIPTS_FILE, SLATE_SCRIPT_FULL_DISK,
+    SLATE_SCRIPT_MANY_ENDS, SLATE_SCRIPT_PROGRESS, SLATE_STREAM_WRITES as STREAM_WRITES,
+    SLATE_WAVE_PROGRAMS as WAVE_PROGRAMS,
 };
 use clean_slate_service_fixtures::{DiskRefusal, STORAGE_SERVICE_RESULT_OK};
 
@@ -95,6 +96,8 @@ const LONGEST_WAIT_MAX: u64 = 64;
 const FLUSHES_MIN: u64 = 6;
 /// Q7: 15 programs waiting to end, the writer and the peer.
 const MOST_TRACKED_MIN: u64 = 17;
+/// Q7: the peer's writes, one in each round: with none the clean-up was not under its load.
+const PEER_WRITES_MIN: u64 = SLATE_ENDING_ROUNDS;
 /// Q6: three housekeeping steps before the suspension and three idle steps after it, each with one
 /// failed read at least. On the host a step had 12.
 const FAILED_READS_MIN: u64 = 6;
@@ -590,6 +593,7 @@ struct ManyEnds {
     /// Ends acknowledged with no wait of the service that timed out in between.
     under_load: u64,
     stream: u64,
+    /// Writes of the peer answered `Ok` while ends were waited for.
     peer: u64,
     most_tracked: u64,
     refused_clients: u64,
@@ -1357,6 +1361,10 @@ fn check_many_ends(ends: &ManyEnds, found: &mut Findings) {
     found.require(ends.stream >= STREAM_WRITES, || {
         let stream = ends.stream;
         format!("Q7: {stream} writes of the stream, under {STREAM_WRITES}")
+    });
+    found.require(ends.peer >= PEER_WRITES_MIN, || {
+        let peer = ends.peer;
+        format!("Q7: {peer} writes of the peer, under {PEER_WRITES_MIN}")
     });
     found.require(ends.most_tracked >= MOST_TRACKED_MIN, || {
         let tracked = ends.most_tracked;
@@ -2556,6 +2564,15 @@ mod tests {
             let serial = changed(&serial, line, from, to);
             assert!(verdict_of(case, &serial, Some(33)).is_ok(), "{to:?}");
         }
+    }
+
+    /// Q7: the peer wrote once in each of the four rounds at least.
+    #[test]
+    fn a_peer_that_misses_a_round_fails() {
+        let [(case, serial), _] = load_boots();
+        let with = |peer| changed(&serial, MANY_ENDS_LINE, "peer=90", peer);
+        assert!(verdict_of(case, &with("peer=4"), Some(33)).is_ok());
+        breaks_only(case, &with("peer=3"), "Q7: 3 writes of the peer");
     }
 
     /// Q6: each limit, passed by one.
