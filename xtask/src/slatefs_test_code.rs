@@ -93,7 +93,12 @@ mod tests {
     /// search of a shipped kernel would find nothing whatever that kernel held.
     #[test]
     fn the_test_code_keeps_its_markers() {
-        let source = |path: &str| fs::read_to_string(workspace_root().join(path)).unwrap();
+        let source = |path: &str| {
+            // A Windows checkout has CRLF endings, and the search for a function's end needs LF.
+            fs::read_to_string(workspace_root().join(path))
+                .unwrap()
+                .replace("\r\n", "\n")
+        };
         for (path, function, marker) in [
             (
                 "kernel/src/selftest/slatefs_feeder.rs",
