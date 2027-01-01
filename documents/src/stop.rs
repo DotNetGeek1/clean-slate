@@ -13,10 +13,17 @@
 //! - Work before the rename: [`RENAME_MARGIN_NS`]. A rename needed 58 ms (median) and 163 ms (9 of
 //!   10) when it found a place at once, and 65 ms and 147 ms with its waits beside two programs
 //!   that never pause. So it gets 200 ms to find a place and then 200 ms to finish.
-//! - The rename: [`CLEANUP_MARGIN_NS`]. Removing the temporary file takes two or three requests,
-//!   each of which waited 57 ms (median) for a place. No new work starts after this moment either,
-//!   so that a save too slow to finish still removes its file.
-//! - The removal: [`EXIT_MARGIN_NS`], for a request just sent and the app's last lines.
+//! - The rename: [`CLEANUP_MARGIN_NS`], what it needs to finish. No new work starts after this
+//!   moment either, so that a save too slow to finish can still remove its file.
+//! - Removing the files made: [`EXIT_MARGIN_NS`], for a request just sent and the app's last
+//!   lines.
+//!
+//! The removal is best effort. Each request waited 57 ms (median) for a place. After a write is
+//! given up on, there are 350 ms for two requests, or four for a file from elsewhere: mostly
+//! enough. After a rename is given up on, there are 150 ms for three requests, or five: often not
+//! enough. More time for it would be taken from the rename, and the text matters more than a file
+//! left over. A temporary file left can hold what was written of the text, and the next start keeps
+//! it under a name the person sees.
 
 use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
 use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;

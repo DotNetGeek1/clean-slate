@@ -327,19 +327,6 @@ impl Setup {
         Some(kernel.object_committed(id).unwrap_or_default().to_vec())
     }
 
-    fn files(&self) -> Vec<(&'static str, Option<Vec<u8>>)> {
-        [
-            "notes",
-            "notes.unsaved",
-            "notes.other.unsaved",
-            "notes.other2.unsaved",
-            ".documents-saving",
-            "recovered-save",
-        ]
-        .map(|name| (name, self.file(name.as_bytes())))
-        .to_vec()
-    }
-
     /// Another program commits: what the save staged becomes durable.
     fn others_commit(&mut self) {
         let kernel = &mut self.store.sys_mut().kernel;
@@ -497,6 +484,9 @@ fn a_rescue_never_given_a_place_leaves_the_old_files_whole() {
             let left = setup.file(SAVE_TEMP);
             // The temporary file is made ten requests before the last.
             assert_eq!(left.is_some(), n > requests - 10, "{when}");
+            // So can the empty file made for the text of a file from elsewhere.
+            let made = (rescue == Rescue::Other && n > 1).then(Vec::new);
+            assert_eq!(setup.file(b"notes.other.unsaved"), made, "{when}");
             let kernel = std::mem::take(&mut setup.store.sys_mut().kernel);
             setup.store = store_over(Sim {
                 kernel,
@@ -511,37 +501,73 @@ fn a_rescue_never_given_a_place_leaves_the_old_files_whole() {
 }
 
 /// An answer that leaves open whether a request was carried out is never followed by the same
-/// request, and what follows it is what followed before #823: the same requests, the same files.
+/// request: what follows is what the save does about a failure at that step, and no more.
 #[test]
 fn an_unclear_answer_is_never_repeated() {
+    use Unclear::{CarriedOut, NotCarriedOut};
+    use OBJECT_OP_COMMIT as COMMIT;
+    use OBJECT_OP_CREATE_FILE as CREATE;
+    use OBJECT_OP_LOOKUP as LOOKUP;
+    use OBJECT_OP_REMOVE as REMOVE;
+    use OBJECT_OP_RENAME as RENAME;
+    use OBJECT_OP_TRUNCATE as TRUNCATE;
+    use OBJECT_OP_WRITE_AT as WRITE;
+    const SAVE: [u64; 7] = [LOOKUP, LOOKUP, CREATE, TRUNCATE, WRITE, WRITE, RENAME];
+    // The unclear request of the save, what follows it, whether the text is saved, and whether
+    // the temporary file is left: only when the save cannot know that it made one.
+    let steps: [(usize, Unclear, &[u64], bool, bool); 14] = [
+        (1, CarriedOut, &[], false, false),
+        (1, NotCarriedOut, &[], false, false),
+        // The old file's length is one a save can do without.
+        (2, CarriedOut, &SAVE[2..], true, false),
+        (2, NotCarriedOut, &SAVE[2..], true, false),
+        (3, CarriedOut, &[], false, true),
+        (3, NotCarriedOut, &[], false, false),
+        (4, CarriedOut, &[LOOKUP, REMOVE], false, false),
+        (4, NotCarriedOut, &[LOOKUP, REMOVE], false, false),
+        (5, CarriedOut, &[LOOKUP, REMOVE], false, false),
+        (5, NotCarriedOut, &[LOOKUP, REMOVE], false, false),
+        (6, CarriedOut, &[LOOKUP, REMOVE], false, false),
+        (6, NotCarriedOut, &[LOOKUP, REMOVE], false, false),
+        (7, CarriedOut, &[LOOKUP, COMMIT], true, false),
+        (7, NotCarriedOut, &[LOOKUP, LOOKUP, REMOVE], false, false),
+    ];
     for rescue in RESCUES {
-        let len = PIECE + 1;
-        for n in 1..=rescue.requests(len) {
-            for unclear in [Unclear::CarriedOut, Unclear::NotCarriedOut] {
-                let when = format!("{rescue:?} request {n} {unclear:?}");
-                let mut before = setup(rescue, len);
-                before.store.sys_mut().unclear = vec![(n, unclear)];
-                let saved_before = before.app.stop(&mut before.store) == 1;
-
-                let mut setup = setup(rescue, len);
-                setup.store.sys_mut().unclear = vec![(n, unclear)];
-                assert_eq!(setup.stop(), saved_before, "{when}");
-                let taken = setup.sim().taken.clone();
-                assert_eq!(taken, before.sim().taken, "{when}");
-                assert!(setup.files() == before.files(), "{when}");
-                assert_eq!(setup.app.take_lines(), before.app.take_lines(), "{when}");
-                assert_eq!(setup.sim().sleeps, 0, "{when}");
-                // The request itself, by what it does: changes come at most once each.
-                let asked = taken[n - 1];
-                if matches!(
-                    asked.op,
-                    OBJECT_OP_TRUNCATE | OBJECT_OP_WRITE_AT | OBJECT_OP_RENAME
-                ) {
-                    let same = taken.iter().filter(|taken| **taken == asked).count();
-                    assert_eq!(same, 1, "{when}");
-                }
+        for (n, unclear, then, saved, temporary_left) in steps {
+            let when = format!("{rescue:?} request {n} {unclear:?}");
+            // For a file from elsewhere, the file made for it comes first, and is removed last.
+            let mut expected = Vec::new();
+            if rescue == Rescue::Other {
+                expected.push(CREATE);
+            }
+            expected.extend(&SAVE[..n]);
+            let at = expected.len();
+            expected.extend(then);
+            if rescue == Rescue::Other && !saved {
+                expected.extend([LOOKUP, REMOVE]);
+            }
+            let mut setup = setup(rescue, PIECE + 1);
+            setup.store.sys_mut().unclear = vec![(at, unclear)];
+            assert_eq!(setup.stop(), saved, "{when}");
+            let ops: Vec<u64> = setup.sim().taken.iter().map(|taken| taken.op).collect();
+            assert_eq!(ops, expected, "{when}");
+            assert_eq!(setup.sim().sleeps, 0, "{when}");
+            if saved {
+                setup.assert_saved(&when);
+            } else {
+                setup.assert_old_files_whole(&when);
+                assert_eq!(setup.file(b"notes.other.unsaved"), None, "{when}");
+                assert_eq!(setup.file(SAVE_TEMP).is_some(), temporary_left, "{when}");
             }
         }
+    }
+    // The file made for the text of a file from elsewhere: no save begins.
+    for unclear in [CarriedOut, NotCarriedOut] {
+        let mut setup = setup(Rescue::Other, PIECE + 1);
+        setup.store.sys_mut().unclear = vec![(1, unclear)];
+        assert!(!setup.stop(), "{unclear:?}");
+        assert_eq!(setup.sim().taken.len(), 1, "{unclear:?}");
+        setup.assert_old_files_whole("the first request");
     }
 }
 
