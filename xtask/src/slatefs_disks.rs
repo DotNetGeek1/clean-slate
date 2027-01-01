@@ -6,6 +6,10 @@
 //! what the service does not serve; the tests ask the service's own code what each really is.
 
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_service_fixtures::slatefs_lane::{
+    slate_numbered, SLATE_FILLER_FILE as FILLER_NAME, SLATE_REQUEST_BYTES,
+    SLATE_SPARE_FILES as SPARE_FILES, SLATE_SPARE_PREFIX,
+};
 use clean_slate_store::slatefs::{
     alias_forward_key, check_orphan_records, check_outcome_records, check_volume_namespace,
     commit_objects, selector_page, session_end_space, MountOptions, ObjectError, ObjectKind, Scope,
@@ -36,12 +40,9 @@ const USED: ProbeLoad = ProbeLoad {
 /// What [`LaneDisk::OtherData`] holds after two zero sectors.
 const OTHER_DATA: &[u8] = b"Another system's data, which the storage service must not erase.\n";
 
-/// The files of one piece each in [`LaneDisk::NearlyFull`], for the probe to delete.
-const SPARE_FILES: usize = 24;
-/// The file that fills [`LaneDisk::NearlyFull`].
-const FILLER_NAME: &[u8] = b"filler.bin";
-/// What one write puts into those files.
+/// What one write puts into the files of [`LaneDisk::NearlyFull`]; a spare file is one piece.
 static PIECE: [u8; MAX_IO_BYTES] = [0x46; MAX_IO_BYTES];
+const _: () = assert!(MAX_IO_BYTES == SLATE_REQUEST_BYTES);
 /// The pieces of the filler in one commit, until the disk is nearly full.
 const PIECES_PER_COMMIT: usize = 4;
 
@@ -166,7 +167,9 @@ fn other_data() -> Vec<u8> {
 
 /// The name of spare file `index` of [`LaneDisk::NearlyFull`], from 1.
 fn spare_name(index: usize) -> String {
-    format!("spare-{index:03}")
+    let mut out = [0; 16];
+    let name = slate_numbered(SLATE_SPARE_PREFIX, index as u64, &mut out);
+    String::from_utf8_lossy(name).into_owned()
 }
 
 /// Makes [`LaneDisk::NearlyFull`]. Commits without the coordinator keep no reserve, so the filler

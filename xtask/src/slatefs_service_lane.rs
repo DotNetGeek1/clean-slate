@@ -32,8 +32,12 @@ use clean_slate_native_abi::storage_report::StorageReportCode;
 use clean_slate_service_fixtures::slatefs_gate_lines::{Ends, GateLine, HeapScan, GATE_TAG};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_role_letter, SlateRole, SLATE_BLOCK_HOOK_MARKER, SLATE_BOOT_FAIL, SLATE_BOOT_PASS,
-    SLATE_CLEANUP_LINE, SLATE_CLOSED_PROGRAMS, SLATE_COUNTS_LINE, SLATE_LAUNCHER_MARKER,
-    SLATE_NO_ROLES, SLATE_RESTART_LINE, SLATE_ROLES_FILE,
+    SLATE_CLEANUP_LINE, SLATE_CLOSED_PROGRAMS, SLATE_COUNTS_LINE,
+    SLATE_ENDING_PROGRAMS as ENDING_PROGRAMS, SLATE_FULL_DISK_LINE as FULL_DISK_LINE,
+    SLATE_LAUNCHER_MARKER, SLATE_MANY_ENDS_LINE as MANY_ENDS_LINE, SLATE_NO_ROLES,
+    SLATE_PROGRESS_LINE as PROGRESS_LINE, SLATE_RESTART_LINE, SLATE_ROLES_FILE, SLATE_SCRIPTS_FILE,
+    SLATE_SCRIPT_FULL_DISK, SLATE_SCRIPT_MANY_ENDS, SLATE_SCRIPT_PROGRESS,
+    SLATE_STREAM_WRITES as STREAM_WRITES, SLATE_WAVE_PROGRAMS as WAVE_PROGRAMS,
 };
 use clean_slate_service_fixtures::{DiskRefusal, STORAGE_SERVICE_RESULT_OK};
 
@@ -66,31 +70,24 @@ const REPORT_LINE: &str = "[STOR] service report ";
 const TOO_FAST_LINE: &str = "[STOR] service reports come too fast";
 const DROPPED_LINE: &str = "[STOR] service reports dropped: ";
 
-/// QEMU's `fw_cfg` file that names the kernel's load scripts, in order, with commas between them. A
-/// boot without one has no such file.
-const SCRIPT_FILE: &str = "opt/clean-slate/slatefs-load";
-/// What the kernel's lines with the figures of Q3, Q7 and each wave of Q6 start with.
-const PROGRESS_LINE: &str = "[SLATE] progress ";
-const MANY_ENDS_LINE: &str = "[SLATE] many-ends ";
-const FULL_DISK_LINE: &str = "[SLATE] full-disk ";
-
 /// How often each role passes in the boot of Q3 and Q7. Each of the two has a stream and a peer.
-const LOAD_PASSES: [(&str, usize); 4] =
-    [("stream", 2), ("peer", 2), ("compute", 1), ("holder", 60)];
+const LOAD_PASSES: [(&str, usize); 4] = [
+    (SlateRole::Stream.name(), 2),
+    (SlateRole::Peer.name(), 2),
+    (SlateRole::Compute.name(), 1),
+    (SlateRole::Holder.name(), 60),
+];
 /// Its sessions: `compute` makes no storage request.
 const LOAD_SESSIONS: usize = 64;
 /// The same of Q6.
-const FULL_DISK_PASSES: [(&str, usize); 2] = [("fill", 1), ("holder", 8)];
+const FULL_DISK_PASSES: [(&str, usize); 2] =
+    [(SlateRole::Fill.name(), 1), (SlateRole::Holder.name(), 8)];
 const FULL_DISK_SESSIONS: usize = 9;
 
-/// Q3 and Q7: the writes of the stream, 8 MiB. Q3 stops there, Q7 may go on.
-const STREAM_WRITES: u64 = 128;
 /// Q3: the peer's requests answered during the stream, at least.
 const PEER_REQUESTS_MIN: u64 = 32;
 /// Q3: the writer's requests handed out while one of the peer's waited, at most.
 const OVERTAKEN_MAX: u64 = 1;
-/// Q7: the programs that end during the stream.
-const ENDING_PROGRAMS: u64 = 60;
 /// Q7: the completions between an end's hand-out and its acknowledgement, at most: four steps of
 /// housekeeping, one every 16 completions (`docs/SLATEFS-CORE.md`, #747, item 5).
 const LONGEST_WAIT_MAX: u64 = 64;
@@ -98,8 +95,6 @@ const LONGEST_WAIT_MAX: u64 = 64;
 const FLUSHES_MIN: u64 = 6;
 /// Q7: 15 programs waiting to end, the writer and the peer.
 const MOST_TRACKED_MIN: u64 = 17;
-/// Q6: the programs that end in one wave.
-const WAVE_PROGRAMS: u64 = 4;
 /// Q6: three housekeeping steps before the suspension and three idle steps after it, each with one
 /// failed read at least. On the host a step had 12.
 const FAILED_READS_MIN: u64 = 6;
@@ -170,12 +165,12 @@ impl Expect {
         matches!(self, Self::CleanUpFaults | Self::RequestFaults)
     }
 
-    /// What [`SCRIPT_FILE`] holds.
-    fn script(self) -> Option<&'static str> {
+    /// What [`SLATE_SCRIPTS_FILE`] names.
+    fn scripts(self) -> &'static [&'static str] {
         match self {
-            Self::Load => Some("progress,many-ends"),
-            Self::FullDisk => Some("full-disk"),
-            _ => None,
+            Self::Load => &[SLATE_SCRIPT_PROGRESS, SLATE_SCRIPT_MANY_ENDS],
+            Self::FullDisk => &[SLATE_SCRIPT_FULL_DISK],
+            _ => &[],
         }
     }
 }
@@ -410,11 +405,12 @@ fn vm_config(case: &Case, disk: PathBuf) -> VmLaunchConfig {
         "-fw_cfg".to_owned(),
         format!("name={SLATE_ROLES_FILE},string={roles}"),
     ];
-    if let Some(script) = case.expect.script() {
+    let scripts = case.expect.scripts();
+    if !scripts.is_empty() {
         // QEMU takes a doubled comma for one in the value.
-        let script = script.replace(',', ",,");
+        let scripts = scripts.join(",,");
         extra_args.push("-fw_cfg".to_owned());
-        extra_args.push(format!("name={SCRIPT_FILE},string={script}"));
+        extra_args.push(format!("name={SLATE_SCRIPTS_FILE},string={scripts}"));
     }
     VmLaunchConfig {
         m5_data_disk: Some(disk),
