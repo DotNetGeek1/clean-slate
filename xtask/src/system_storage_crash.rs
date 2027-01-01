@@ -66,18 +66,16 @@ fn says(segment: &str, shell: u64, text: &str) -> Result<(), String> {
     }
 }
 
-/// The counts of `wc`'s line for `crash-file`.
+/// The counts of `wc`'s line for `crash-file`. The command as it was typed can be on a line of the
+/// shell's too, behind its prompt: it counts nothing.
 fn counted(segment: &str, shell: u64) -> Result<[u64; 3], String> {
-    let line = console_lines(segment, shell)
-        .find_map(|line| line.strip_suffix(" crash-file"))
-        .ok_or("no count of crash-file yet")?;
-    let counts: Vec<u64> = line
-        .split_whitespace()
-        .filter_map(|word| word.parse().ok())
-        .collect();
-    counts
-        .try_into()
-        .map_err(|_| format!("not a count of crash-file: {line:?}"))
+    console_lines(segment, shell)
+        .filter_map(|line| line.strip_suffix(" crash-file"))
+        .find_map(|line| {
+            let words: Result<Vec<u64>, _> = line.split_whitespace().map(str::parse).collect();
+            words.ok()?.try_into().ok()
+        })
+        .ok_or_else(|| "no count of crash-file yet".to_owned())
 }
 
 /// What `fault` must cause, in `segment` (the output since it was typed). Returns whether the old
@@ -367,5 +365,7 @@ mod tests {
             Ok([1, 45, 600])
         );
         assert!(counts("nsh$ wc crash-file").is_err());
+        let typed = "$ wc crash-file\n[CON ] pid=9:       1     300     601 crash-file";
+        assert_eq!(counts(typed), Ok(OLD), "after the typed command");
     }
 }
