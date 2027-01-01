@@ -44,7 +44,7 @@ pub enum FileName {
     },
     /// Home has no such file now.
     Gone { documents: bool },
-    /// Not a file of home, or home could not be listed.
+    /// Not a file of home, or not found while home or a folder in it could not be listed.
     Unread,
     /// #561: a file of the apps folder, by its current name (empty for the folder itself).
     Apps {
@@ -132,6 +132,7 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
         pending[0] = (HOME_DIRECTORY_ID, false);
         let mut count = 1;
         let mut found = None;
+        let mut whole = true;
         while count > 0 && found.is_none() {
             count -= 1;
             let (folder, documents) = pending[count];
@@ -148,11 +149,14 @@ impl<L: FnMut(u64, &mut dyn FnMut(&FolderRecord) -> bool) -> bool> FileNames for
                 }
                 true
             });
-            if !listed && folder == HOME_DIRECTORY_ID {
-                return FileName::Unread;
-            }
+            whole &= listed;
         }
-        found.unwrap_or(FileName::Gone { documents: false })
+        match found {
+            Some(name) => name,
+            None if whole => FileName::Gone { documents: false },
+            // It may be in a folder that could not be listed.
+            None => FileName::Unread,
+        }
     }
 
     /// #573: depth first from `root`, through the same `list`. False when a folder could not
@@ -971,6 +975,51 @@ mod tests {
         // A home that cannot be listed names nothing.
         let mut unreadable = FolderNames::new(|_, _: &mut dyn FnMut(&FolderRecord) -> bool| false);
         assert_eq!(unreadable.name_of(FILE), FileName::Unread);
+    }
+
+    /// #550: a file not found while a folder could not be listed is unread, not gone: it may be
+    /// in that folder. One found in another folder has its name all the same.
+    #[test]
+    fn a_folder_that_cannot_be_listed_makes_a_file_unread_not_gone() {
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::FolderEntryKind;
+        const FILE: u64 = FOLDER_ID_BASE + 20;
+        const DOCS: u64 = FOLDER_ID_BASE + 2;
+        const WORK: u64 = FOLDER_ID_BASE + 3;
+        const INNER: u64 = FOLDER_ID_BASE + 4;
+        let file = |id, name: &[u8]| FolderRecord::new(id, 1, 4, FolderEntryKind::File, name);
+        let folder = |id, name: &[u8]| FolderRecord::new(id, 1, 0, FolderEntryKind::Folder, name);
+        // `failing` lists its children, if any, and then fails, as a listing whose next page
+        // cannot be read does.
+        let name = |failing: u64, object: u64| {
+            FolderNames::new(|id, visit: &mut dyn FnMut(&FolderRecord) -> bool| {
+                let children = match id {
+                    HOME_DIRECTORY_ID => vec![folder(DOCS, b"Documents"), folder(WORK, b"work")],
+                    DOCS => vec![file(FILE, b"letter.md")],
+                    WORK => vec![folder(INNER, b"inner"), file(FILE + 1, b"plan.txt")],
+                    _ => Vec::new(),
+                };
+                for child in children {
+                    if !visit(&child) {
+                        return true;
+                    }
+                }
+                id != failing
+            })
+            .name_of(object)
+        };
+        const MISSING: u64 = FILE + 9;
+        for failing in [HOME_DIRECTORY_ID, DOCS, WORK, INNER] {
+            assert_eq!(name(failing, MISSING), FileName::Unread, "{failing:#x}");
+            // `work` and `inner` are listed before Documents, so they have failed by then.
+            assert_eq!(
+                name(failing, FILE),
+                FileName::named(b"letter.md", true),
+                "{failing:#x}"
+            );
+        }
+        // Every folder listed: gone.
+        assert_eq!(name(0, MISSING), FileName::Gone { documents: false });
     }
 
     /// #561: a file first reached through the apps folder's capability is named from the apps

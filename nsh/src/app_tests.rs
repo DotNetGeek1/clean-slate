@@ -14,8 +14,10 @@ use clean_slate_native_abi::apps::{
 };
 use clean_slate_native_abi::directory::HOME_DIRECTORY_ID;
 use clean_slate_native_abi::object::{
-    OBJECT_OP_LIST, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+    OBJECT_OP_CREATE_FILE, OBJECT_OP_LIST, OBJECT_OP_READ_AT, OBJECT_SUBOP_POLL,
+    OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
+use clean_slate_native_abi::status::{STATUS_EIO, STATUS_ENOENT};
 use clean_slate_package::{encode, GrantId, LoadSpec, ManifestSpec, Package, Segment, Version};
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Folder;
@@ -1101,4 +1103,151 @@ fn app_remove_refused_for_space_says_the_app_is_kept_only_when_it_is() {
         machine.run("app remove greeter"),
         ("removed greeter\n".to_string(), 0)
     );
+}
+
+/// The fake kernel, with reads of the program mark failing: those whose number (from 1) is in
+/// `failing`. An install reads the mark in its listing before the claim (1), in the one after
+/// it (2), right before writing the mark (3), and in the listing after its record (4).
+struct UnreadableMark<'a> {
+    sys: &'a mut FakeKernel,
+    mark: u64,
+    failing: core::ops::RangeInclusive<usize>,
+    status: u64,
+    reads: usize,
+}
+
+impl Syscalls for UnreadableMark<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        let answer = self.sys.syscall(nr, args);
+        let mark_read = self
+            .sys
+            .object_requests()
+            .last()
+            .is_some_and(|request| request.0 == OBJECT_OP_READ_AT && request.1 == self.mark);
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_POLL && mark_read {
+            self.reads += 1;
+            if self.failing.contains(&self.reads) {
+                return self.status;
+            }
+        }
+        answer
+    }
+}
+
+impl Machine {
+    /// Runs `line` with the mark's reads in `failing` answered with `status`; also returns how
+    /// often the mark was read.
+    fn run_with_unreadable_mark(
+        &mut self,
+        line: &str,
+        failing: core::ops::RangeInclusive<usize>,
+        status: u64,
+    ) -> (String, u8, usize) {
+        let mark = APPS.lookup(&mut self.sys, PROGRAM_MARK_FILE).unwrap().id;
+        let mut out = Vec::new();
+        let mut sys = UnreadableMark {
+            sys: &mut self.sys,
+            mark,
+            failing,
+            status,
+            reads: 0,
+        };
+        let code = self.shell.run_line(line, &mut sys, &mut out);
+        let reads = sys.reads;
+        (String::from_utf8(out).unwrap(), code, reads)
+    }
+
+    /// A machine whose removed app `two` had the highest number, 0x8001, which only the mark
+    /// still knows, and `three.pkg` to install.
+    fn with_a_removed_number() -> Self {
+        let mut machine = Self::new();
+        assert_eq!(machine.install("one"), 0x8000);
+        assert_eq!(machine.install("two"), 0x8001);
+        assert_eq!(machine.run("app remove two").1, 0);
+        machine.put("three.pkg", &package("three", &[]));
+        machine
+    }
+}
+
+/// #550: a mark that storage fails to read stops the install at each read a number depends
+/// on, and the folder is as it was: the next install still gets a number never given.
+#[test]
+fn an_unreadable_mark_stops_an_install_and_no_number_is_given_twice() {
+    for (failing, status, why) in [
+        (1..=usize::MAX, STATUS_EIO, "storage I/O error"),
+        (1..=1, STATUS_EIO, "storage I/O error"),
+        (2..=2, STATUS_EIO, "storage I/O error"),
+        (3..=3, STATUS_EIO, "storage I/O error"),
+        (2..=usize::MAX, STATUS_EIO, "storage I/O error"),
+        // Listed but not found when read is a failed read too, not a missing mark.
+        (1..=usize::MAX, STATUS_ENOENT, "no such file"),
+    ] {
+        let mut machine = Machine::with_a_removed_number();
+        let files = machine.apps_files();
+        let requests = machine.sys.object_requests().len();
+        let first = *failing.start();
+        let (out, code, reads) =
+            machine.run_with_unreadable_mark("app install three.pkg", failing, status);
+        assert_eq!(code, 1, "read {first}: {out}");
+        assert!(
+            out.ends_with(&format!(
+                "nsh: app: cannot read programs.next, which says what program numbers were \
+                 given: {why}; nothing was installed\n"
+            )),
+            "read {first}: {out}"
+        );
+        assert_eq!(reads, first, "stopped at the first failed read");
+        let created = machine.sys.object_requests()[requests..]
+            .iter()
+            .any(|request| request.0 == OBJECT_OP_CREATE_FILE);
+        assert_eq!(created, first > 1, "read {first}: claimed");
+        assert_eq!(machine.apps_files(), files, "read {first}");
+        assert_eq!(machine.mark(), Some(ProgramMark::after(0x8001)));
+        assert_eq!(machine.install("three"), 0x8002, "read {first}");
+    }
+}
+
+/// #550: once the record is written no number depends on the mark, so failing to read it in
+/// the last listing does not fail the install.
+#[test]
+fn an_unreadable_mark_after_the_record_does_not_fail_the_install() {
+    let mut machine = Machine::with_a_removed_number();
+    let (out, code, reads) =
+        machine.run_with_unreadable_mark("app install three.pkg", 4..=4, STATUS_EIO);
+    assert_eq!((code, reads), (0, 4), "{out}");
+    assert_eq!(machine.record("three").program, 0x8002);
+    assert_eq!(machine.mark(), Some(ProgramMark::after(0x8002)));
+}
+
+/// #550: only an install needs the mark: `list`, `inspect` and `remove` answer as they do
+/// with a readable one.
+#[test]
+fn list_inspect_and_remove_work_with_an_unreadable_mark() {
+    let mut machine = Machine::with_a_removed_number();
+    let listed = machine.run("app list");
+    assert!(listed.0.starts_with("one 1.2.3 program 0x8000 "));
+    let all = 1..=usize::MAX;
+    let (out, code, reads) = machine.run_with_unreadable_mark("app list", all.clone(), STATUS_EIO);
+    assert_eq!(reads, 1, "the list met the unreadable mark");
+    assert_eq!((out, code), listed);
+    let inspected = machine.run("app inspect three.pkg");
+    let (out, code, _) =
+        machine.run_with_unreadable_mark("app inspect three.pkg", all.clone(), STATUS_EIO);
+    assert_eq!((out, code), inspected);
+    let (out, code, _) = machine.run_with_unreadable_mark("app remove one", all, STATUS_EIO);
+    assert_eq!((out.as_str(), code), ("removed one\n", 0));
+    assert_eq!(machine.apps_files(), ["programs.next"]);
+}
+
+/// #550: a mark that is read but is not one (wrong bytes, too short, too long, empty) still
+/// falls back to the records.
+#[test]
+fn a_damaged_mark_still_falls_back_to_the_records() {
+    for damaged in [&b"not a mark at al"[..], b"short", &[0; 17], b""] {
+        let mut machine = Machine::new();
+        assert_eq!(machine.install("one"), 0x8000);
+        put_in(&mut machine.sys, APPS, PROGRAM_MARK_FILE, damaged);
+        assert_eq!(machine.install("two"), 0x8001, "{damaged:?}");
+        assert_eq!(machine.mark(), Some(ProgramMark::after(0x8001)));
+    }
 }
