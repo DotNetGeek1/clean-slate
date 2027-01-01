@@ -503,3 +503,81 @@ fn rm_refused_for_space_says_the_file_has_been_kept() {
         ("nsh: rm: a: storage is busy\n".to_string(), 1)
     );
 }
+
+/// #826: `>` and `>>` look their file up again after the command: it writes to the file that has
+/// the name then, from the length it has then, or not at all.
+#[test]
+fn a_redirection_looks_its_file_up_again_after_the_command() {
+    let mut home = Home::new();
+    home.out("echo one > log; echo a longer one > other");
+    // The command made the file longer: nothing of that is cut off.
+    home.out("cp other log >> log");
+    assert_eq!(home.out("cat log"), "a longer one\n");
+    for redirect in [">", ">>"] {
+        home.out("echo one > log; echo a longer one > other");
+        assert_eq!(
+            home.run(&alloc::format!("mv other log {redirect} log")),
+            ("nsh: log: another file has this name now\n".to_string(), 1)
+        );
+        assert_eq!(home.out("cat log"), "a longer one\n");
+        assert_eq!(
+            home.run(&alloc::format!("rm log {redirect} log")),
+            ("nsh: log: no such file\n".to_string(), 1)
+        );
+        assert_eq!(home.out("ls"), DOCS);
+    }
+}
+
+/// #826: the limit is checked against the length the file has after the command.
+#[test]
+fn an_append_that_no_longer_fits_writes_nothing() {
+    use crate::files::{RedirectFile, MAX_FILE_BYTES, TOO_LARGE};
+    let mut home = Home::new();
+    home.out("echo one > log");
+    for (len, fits) in [(MAX_FILE_BYTES - 3, true), (MAX_FILE_BYTES - 2, false)] {
+        let sys = &mut home.sys;
+        let log = HOME.lookup(sys, b"log").unwrap();
+        HOME.file(&log).truncate(sys, 4).unwrap();
+        HOME.commit(sys).unwrap();
+        let file = RedirectFile::open(Some(HOME), sys, "log", true).unwrap();
+        HOME.file(&log).truncate(sys, len).unwrap();
+        HOME.commit(sys).unwrap();
+        let result = file.finish(sys, b"two");
+        assert_eq!(
+            result,
+            if fits {
+                Ok(())
+            } else {
+                Err(TOO_LARGE.to_string())
+            }
+        );
+        let now = HOME.lookup(sys, b"log").unwrap().len;
+        assert_eq!(now, if fits { MAX_FILE_BYTES } else { len });
+    }
+}
+
+/// #826: storage crashed and lost what `log` had grown by; the command had the one error. The
+/// append goes on from the length the file has now, and a copy says that it failed.
+#[test]
+fn after_a_storage_crash_nothing_is_said_to_be_written_that_is_not() {
+    let mut home = Home::new();
+    home.out("echo one > log; echo two > source");
+    let log = HOME.lookup(&mut home.sys, b"log").unwrap();
+    HOME.file(&log).write_at(&mut home.sys, 4, b"lost").unwrap();
+    home.sys.crash_storage();
+    assert_eq!(
+        home.run("touch a >> log"),
+        ("nsh: touch: a: storage I/O error\n".to_string(), 1)
+    );
+    assert_eq!(home.out("cat log"), "one\n");
+
+    HOME.file(&log).write_at(&mut home.sys, 4, b"lost").unwrap();
+    home.sys.crash_storage();
+    assert_eq!(
+        home.run("cp source log"),
+        ("nsh: cp: source: storage I/O error\n".to_string(), 1)
+    );
+    home.out("cp source log");
+    home.reboot();
+    assert_eq!(home.out("cat log"), "two\n");
+}
