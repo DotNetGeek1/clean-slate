@@ -666,8 +666,8 @@ impl<S: Syscalls> Lane<'_, S> {
         Ok(())
     }
 
-    /// Puts `source` in the place of the file `wanted` in `folder`, as [`replacing`] does: refused at
-    /// another revision than the file's, done at its own, and then the old file is gone.
+    /// Puts `source` in the place of the file `wanted` in `folder`, as [`replacing`] does: refused
+    /// at another revision than the file's, done at its own, and then the old file is gone.
     fn replace(
         &mut self,
         client: &mut StorageV2<'_>,
@@ -1501,8 +1501,8 @@ fn pid_name<'n>(prefix: &[u8], pid: u64, out: &'n mut [u8; 32]) -> &'n [u8] {
     &out[..len]
 }
 
-/// The request that replaces the file with `revision` at `name` in `folder`: a link of the temporary
-/// `source`, or a move of it from where it has a name.
+/// The request that replaces the file with `revision` at `name` in `folder`: a link of the
+/// temporary `source`, or a move of it from where it has a name.
 fn replacing<'c, S: Syscalls>(
     client: &'c mut StorageV2<'_>,
     sys: &mut S,

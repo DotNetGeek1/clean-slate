@@ -357,8 +357,8 @@ impl ObjectReader<'_> {
     }
 
     /// Whether `object` of `dataset` is a temporary of the session these reads are for
-    /// (`Coordinator::read_as`). `false` says nothing of why not: it is an object with a name, another
-    /// session's temporary, or nothing at all.
+    /// (`Coordinator::read_as`). `false` says nothing of why not: it is an object with a name,
+    /// another session's temporary, or nothing at all.
     pub fn is_own_temporary(&mut self, dataset: u64, object: u64) -> Result<bool, ObjectError> {
         let Some(session) = self.session else {
             return Ok(false);

@@ -661,8 +661,9 @@ pub fn encode_v2_replacing_rename(
 /// have.
 pub type V2RenameInput<'a> = (&'a [u8], &'a [u8], Option<u64>);
 
-/// Decodes either form of a rename's input. The lengths at its start say where the names end: nothing follows them, or exactly the
-/// 8 bytes of a revision other than [`V2_NO_REVISION_CHECK`]. Any other length is refused.
+/// Decodes either form of a rename's input. The lengths at its start say where the names end:
+/// nothing follows them, or exactly the 8 bytes of a revision other than
+/// [`V2_NO_REVISION_CHECK`]. Any other length is refused.
 pub fn decode_v2_rename_input(input: &[u8]) -> Result<V2RenameInput<'_>, V2NameError> {
     if let Some((names, revision)) = input.split_last_chunk::<V2_RENAME_REVISION_BYTES>() {
         let revision = u64::from_le_bytes(*revision);

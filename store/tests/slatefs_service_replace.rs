@@ -455,7 +455,7 @@ fn replacing_large_files_frees_the_old_ones_pages() {
 }
 
 /// A name that is free, a folder whatever its revision, and a folder with a fixed ID are never
-/// replaced; and a folder replaces no file, the one with a fixed ID included.
+/// replaced, not even by itself; and a folder replaces no file, the one with a fixed ID included.
 #[test]
 fn a_missing_target_and_every_folder_are_refused_and_recorded() {
     for way in WAYS {
@@ -487,8 +487,57 @@ fn a_missing_target_and_every_folder_are_refused_and_recorded() {
         assert_eq!(refused.status(), V2Status::Conflict);
         assert!(world.lookup(home(), folder).is_some());
         world.holds(b"doc", old, b"old");
+        let found = world.find(folder);
+        let tree = world.tree();
+        let onto_itself = world.rename(folder, folder, found.revision);
+        assert_eq!(onto_itself.status(), V2Status::Conflict, "{folder:?}");
+        assert_ne!(onto_itself.generation(), 0);
+        assert_eq!(world.tree(), tree);
     }
     world.check(0);
+}
+
+/// A source in home replaces a file in another folder: the revision is that of the file there, not
+/// of the one with the same name in home, which stays as it is.
+#[test]
+fn a_file_in_another_folder_is_replaced_at_its_own_revision() {
+    for way in WAYS {
+        let mut world = World::new();
+        let here = world.file(b"doc", b"in home");
+        let documents = world.find(b"Documents").object;
+        let there = world.create(documents, V2Op::CreateFile, b"doc");
+        world.write(1, there, b"in Documents");
+        let source = way.source(&mut world, b"new text");
+        let kept = world.find(b"doc");
+        let old = world.lookup(documents, b"doc").unwrap();
+        assert_eq!(old.object, there);
+        assert_ne!(kept.revision, old.revision);
+        for (revision, wanted) in [
+            (kept.revision, V2Status::Conflict),
+            (old.revision, V2Status::Ok),
+        ] {
+            let reply = match way {
+                Way::Link => world.send(1, link(source, documents.0, revision), b"doc"),
+                Way::Rename => {
+                    let header = rename(home(), documents);
+                    world.send(1, header, &over(b"new", b"doc", revision))
+                }
+            };
+            assert_eq!(reply.status(), wanted, "{way:?}");
+            assert_ne!(reply.generation(), 0);
+            let found = world.lookup(documents, b"doc").unwrap();
+            if wanted == V2Status::Ok {
+                assert_eq!(found.object, source);
+                assert!(world.content(&found) == b"new text");
+            } else {
+                assert_eq!(found, old);
+                assert!(world.content(&found) == b"in Documents");
+            }
+            assert_eq!(world.holds(b"doc", here, b"in home"), kept);
+        }
+        assert_eq!(world.lookup(home(), b"new"), None);
+        world.check(0);
+    }
 }
 
 /// A folder that is none, or is not there, as the place a file goes to: the answers of a plain
@@ -735,6 +784,15 @@ fn every_crash_point_leaves_the_whole_old_or_the_whole_new_file() {
             let whole = way.replace(&mut world, source, b"doc", revision);
             assert_eq!(whole.status(), V2Status::Ok);
             let end = world.device.log().len();
+            // `Ok` says that it is durable: what the device had flushed by then holds all of it.
+            let sent = world.last.clone().unwrap();
+            let durable = DISK.device_from_image(&world.device.durable_image());
+            let mut world = World::on(durable, Some(epoch), next);
+            world.holds(b"doc", source, &new);
+            let before = world.generation();
+            assert_eq!(world.serve(&sent), whole, "{way:?}, {len} bytes");
+            assert_eq!(world.generation(), before);
+            world.check(0);
             let (mut kept, mut replaced) = (0, 0);
             for at in start..end {
                 let config = FaultConfig::power_loss_at_op(at);
@@ -780,7 +838,8 @@ fn every_crash_point_leaves_the_whole_old_or_the_whole_new_file() {
 // --- A full disk -------------------------------------------------------------------------------
 
 /// A full disk takes a replace that needs no more room than the old file gives back, though it
-/// refuses every other write. One that needs more, for one more page of the tree, is refused: then both files are as they were, and the same one works once there is room.
+/// refuses every other write. One that needs more, for one more page of the tree, is refused: then
+/// both files are as they were, and the same one works once there is room.
 #[test]
 fn a_full_disk_refuses_the_replace_that_has_no_room_and_keeps_both_files() {
     // So long that the record of the file that takes it splits a page of the tree now and then.

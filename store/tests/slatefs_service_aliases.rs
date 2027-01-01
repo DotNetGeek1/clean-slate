@@ -1446,9 +1446,9 @@ fn corruption_met_while_looking_for_the_record_closes_the_volume() {
     assert_closed(&mut service, 0, "corrupt leaf");
 }
 
-/// #551: a disk read that fails while a replacing link or rename looks at what it replaces is
-/// `Corrupt` with nothing recorded: never "changed", "gone" or "not your temporary". The same request
-/// then replaces the file, once the disk reads again.
+/// #551: a disk read that fails at any point of a replacing link or rename is never answered
+/// "changed", "gone" or "not your temporary", with every page read from the disk again. Where the
+/// failure was before the commit nothing is recorded, and the same request then replaces the file.
 #[test]
 fn a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal() {
     for by_link in [true, false] {
@@ -1458,18 +1458,24 @@ fn a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal() {
         let create = on(V2Op::CreateFile, 1, (PROBE, 0));
         let old = send(&mut service, probe, create, b"m");
         let revision = old.record().revision;
-        // So many that the entry looked at is on a page a new instance has not read: it looks at the
-        // folder's ID and, for a temporary, where the folder would have the name `temporary`.
+        // So many names and temporaries that what the look needs is on pages of its own.
         for number in 1..=200 {
             let first = if number % 2 == 0 { "b" } else { "n" };
             let name = format!("{first}{number:0>200}");
             let create = on(V2Op::CreateFile, number, (PROBE, 0));
             send(&mut service, through(PROBE, 8), create, name.as_bytes()).handle();
         }
-        let (source, mut header, input) = if by_link {
+        for session in (1..=6).chain(9..=14) {
+            for sequence in 1..=16 {
+                let temporary = on(V2Op::CreateTemporary, sequence, (PROBE, 0));
+                send(&mut service, through(PROBE, session), temporary, &[]).handle();
+            }
+        }
+        let (source, header, input) = if by_link {
             let temporary = on(V2Op::CreateTemporary, 2, (PROBE, 0));
             let source = send(&mut service, probe, temporary, &[]).handle();
-            let (header, _) = link(3, source, PROBE);
+            let (mut header, _) = link(3, source, PROBE);
+            header.expected_revision = revision;
             (source, header, b"m".to_vec())
         } else {
             let create = on(V2Op::CreateFile, 2, (PROBE, 0));
@@ -1480,18 +1486,38 @@ fn a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal() {
             input.truncate(len);
             (source, header, input)
         };
-        if by_link {
-            header.expected_revision = revision;
-        }
         let epoch = Some(service.boot_epoch());
         drop(service);
-        let mut service = start(&device, epoch);
-        device.fail_after.set(Some(0));
-        let reply = send(&mut service, probe, header, &input);
-        assert_eq!(device.fail_after.take(), None, "the look read nothing");
-        refused(&reply, V2Status::Corrupt, &format!("link {by_link}"));
-        let mut service = start(&device, epoch);
-        let replaced = send(&mut service, probe, header, &input);
-        assert_eq!(replaced.handle(), source, "link {by_link}");
+        let image = device.inner.durable_image();
+        let (mut before_commit, mut read) = (0, 0);
+        loop {
+            let device = Dev::new(DISK.device_from_image(&image));
+            let mut service = start(&device, epoch);
+            empty_cache(&mut service, &device);
+            device.fail_after.set(Some(read));
+            let reply = send(&mut service, probe, header, &input);
+            let what = format!("link {by_link}, read {read}: {:?}", reply.status());
+            // No read was left to fail.
+            if device.fail_after.take().is_some() {
+                assert_eq!(reply.handle(), source, "{what}");
+                break;
+            }
+            match reply.status() {
+                V2Status::Corrupt if reply.completion.generation == 0 => {
+                    refused(&reply, V2Status::Corrupt, &what);
+                    before_commit += 1;
+                    drop(service);
+                    let mut service = start(&device, epoch);
+                    let replaced = send(&mut service, probe, header, &input);
+                    assert_eq!(replaced.handle(), source, "{what}");
+                }
+                // The commit's own reads.
+                V2Status::Ok | V2Status::Corrupt | V2Status::UnknownOutcome => {}
+                _ => panic!("{what}"),
+            }
+            read += 1;
+        }
+        eprintln!("link {by_link}: {read} reads, {before_commit} of them before the commit");
+        assert!(before_commit > 2, "{before_commit}");
     }
 }

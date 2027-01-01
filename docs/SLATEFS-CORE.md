@@ -2114,7 +2114,7 @@ FS3 v2 protocol: a link or a rename replaces the file with a named revision (#55
 | The file had that revision | `Ok`, with the new record. Its revision is the generation of the change, and is what the next replace names | yes |
 | Another revision, no file, a folder, a folder with a fixed ID | `Conflict`: what the client saw at the name is not there any more | yes |
 | A rename whose source is gone, its target unchanged | `NotFound`. If the target changed too: `Conflict`, which is compared first | yes |
-| A folder moved over a file | `Conflict`, as without a revision | yes |
+| A folder moved over a file, or onto itself | `Conflict`. Without a revision a folder moved onto itself is `Ok` | yes |
 | A link of a file with a name, another session's temporary, a folder, or nothing | `Unsupported`, the same for all, so it tells nothing of them | no |
 | A file moved onto itself: its own revision / another | `Ok`, its revision unchanged / `Conflict` | yes |
 | A destination that is a file, or is not there | `Invalid` / `NotFound`, as without a revision | as without |
@@ -2122,23 +2122,24 @@ FS3 v2 protocol: a link or a rename replaces the file with a named revision (#55
 | The disk cannot be read during the comparison | `Corrupt`; never one of the refusals above | no |
 | No room | `NoSpace` | as for any change |
 
-4. **How.** `check_targets`, which already looked at the objects a change names, also looks up the new name. If its file has the revision, the change is bound to that file. If not, the engine is given a change that it refuses with `Conflict` itself. So the refusal is recorded like the engine's other ones, and a client that lost the answer gets it again. A refusal by the service itself would not be recorded, and one whose answer is lost would stay unsettled. The price is the same as for every recorded refusal: one commit.
+4. **How.** `check_targets`, which already looked at the objects a change names, also looks up the new name. If that is a file with the revision, the change is bound to it. If not, the engine is given a change that it refuses with `Conflict` itself. So the refusal is recorded like the engine's other ones, and a client that lost the answer gets it again. A refusal by the service itself would not be recorded, and one whose answer is lost would stay unsettled. The price is the same as for every recorded refusal: one commit.
 5. **Order.** The record is looked for first (`begin`, and `refuse` for the three refusals of #761), so a re-send of a replace that succeeded is answered from it. Were the comparison first, that re-send would find the new file, or a source that is no temporary any more, and be refused.
 6. **A full disk.** A replace needs no more room than the old file gives back, unless a page of a tree has to be split, so a full disk usually still takes it. What the full disk refuses is writing the new content before it.
 7. **Who uses it.** Only the storage probe. `StorageV2::link` takes the revision, and `StorageV2::rename_replacing` is new; both are in the unstable API, and the write counter's rules are as they were. No shipped program uses v2.
 8. **Older sentences that are now out of date.**
    - Item 3 of "FS3 v2 protocol clarifications" (2026-12-05): "Rename's payload is exactly `u16, u16, names`". Read: that, or that and 8 bytes. A link's expected revision is now served.
+   - Item 5 of "FS3 storage service on SlateFS, slice 1" (2026-12-08): a `LINK` with an expected revision is `Unsupported`, because the header cannot carry the replaced incarnation's ID and epoch. It does not have to: the service finds them from the name and the revision.
    - Section 7: "until converted together". Section 8 says that app state, audit, shell, Documents and the probe "migrate together": that still holds for their data at the cutover (#554), not for the programs' code.
    - Item 6 of "FS3 client request numbers" (2026-12-23) lists "`Unsupported` (a replacing link)" among the refusals given before the record is looked for. It now comes after, and only for a source that is not the session's own temporary.
-9. **Tests.** In `store/tests/slatefs_service_replace.rs` (12), each for a link and for a rename where both apply:
-   - every write and flush of the change cut by a power loss, for files of 5,000 and of 307,277 bytes (42 crash points, 168 images): the whole old or the whole new file, the source where that says, and the same request then ends with the new one;
-   - the revision, and the one the answer gives; missing and folder targets; both revisions of a rename; a file moved onto itself by the folder's fixed and real ID; a source renamed just before; sources that are not the session's temporary; payloads of other lengths;
+9. **Tests.** In `store/tests/slatefs_service_replace.rs` (13), each for a link and for a rename where both apply:
+   - every write and flush of the change cut by a power loss, for files of 5,000 and of 307,277 bytes (42 crash points, 168 images): the whole old or the whole new file, the source where that says, and the same request then ends with the new one. After the change without a cut, the restarted service has the new file and answers the same request from its record;
+   - the revision, and the one the answer gives; a file in another folder than the source's, with one of the same name beside the source; missing and folder targets, and folders moved onto themselves; both revisions of a rename; a file moved onto itself by the folder's fixed and real ID; a source renamed just before; sources that are not the session's temporary; payloads of other lengths;
    - 40 replaces of 300 KiB on a disk of 8 MiB, with a clean scrub; a full disk;
    - the identical request again, after a success and a refusal, across a restart, after another change, and without its capability.
 
-   Also `a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal` (`slatefs_service_aliases.rs`), `a_replace_whose_answer_is_lost_is_settled_by_its_resend` (`slatefs_service_client.rs`, the client library against the real service), and one each in the native ABI, the runtime, the kernel and the storage probe. No existing test was changed.
+   Also `a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal` (`slatefs_service_aliases.rs`: each read of the request fails in turn, from an emptied cache), `a_replace_whose_answer_is_lost_is_settled_by_its_resend` (`slatefs_service_client.rs`, the client library against the real service), and one each in the native ABI, the runtime, the kernel and the storage probe. No existing test was changed.
 10. **In a guest.** The probe's role `basic` has a new step, `replace`. It replaces one file by a link and one by a rename, each refused first at another revision. The old files get other bytes before that, so `reread` after the reboot (Q5) shows by the bytes that the new ones have the names.
-11. **Image.** MEASURED, both built at the same path before and after: the shipped image is 125 pages, as before, and the memory gate's labelled build 129, as before. The cap stays 131. The shipped program's segments hold 1,120 bytes more, and the labelled one's 1,168.
+11. **Image.** MEASURED, both built at the same path before and after: the shipped image is 125 pages, as before, and the memory gate's labelled build 129, as before. The cap stays 131. The shipped program's segments hold 1,136 bytes more, and the labelled one's 1,168.
 12. **Negative controls** (not committed; each broke one thing on purpose).
 
 | Broken | Tests that fail |
@@ -2149,7 +2150,9 @@ FS3 v2 protocol: a link or a rename replaces the file with a named revision (#55
 | A rename's payload may have any length past the names | `a_rename_input_of_any_other_length_is_invalid`, and in the native ABI `a_replacing_rename_is_a_plain_one_and_exactly_eight_bytes` |
 | The refusal is not recorded | `an_identical_resend_gets_the_recorded_answer_across_a_restart`, the client library's and three more |
 | The look for a record before a refusal (#761) knows the plain payload only | `an_identical_resend_gets_the_recorded_answer_across_a_restart` |
-| A failed disk read counts as another revision | `a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal` |
+| A failed disk read counts as another revision, or as a source that is no temporary | `a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal` |
+| A folder may have the revision too | `a_missing_target_and_every_folder_are_refused_and_recorded` |
+| A rename looks the name up in the source's folder | `a_file_in_another_folder_is_replaced_at_its_own_revision` |
 | The storage probe's stand-in service ignores the revision | its role `basic`, at the step `replace` |
 
 13. **Not done here.** The rules for the Documents folder and its save file, with status 14 (S2); the runtime layer that saves whole files (S3); any program.

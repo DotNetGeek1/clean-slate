@@ -2599,10 +2599,10 @@ fn mutation_of<'a>(
 ///
 /// Then, for a link or rename that replaces the file with revision `replaced` (#551), binds
 /// `mutation` to the file that has `name` now, if its revision is that one. If it is not, or there
-/// is none, the mutation becomes one the engine refuses with `Conflict`, so that the refusal is
-/// recorded as the engine's others are and answers a re-send. What kind of object it is, the engine
-/// checks. Such a link of anything but the session's own temporary is `Unsupported`. This holds
-/// only because the service runs nothing between this look and the mutation
+/// is none, or a folder (which the engine would let move onto itself), the mutation becomes one the
+/// engine refuses with `Conflict`, so that the refusal is recorded as the engine's others are and
+/// answers a re-send. Such a link of anything but the session's own temporary is `Unsupported`. This
+/// holds only because the service runs nothing between this look and the mutation
 /// (`docs/SLATEFS-CORE.md` section 7).
 fn check_targets<D: BlockDevice>(
     coordinator: &mut Coordinator<D, ServiceNames>,
@@ -2636,7 +2636,9 @@ fn check_targets<D: BlockDevice>(
             return Ok(None);
         };
         match reader.lookup(scope, header.arg, name) {
-            Ok(found) if found.revision == revision => Ok(Some((found.id, found.epoch))),
+            Ok(found) if found.kind == ObjectKind::File && found.revision == revision => {
+                Ok(Some((found.id, found.epoch)))
+            }
             // `InvalidName`: the folder or the name is not one, which the engine refuses itself.
             Ok(_) | Err(ObjectError::NotFound | ObjectError::InvalidName) => Ok(None),
             Err(error) => Err(error),
