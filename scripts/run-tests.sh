@@ -407,8 +407,8 @@ test_weight() {
     test-system-sharing) echo 25 ;;
     # Not measured on CI yet: 55-60 s locally (2026-12-05), one boot and a 47-63 s 140-file fill (#656).
     test-system-uncounted) echo 60 ;;
-    # Not measured on CI yet: 210-232 s locally once built (2027-01-01), 15 boots of the lane's kernel and
-    # the default image (#550).
+    # 210-232 s locally once built (2027-01-01), 15 boots of the lane's kernel and the default image
+    # (#550). On CI the earlier 13 boots took 181 s with the builds (PR 810); 15 are not measured there yet.
     test-slatefs-service) echo 300 ;;
     test-system-isolation) echo 12 ;;
     test-system-shell) echo 5 ;;
