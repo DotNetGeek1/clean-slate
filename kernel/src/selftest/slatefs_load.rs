@@ -231,7 +231,8 @@ struct ManyEnds {
     longest_wait: u64,
     fewest_flushes: Option<u64>,
     under_load: u64,
-    /// The peer's writes answered `Ok` between a round's release and its last acknowledgement: in
+    /// The peer's writes answered `Ok` between a round's release, which can be a little before its
+    /// first end is handed out, and its last acknowledgement: in
     /// this round, in all, and the fewest in a round that is done.
     round_peer: u64,
     peer: u64,
@@ -1558,12 +1559,13 @@ mod tests {
         assert_eq!(field(&load, "peer"), 0, "no end waited any more");
     }
 
-    /// Writes in one round do not make up for another's, and a round counts once it is done.
+    /// Writes in one round do not make up for another's, before it or after it, and a round counts once
+    /// it is done.
     #[test]
     fn a_round_without_a_write_beside_its_ends_gives_0() {
         let mut load = ending();
         let counts = |load: &Load| ["peer", "fewest-peer"].map(|key| field(load, key));
-        for round in 0..2 {
+        for round in 0..3 {
             let first = HOLDERS + round * ROUND_PROGRAMS;
             if round > 0 {
                 start_holders(&mut load, first, ROUND_PROGRAMS);
@@ -1573,19 +1575,20 @@ mod tests {
                 exit(&mut load, pid);
                 load.end_handed(pid);
             }
-            if round == 0 {
+            if round != 1 {
                 (0..5).for_each(|_| write(&mut load, PEER));
-                assert_eq!(counts(&load), [5, 0], "not done yet");
+                let total = [5, 0, 10][round as usize];
+                assert_eq!(counts(&load), [total, 0]);
             }
             (first..first + ROUND_PROGRAMS).for_each(|pid| load.end_done(pid));
-            if round > 0 {
+            if round == 1 {
                 write(&mut load, PEER);
                 assert_eq!(counts(&load), [5, 5], "not done yet");
             }
             assert_eq!(load.step(false, 1), Ok(Next::Nothing));
             assert_eq!(load.many_ends.rounds, round + 1);
             assert_eq!(ask(&mut load, PEER, StreamRuns, 0), STATUS_EAGAIN);
-            assert_eq!(counts(&load), [[5, 5], [5, 0]][round as usize]);
+            assert_eq!(counts(&load), [[5, 5], [5, 0], [10, 0]][round as usize]);
         }
     }
 
