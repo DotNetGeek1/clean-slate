@@ -319,6 +319,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 
     let folder = workspace_root().join("target").join("slatefs-service");
     fs::create_dir_all(&folder)?;
+    programs::remove_logs(&folder)?;
     let disk = folder.join("data.img");
     let system = CASES.len() + 1;
     let boots = system + programs::CASES.len();

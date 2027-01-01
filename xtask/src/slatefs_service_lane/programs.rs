@@ -16,11 +16,11 @@ use clean_slate_package::GrantId;
 use super::*;
 use crate::m10_spawn::{app_files, asked_memory, bits, hash_of, installed};
 use crate::package::greeter_package_named;
-use crate::serial_input_lane::accept_serial;
+use crate::serial_input_lane::{accept_serial, MAX_RECEIVE_BYTES};
 use crate::slatefs_disks::{
     contents, programs_disk, Entry, ProgramsDisk, DOCUMENT, HOME_FILE, HOME_FOLDER,
 };
-use crate::system_shell::{check_native_boot, prompt_after};
+use crate::system_shell::{check_native_boot, prompt_after, NATIVE_PROMPT};
 
 const APP: &str = "greeter";
 /// The first number an installed app gets (`PROGRAM_INSTALLED_MIN`).
@@ -43,7 +43,7 @@ pub(super) const CASES: [ProgramsCase; 2] = [
         id: "Q14",
         what:
             "the ordinary system image: the shell and the package loader read a served disk, and \
-               no change gets through",
+               touch, rm, mv, cp and > fail",
         apps_alias: true,
         log: "boot-programs.log",
     },
@@ -55,6 +55,17 @@ pub(super) const CASES: [ProgramsCase; 2] = [
         log: "boot-programs-no-apps.log",
     },
 ];
+
+/// Removes the transcripts of an earlier run, so that none is taken for one of this run.
+pub(super) fn remove_logs(folder: &Path) -> Result<(), XtaskError> {
+    for case in &CASES {
+        match fs::remove_file(folder.join(case.log)) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+    }
+    Ok(())
+}
 
 /// A command and every line the shell must answer with.
 #[derive(Clone, Debug)]
@@ -98,6 +109,15 @@ fn steps(case: &ProgramsCase, app_list: &str) -> Vec<Step> {
         step(&format!("cat {file}"), text),
         step("touch new.txt", &format!("nsh: touch: new.txt: {refused}")),
         step("echo x > new.txt", &format!("nsh: new.txt: {refused}")),
+        step(
+            &format!("mv {file} moved.txt"),
+            &format!("nsh: mv: {file}: {refused}"),
+        ),
+        // The shell names the file it copies, though it is the new one that cannot be made.
+        step(
+            &format!("cp {file} copy.txt"),
+            &format!("nsh: cp: {file}: {refused}"),
+        ),
         step("ls", &ls),
     ]
 }
@@ -172,8 +192,7 @@ struct Talk {
     typed: Vec<usize>,
 }
 
-/// Runs QEMU and types each command once the system, or the command before it, is done. Ends after
-/// the last answer, when [`BOOT_TIMEOUT`] is over, or when the serial port gives nothing more.
+/// Runs QEMU and types the commands ([`type_steps`]), for [`BOOT_TIMEOUT`] at most.
 fn converse(
     qemu: &mut Command,
     listener: &TcpListener,
@@ -186,44 +205,79 @@ fn converse(
     let mut writer = stream.try_clone()?;
     let (sender, events) = mpsc::channel();
     let reader = spawn_output_reader(stream, false, sender);
+    let mut talk = type_steps(&events, &mut writer, steps, deadline);
+    child.kill()?;
+    child.wait()?;
+    join_output_reader(reader);
+    for event in events.try_iter() {
+        take(event, deadline, &mut talk.serial);
+    }
+    Ok(talk)
+}
+
+/// Types each command once the system, or the command before it, is done. Ends after the last answer,
+/// at `deadline`, or when the serial port fails or gives nothing more; [`judge`] says what is missing.
+fn type_steps(
+    events: &mpsc::Receiver<OutputEvent>,
+    writer: &mut impl Write,
+    steps: &[Step],
+    deadline: Instant,
+) -> Talk {
     let mut talk = Talk {
         serial: String::new(),
         typed: Vec::new(),
     };
     let mut scanned = 0;
     loop {
-        let ready = match talk.typed.last() {
-            None => {
-                let from = rescan_from(&talk.serial, scanned, SYSTEM_IDLE.len());
-                scanned = talk.serial.len();
-                talk.serial[from..].contains(SYSTEM_IDLE)
-            }
-            Some(at) => answer(&talk.serial[*at..], &steps[talk.typed.len() - 1]).is_some(),
+        // Only an answer whose prompt is in the new output can have become whole.
+        let last = match talk.typed.len() {
+            0 => SYSTEM_IDLE,
+            _ => NATIVE_PROMPT,
         };
-        if ready {
-            let Some(next) = steps.get(talk.typed.len()) else {
+        let from = rescan_from(&talk.serial, scanned, last.len());
+        scanned = talk.serial.len();
+        let mut ready = talk.serial[from..].contains(last);
+        if let Some(at) = talk.typed.last() {
+            let step = &steps[talk.typed.len() - 1];
+            ready = ready && answer(&talk.serial[*at..], step).is_some();
+        }
+        let next = steps.get(talk.typed.len());
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || ready && next.is_none() {
+            return talk;
+        }
+        if let Some(next) = next.filter(|_| ready) {
+            talk.typed.push(talk.serial.len());
+            if let Err(error) = writer.write_all(format!("{}\r", next.command).as_bytes()) {
+                eprintln!(
+                    "the serial port took not all of {:?}: {error}",
+                    next.command
+                );
+                return talk;
+            }
+        }
+        let Ok(event) = events.recv_timeout(left) else {
+            return talk;
+        };
+        take(event, deadline, &mut talk.serial);
+        // And what is queued behind it, as the reader may hand over a byte at a time; but not for
+        // ever, if the guest never stops printing.
+        while talk.serial.len() - scanned < MAX_RECEIVE_BYTES {
+            let Ok(event) = events.try_recv() else {
                 break;
             };
-            talk.typed.push(talk.serial.len());
-            writer.write_all(format!("{}\r", next.command).as_bytes())?;
-        }
-        let left = deadline.saturating_duration_since(Instant::now());
-        let Ok(event) = events.recv_timeout(left) else {
-            break;
-        };
-        // All that is there at once: the reader may hand over a byte at a time.
-        for event in std::iter::once(event).chain(events.try_iter()) {
-            match event {
-                OutputEvent::Chunk(chunk) => push_echoed(&chunk, &mut talk.serial),
-                OutputEvent::ReadError(error) => eprintln!("the serial port: {error}"),
-                OutputEvent::Finished | OutputEvent::DriverWake => {}
-            }
+            take(event, deadline, &mut talk.serial);
         }
     }
-    child.kill()?;
-    child.wait()?;
-    join_output_reader(reader);
-    Ok(talk)
+}
+
+/// Adds the output that was read before `deadline`.
+fn take(event: OutputEvent, deadline: Instant, serial: &mut String) {
+    match event {
+        OutputEvent::Chunk(chunk) if chunk.received_at < deadline => push_echoed(&chunk, serial),
+        OutputEvent::ReadError(error) => eprintln!("the serial port: {error}"),
+        OutputEvent::Chunk(_) | OutputEvent::Finished | OutputEvent::DriverWake => {}
+    }
 }
 
 /// What was printed between the echo of `step`'s command and the next prompt, once that is there.
@@ -249,10 +303,13 @@ fn judge(
         .zip(steps)
         .map_while(|(at, step)| answer(&serial[*at..], step))
         .collect();
+    let whole = answers.len() == steps.len();
+    // Of a boot that was cut off the last line may be half there, and says nothing.
+    let lines_end = serial.rfind('\n').map_or(0, |at| at + 1);
     let mut boot = Boot {
         expect: Expect::Served,
-        serial,
-        whole: answers.len() == steps.len(),
+        serial: if whole { serial } else { &serial[..lines_end] },
+        whole,
         found: Findings::default(),
     };
     if typed.is_empty() {
@@ -367,6 +424,7 @@ fn check_loader(case: &ProgramsCase, shell: u64, boot: &mut Boot<'_>) {
 #[cfg(test)]
 mod tests {
     use crate::system_shell::expected_native_authority;
+    use crate::OutputChunk;
 
     use super::*;
 
@@ -488,7 +546,7 @@ mod tests {
         for case in &CASES {
             let (steps, talk) = good(case);
             assert!(verdict(case, &steps, &talk, disk(1, "text")).is_ok());
-            for (end, _) in talk.serial.match_indices('\n') {
+            for end in 0..talk.serial.len() {
                 let cut = Talk {
                     serial: talk.serial[..end].to_owned(),
                     typed: talk.typed.iter().copied().filter(|at| *at <= end).collect(),
@@ -550,7 +608,19 @@ mod tests {
                 "no such file",
                 "\"echo x > new.txt\" was",
             ),
-            (11, file, "other.txt!", "\"ls\" was"),
+            (
+                11,
+                "storage I/O error",
+                "no such file",
+                "\"mv letter.txt moved.txt\" was",
+            ),
+            (
+                12,
+                "storage I/O error",
+                "no such file",
+                "\"cp letter.txt copy.txt\" was",
+            ),
+            (13, file, "other.txt!", "\"ls\" was"),
             (
                 0,
                 "[NSH ] ready home=on",
@@ -630,6 +700,136 @@ mod tests {
             &Err("leaked".to_owned()),
         );
         breaks_only(unsound, "not sound");
+    }
+
+    /// The guest's side of [`type_steps`]: answers each command with the next piece of `talk`, a byte
+    /// a read.
+    struct Typist<'a> {
+        sender: mpsc::Sender<OutputEvent>,
+        talk: &'a Talk,
+        typed: Vec<u8>,
+        /// The command that the port does not take.
+        fails_at: Option<usize>,
+    }
+
+    fn send(sender: &mpsc::Sender<OutputEvent>, text: &str, received_at: Instant) {
+        for byte in text.chars() {
+            let chunk = OutputChunk {
+                is_stderr: false,
+                text: byte.to_string(),
+                received_at,
+            };
+            sender.send(OutputEvent::Chunk(chunk)).unwrap();
+        }
+    }
+
+    impl Write for Typist<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let number = self.typed.iter().filter(|byte| **byte == b'\r').count();
+            if self.fails_at == Some(number) {
+                return Err(std::io::ErrorKind::ConnectionReset.into());
+            }
+            self.typed.extend_from_slice(bytes);
+            let Talk { serial, typed } = self.talk;
+            let end = typed.get(number + 1).copied().unwrap_or(serial.len());
+            send(&self.sender, &serial[typed[number]..end], Instant::now());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// [`type_steps`] with a guest that prints `talk`, its boot read at `booted_at`.
+    fn typed(
+        steps: &[Step],
+        talk: &Talk,
+        fails_at: Option<usize>,
+        booted_at: Instant,
+        deadline: Instant,
+    ) -> (Talk, String) {
+        let (sender, events) = mpsc::channel();
+        send(&sender, &talk.serial[..talk.typed[0]], booted_at);
+        let mut typist = Typist {
+            sender,
+            talk,
+            typed: Vec::new(),
+            fails_at,
+        };
+        let got = type_steps(&events, &mut typist, steps, deadline);
+        (got, String::from_utf8(typist.typed).unwrap())
+    }
+
+    #[test]
+    fn each_command_is_typed_once_the_one_before_it_is_answered() {
+        for case in &CASES {
+            let (steps, talk) = good(case);
+            let now = Instant::now();
+            let (got, commands) = typed(&steps, &talk, None, now, now + BOOT_TIMEOUT);
+            assert_eq!(got.serial, talk.serial);
+            let wanted: String = steps.iter().map(|s| format!("{}\r", s.command)).collect();
+            assert_eq!(commands, wanted);
+            assert!(verdict(case, &steps, &got, disk(1, "text")).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_port_that_takes_no_more_leaves_the_text_and_names_the_command() {
+        let (steps, talk) = good(&CASES[0]);
+        let now = Instant::now();
+        let (got, _) = typed(&steps, &talk, Some(3), now, now + BOOT_TIMEOUT);
+        assert!(got.serial.contains("A document in Documents."));
+        match verdict(&CASES[0], &steps, &got, disk(1, "text")) {
+            Err(GateFailure::NoVerdict { missing }) => {
+                let named = |what: &String| what.contains("the answer to \"app list\"");
+                assert!(missing.iter().any(named), "{missing:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn output_read_at_the_deadline_does_not_count_and_nothing_is_typed_after_it() {
+        let (steps, talk) = good(&CASES[0]);
+        let now = Instant::now();
+        let soon = now + Duration::from_millis(100);
+        let (got, commands) = typed(&steps, &talk, None, soon, soon);
+        assert_eq!((got.serial.as_str(), commands.as_str()), ("", ""));
+        let (_, commands) = typed(&steps, &talk, None, now, now);
+        assert_eq!(commands, "");
+    }
+
+    /// The command is typed, and so the deadline looked at, before all that is queued was taken.
+    #[test]
+    fn a_guest_that_never_stops_printing_does_not_hold_a_turn() {
+        let (sender, events) = mpsc::channel();
+        let now = Instant::now();
+        let noise = "x".repeat(1024);
+        for text in std::iter::once(SYSTEM_IDLE).chain((0..256).map(|_| noise.as_str())) {
+            let chunk = OutputChunk {
+                is_stderr: false,
+                text: text.to_owned(),
+                received_at: now,
+            };
+            sender.send(OutputEvent::Chunk(chunk)).unwrap();
+        }
+        drop(sender);
+        let steps = [step("ls", "")];
+        let talk = type_steps(&events, &mut Vec::new(), &steps, now + BOOT_TIMEOUT);
+        assert_eq!(talk.serial.len(), SYSTEM_IDLE.len() + 256 * 1024);
+        assert!(talk.typed[0] < 2 * MAX_RECEIVE_BYTES, "{:?}", talk.typed);
+    }
+
+    #[test]
+    fn the_logs_of_an_earlier_run_are_removed() {
+        let folder = std::env::temp_dir().join(format!("slatefs-programs-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        remove_logs(&folder).unwrap();
+        fs::write(folder.join(CASES[0].log), "old").unwrap();
+        remove_logs(&folder).unwrap();
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+        fs::remove_dir(&folder).unwrap();
     }
 
     #[test]

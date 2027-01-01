@@ -1376,7 +1376,7 @@ Both boot the storage service on a SlateFS disk that the host makes, with test k
 | Q10 | clean-up after a program, with block writes that fail, on the service's own timer |
 | Q12 | the ordinary system image on a disk the service refuses |
 | Q13 | the limit on the service's reports |
-| Q14 | today's programs on a disk the service serves, through the old (v1) protocol. The host types into the serial shell (`xtask/src/slatefs_service_lane/programs.rs`) and compares each answer line by line: `ls`, `cat` in home and in Documents, `app list`, an installed app that starts and ends, an unknown command, and `rm`, `touch` and `>`, which fail with a storage error. The volume then has one commit more, its boot epoch, and the same files |
+| Q14 | today's programs on a disk the service serves, through the old (v1) protocol. The host types into the serial shell (`xtask/src/slatefs_service_lane/programs.rs`) and compares each answer line by line: `ls`, `cat` in home and in Documents, `app list`, an installed app that starts and ends, an unknown command, and `touch`, `rm`, `mv`, `cp` and `>`, which fail with a storage error. The volume then has one commit more, its boot epoch, and the same files |
 | Q14b | the same disk without the apps folder's alias: the start of an app says `cannot start`, not `command not found` |
 | Q3 | a second storage program and a program that only computes get on while another writes 8 MiB |
 | Q7, in Q3's boot | 60 programs end, 15 at a time, while two others write: each end is acknowledged within 64 completed requests, and not before two commits outside a request. Which commits they were is not checked here but in the host test `an_end_is_acknowledged_once_its_clean_up_is_durable` (`store/tests/slatefs_service_loop.rs`) |
