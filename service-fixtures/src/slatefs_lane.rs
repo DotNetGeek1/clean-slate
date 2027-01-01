@@ -169,7 +169,8 @@ codes! {
         OneRequest = 8, "one-request";
         /// Q10. Leaves a temporary with [`SLATE_LEFT_BYTES`] behind and exits.
         LeaveTemporary = 9, "leave-temporary";
-        /// Q11. Six v1 requests are `EIO`, change nothing, and a v2 read then works.
+        /// Q11. Of six v1 requests the three reads say what v2 says, and the three changes are
+        /// `EIO` and change nothing; a v2 read then works.
         V1 = 10, "v1";
         /// Q13. Writes whose first block write fails, until the kernel has dropped
         /// [`SLATE_REPORTS_DROPPED`] reports; then one more whose report must be printed. Each is
@@ -248,7 +249,8 @@ codes! {
         DamageAlias = 29, "damage alias";
         /// A failure's value is the writes made without the volume closing.
         VolumeClosed = 30, "volume closed";
-        /// A v1 request. A failure's value is its number, from 1, if it succeeded.
+        /// A v1 request. A failure's value is its number, from 1, if it was a read answered
+        /// wrongly or a change that succeeded.
         V1Requests = 31, "v1 requests";
         /// The volume's generation and the file are as before the v1 requests.
         V1Unchanged = 32, "v1 changed nothing";

@@ -1368,7 +1368,7 @@ Both boot the storage service on a SlateFS disk that the host makes, with test k
 
 | Cases | What they show |
 |---|---|
-| Q1, Q11 | every v2 operation; v1 requests are refused and change nothing |
+| Q1, Q11 | every v2 operation; v1 list, look-up and read say what v2 says; v1 changes are refused and change nothing |
 | Q2 | nothing of another dataset, and no other fixed ID, can be reached or told apart. The program's folder is the root of its dataset on this disk, so objects of the same dataset outside the folder are checked on the host only (`store/tests/slatefs_service_aliases.rs`) |
 | Q4, Q4b | a service restarted after each block write of a create, and the boot's first instance after the last one, so that the next instance has to recognise a request the first made durable; one restarted on a disk that changed under it |
 | Q5 | a reboot: the next boot epoch, and the same names and bytes |

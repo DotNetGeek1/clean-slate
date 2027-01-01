@@ -54,6 +54,9 @@
 //! `NotFound` with the same status, generation and length as absence; the time taken can
 //! differ (an out-of-scope object costs an ancestry walk).
 //!
+//! **v1 requests** ([`SlateService::serve_v1`], `slatefs_v1`): three reads through the folders with
+//! fixed IDs, which bind no session and change nothing; every other one is a store error.
+//!
 //! **Already recorded** (#761). A mutation about to be refused because its capability reaches
 //! nothing, a fixed ID in its header is refused, or the writer table is full is first looked for in
 //! its session's record: an earlier instance may have applied it and exited before completing it.
@@ -198,6 +201,7 @@ use crate::slatefs::{
     MAX_SESSIONS, OBJECT_ID_BASE, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES, RETIRE_BATCH,
     SELECTOR_MAGIC, TEMPORARY_NAME,
 };
+use crate::slatefs_v1::ListPlaces;
 use crate::{superblock_format_version, SLATEFS_SERVICE_MAX_TEMPORARIES, SUPERBLOCK_SLOTS};
 
 // --- Memory -------------------------------------------------------------------------------
@@ -1375,6 +1379,8 @@ pub struct SlateService<D, R> {
     cleanup_reported: bool,
     suspension_reported: bool,
     stats: ServiceStats,
+    /// Where the last v1 listings stopped (`slatefs_v1`).
+    pub(crate) list_places: ListPlaces,
 }
 
 impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
@@ -1401,6 +1407,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             cleanup_reported: false,
             suspension_reported: false,
             stats: ServiceStats::default(),
+            list_places: Default::default(),
         };
         // Every check that can refuse runs on a read-only mount first, which never writes: a
         // read-write mount may write (it restores degraded selector redundancy) before anything
@@ -1970,8 +1977,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
 
     /// Reports a coordinator that failed closed, or suspended housekeeping, once, and reopens
     /// after a poisoned commit. Whatever may have closed or poisoned the coordinator is followed
-    /// by this: a request, a session end, a scheduled step, a start and a reopen.
-    fn check_health(&mut self) {
+    /// by this: a request (v1 or v2), a session end, a scheduled step, a start and a reopen.
+    pub(crate) fn check_health(&mut self) {
         let State::Serving(coordinator) = &mut self.state else {
             return;
         };
@@ -2075,8 +2082,8 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let State::Serving(coordinator) = &mut self.state else {
             return Err(Answer::status(V2Status::Corrupt));
         };
-        // An error is the coordinator's own state, which `answer` has checked: were it one, what
-        // the ID means would not be known.
+        // An error is the coordinator's own state, which `answer` and `answer_v1` have checked:
+        // were it one, what the ID means would not be known.
         let found = self.scopes.resolve(attested, &mut |fixed| {
             coordinator
                 .resolve_alias(fixed)
@@ -2091,6 +2098,29 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         match found {
             ScopeLookup::Found(scope) => Ok(scope),
             _ => Err(Answer::status(V2Status::NotFound)),
+        }
+    }
+
+    /// The folder fixed ID `directory` names for a v1 request (`slatefs_v1`), found, and the volume
+    /// closed on damage, as [`SlateService::resolve`] does for v2. `None` if it is not known or
+    /// there is none.
+    pub(crate) fn folder_scope(&mut self, directory: u64) -> Option<Scope> {
+        let attested = Attested {
+            holder: 0,
+            session: 0,
+            capability: directory,
+            rights: 0,
+            capacity: 0,
+            epoch: 0,
+        };
+        self.resolve(&attested).ok()
+    }
+
+    /// The coordinator, while requests are served.
+    pub(crate) fn serving_mut(&mut self) -> Option<&mut Coordinator<D, ServiceNames>> {
+        match &mut self.state {
+            State::Serving(coordinator) => Some(coordinator),
+            _ => None,
         }
     }
 
@@ -2330,7 +2360,7 @@ pub fn status_of(error: ObjectError) -> V2Status {
     V2Status::from_u16(error.status()).unwrap_or(V2Status::Corrupt)
 }
 
-fn kind_of(kind: ObjectKind) -> FolderEntryKind {
+pub(crate) fn kind_of(kind: ObjectKind) -> FolderEntryKind {
     match kind {
         ObjectKind::File => FolderEntryKind::File,
         ObjectKind::Folder => FolderEntryKind::Folder,

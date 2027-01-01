@@ -4,12 +4,12 @@
 //! client side.
 //!
 //! Every request is a v2 one through `StorageV2` with the process's one `WriteCounter`, but for the
-//! re-sends of `restart` and the v1 requests of `v1`.
+//! re-sends of `restart` and the v1 requests of `v1`, of which the service serves the reads.
 
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_GRANT;
 use clean_slate_capability::Rights;
 use clean_slate_native_abi::directory::FOLDER_ID_BASE;
-use clean_slate_native_abi::object::{FolderEntryKind, FOLDER_LIST_RECORDS};
+use clean_slate_native_abi::object::{FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS};
 use clean_slate_native_abi::status::{
     is_status, STATUS_EACCES, STATUS_EAGAIN, STATUS_EINVAL, STATUS_EIO, STATUS_ENOSPC,
     STATUS_ESTALE, STATUS_ETIMEDOUT,
@@ -1090,6 +1090,20 @@ impl<S: Syscalls> Lane<'_, S> {
         self.quiet()?;
         let wanted = (SLATE_OWN_FILE, FILE, BYTES.len() as u64);
         let before = self.lookup(client, root, wanted)?;
+        // What the v1 reads must say: the same as the v2 ones.
+        let own = FolderRecord::new(file.id, file.epoch, wanted.2, FILE, SLATE_OWN_FILE);
+        let mut page = [None; FOLDER_LIST_RECORDS];
+        self.list(client, root, V2_LIST_MAX_RESULTS, |at, child| {
+            if let Some(entry) = page.get_mut(at as usize) {
+                let V2Record { id, epoch, .. } = *child;
+                let record = FolderRecord::new(id, epoch, child.size, child.kind, child.name);
+                *entry = Some(record);
+            }
+            true
+        })?;
+        if !page.contains(&Some(own)) {
+            return Err(self.wrong(0));
+        }
         self.enter(SlateStep::Window);
         self.ask(SlateAsk::WindowOpen, 0)?;
 
@@ -1098,20 +1112,31 @@ impl<S: Syscalls> Lane<'_, S> {
         let object = Object::new(handle, file.id);
         const REQUESTS: u64 = 6;
         for request in 1..=REQUESTS {
+            // Whether a read that was served said exactly that.
             let sent = self.send(|sys| match request {
-                1 => folder
-                    .list_page(sys, 0, &mut [None; FOLDER_LIST_RECORDS])
-                    .map(drop),
-                2 => folder.lookup(sys, SLATE_OWN_FILE).map(drop),
-                3 => object.read_at(sys, 0, &mut [0; 16]).map(drop),
-                4 => folder.create_file(sys, b"v1-made").map(drop),
-                5 => object.write_at(sys, 0, b"v1"),
-                _ => folder.remove(sys, SLATE_OWN_FILE),
+                1 => {
+                    let mut listed = [None; FOLDER_LIST_RECORDS];
+                    folder
+                        .list_page(sys, 0, &mut listed)
+                        .map(|_| listed == page)
+                }
+                2 => folder
+                    .lookup(sys, SLATE_OWN_FILE)
+                    .map(|record| record == own),
+                3 => {
+                    let mut bytes = [0; 2 * BYTES.len()];
+                    object
+                        .read_at(sys, 0, &mut bytes)
+                        .map(|read| &bytes[..read] == BYTES)
+                }
+                4 => folder.create_file(sys, b"v1-made").map(|_| true),
+                5 => object.write_at(sys, 0, b"v1").map(|()| true),
+                _ => folder.remove(sys, SLATE_OWN_FILE).map(|()| true),
             })?;
-            match sent {
-                Err(Error::Failed(STATUS_EIO)) => {}
-                Err(error) => return Err(self.failed(error)),
-                Ok(()) => return Err(self.wrong(request)),
+            match (request, sent) {
+                (1..=3, Ok(true)) | (4.., Err(Error::Failed(STATUS_EIO))) => {}
+                (_, Err(error)) => return Err(self.failed(error)),
+                (_, Ok(_)) => return Err(self.wrong(request)),
             }
         }
         self.enter(SlateStep::Window);

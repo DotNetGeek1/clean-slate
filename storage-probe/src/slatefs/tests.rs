@@ -5,7 +5,9 @@
 use super::*;
 use clean_slate_native_abi::directory::{HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID};
 use clean_slate_native_abi::object::{
-    OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+    ObjectSubmitAt, OBJECT_OP_CREATE_FILE, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT,
+    OBJECT_OP_REMOVE, OBJECT_OP_WRITE_AT, OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT,
+    SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_native_abi::storage_v2::{
@@ -64,10 +66,14 @@ enum Wrong {
     AlwaysBusy,
     /// Data writes find no space.
     NoSpace,
-    /// A v1 request is served, answered as absent, or changes the volume.
+    /// The v1 changes are served, or a v1 request changes the volume.
     V1Served,
-    V1NotFound,
     V1Commits,
+    /// The role's v1 request of this number, from 1, is answered as absent.
+    V1NotFound(u64),
+    /// Its v1 read of this number is answered `EIO`, or with one byte wrong.
+    V1Refused(u64),
+    V1WrongByte(u64),
     /// Report tokens never come back, or are never used up.
     NoRefill,
     NothingDropped,
@@ -121,6 +127,8 @@ struct World {
     dropped: u64,
     last_printed: bool,
     calls: Vec<SlateCall>,
+    /// The answer to the last v1 request, for its poll.
+    v1_answer: (u64, Vec<u8>),
 }
 
 const ROOT: u64 = FOLDER_ID_BASE + 1;
@@ -167,6 +175,7 @@ impl World {
             dropped: 0,
             last_printed: false,
             calls: Vec::new(),
+            v1_answer: (STATUS_EIO, Vec::new()),
         }
     }
 
@@ -471,6 +480,63 @@ impl World {
         })
     }
 
+    /// What a v1 request's poll answers: the reads are served, and every change is `EIO`.
+    fn serve_v1(&mut self, submit: &ObjectSubmitAt, name: &[u8]) -> (u64, Vec<u8>) {
+        let id = match submit.object_id {
+            STORAGE_PROBE_FOLDER_ID => self.root,
+            id => id,
+        };
+        let mut children: Vec<_> = self
+            .objects
+            .iter()
+            .filter(|(_, object)| object.parent == Some(id))
+            .map(|(id, object)| {
+                let (kind, len) = match &object.bytes {
+                    Some(bytes) => (FILE, bytes.len() as u64),
+                    None => (FOLDER, 0),
+                };
+                FolderRecord::new(*id, object.epoch, len, kind, &object.name)
+            })
+            .collect();
+        children.sort_by_key(|child| child.name().to_vec());
+        let served = |output: Vec<u8>| (output.len() as u64, output);
+        let refused = (STATUS_EIO, Vec::new());
+        let (number, mut answer) = match submit.op {
+            OBJECT_OP_LIST => {
+                let page = children.iter().skip(submit.offset as usize);
+                let page = page.take(FOLDER_LIST_RECORDS);
+                (1, served(page.flat_map(FolderRecord::encode).collect()))
+            }
+            OBJECT_OP_LOOKUP => {
+                let child = children.iter().find(|child| child.name() == name);
+                (2, served(child.expect("a child").encode().to_vec()))
+            }
+            OBJECT_OP_READ_AT => {
+                let bytes = self.objects[&id].bytes.as_ref().expect("a file");
+                let start = bytes.len().min(submit.offset as usize);
+                let end = bytes.len().min(start + submit.len as usize);
+                (3, served(bytes[start..end].to_vec()))
+            }
+            OBJECT_OP_CREATE_FILE => (4, refused),
+            OBJECT_OP_WRITE_AT => (5, refused),
+            OBJECT_OP_REMOVE => (6, refused),
+            op => panic!("v1 op {op}"),
+        };
+        match self.wrong {
+            Some(Wrong::V1Served) if number == 4 => {
+                answer = served(FolderRecord::new(9, 9, 0, FILE, name).encode().to_vec());
+            }
+            Some(Wrong::V1Served) if number > 4 => answer = served(Vec::new()),
+            Some(Wrong::V1NotFound(at)) if at == number => answer = (STATUS_ENOENT, Vec::new()),
+            Some(Wrong::V1Refused(at)) if at == number => answer = (STATUS_EIO, Vec::new()),
+            // In a record, its epoch.
+            Some(Wrong::V1WrongByte(at)) if at == number => answer.1[8] ^= 1,
+            Some(Wrong::V1Commits) => self.generation += 1,
+            _ => {}
+        }
+        answer
+    }
+
     fn place(&mut self, id: u64, folder: u64, name: &[u8]) -> Vec<u8> {
         let object = self.objects.get_mut(&id).unwrap();
         object.parent = Some(folder);
@@ -627,20 +693,27 @@ impl Syscalls for Kernel {
                 STATUS_EAGAIN
             }
             (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_SUBMIT_AT) => {
+                // SAFETY: the client passes `args[3]` readable bytes at `args[2]`.
+                let descriptor =
+                    unsafe { std::slice::from_raw_parts(args[2] as *const u8, args[3] as usize) };
+                let submit = ObjectSubmitAt::decode(descriptor).expect("a descriptor");
+                let mut name = vec![0; submit.payload_len()];
+                let (from, len) = (submit.data as *const u8, name.len());
+                // SAFETY: and the payload at `data`.
+                unsafe { std::ptr::copy_nonoverlapping(from, name.as_mut_ptr(), len) };
                 world(|world| {
                     world.handed += 1;
-                    if world.is(Wrong::V1Commits) {
-                        world.generation += 1;
-                    }
+                    world.v1_answer = world.serve_v1(&submit, &name);
                 });
                 V1_REQUEST
             }
             (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_POLL) if args[1] == V1_REQUEST => {
-                world(|world| match world.wrong {
-                    Some(Wrong::V1Served) => 0,
-                    Some(Wrong::V1NotFound) => STATUS_ENOENT,
-                    _ => STATUS_EIO,
-                })
+                let (status, output) = world(|world| world.v1_answer.clone());
+                let (to, len) = (args[3] as *mut u8, output.len());
+                assert!(len as u64 <= args[2], "no room for the answer");
+                // SAFETY: the client passes `args[2]` writable bytes at `args[3]`.
+                unsafe { std::ptr::copy_nonoverlapping(output.as_ptr(), to, len) };
+                status
             }
             _ => {
                 let status = self.0.syscall(nr, args);
@@ -1007,13 +1080,16 @@ fn leave_temporary_leaves_one_that_no_name_reaches() {
 
 #[test]
 fn v1_fails_on_any_answer_but_eio_and_on_any_change() {
-    assert_eq!(
-        fails(SlateRole::V1, Wrong::V1NotFound),
-        status(SlateStep::V1Requests, STATUS_ENOENT)
-    );
+    for request in 1..=6 {
+        assert_eq!(
+            fails(SlateRole::V1, Wrong::V1NotFound(request)),
+            status(SlateStep::V1Requests, STATUS_ENOENT),
+            "request {request}"
+        );
+    }
     assert_eq!(
         fails(SlateRole::V1, Wrong::V1Served),
-        value(SlateStep::V1Requests, 1)
+        value(SlateStep::V1Requests, 4)
     );
     for wrong in [Wrong::ExtraRequest, Wrong::ExtraBlockWrite] {
         assert_eq!(
@@ -1025,6 +1101,22 @@ fn v1_fails_on_any_answer_but_eio_and_on_any_change() {
         fails(SlateRole::V1, Wrong::V1Commits).step,
         SlateStep::V1Unchanged
     );
+}
+
+/// The list, the look-up and the read must be served, and say what the v2 reads say.
+#[test]
+fn v1_fails_on_a_read_that_is_refused_or_wrong() {
+    for request in 1..=3 {
+        assert_eq!(
+            fails(SlateRole::V1, Wrong::V1Refused(request)),
+            status(SlateStep::V1Requests, STATUS_EIO),
+            "request {request}"
+        );
+        assert_eq!(
+            fails(SlateRole::V1, Wrong::V1WrongByte(request)),
+            value(SlateStep::V1Requests, request)
+        );
+    }
 }
 
 #[test]

@@ -280,7 +280,7 @@ fn the_private_operation_measures_fills_runs_the_groups_and_leaks() {
     // SAFETY: the region is leaked and used by nothing else.
     kernel.with(|heap| unsafe { heap.init(base, SERVICE_HEAP_BYTES) });
 
-    // The shipped loop answers it as any v1 request.
+    // The shipped loop answers it as every operation it does not serve.
     let mut shipped = in_service(true, || {
         ServiceLoop::start(ram.clone(), None, ROLE, &mut kernel)
     })
