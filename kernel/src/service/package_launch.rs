@@ -1596,7 +1596,9 @@ mod tests {
         assert_eq!(other_app_name(&[b'a'; 40], 1), "?");
         assert_eq!(other_app_name(&[b'a'; PROGRAM_NAME_MAX], 0), "?");
         assert_eq!(other_app_name(&[0; PROGRAM_NAME_MAX], 0), "?");
-        assert_eq!(other_app_name(b"a\nb", 0), "?");
+        let mut unsafe_name = [0; PROGRAM_NAME_MAX];
+        unsafe_name[..3].copy_from_slice(b"a\nb");
+        assert_eq!(other_app_name(&unsafe_name, 0), "?");
     }
 
     /// Review M3: a service that never answers ends the load at its deadline, with the request
