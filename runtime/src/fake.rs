@@ -504,14 +504,18 @@ impl FakeKernel {
         self.objects.gone.push(id);
     }
 
-    /// The storage service restarted, or the machine rebooted: everything staged since the
-    /// last commit is forgotten, and buffers and requests are gone with the old process.
+    /// The machine rebooted, or a program is newly started after the storage service was:
+    /// everything staged since the last commit is forgotten, and buffers and requests are gone with
+    /// the old process, as is an error the kernel owed it for lost changes (#826). A storage crash
+    /// under a program that lives on is [`Self::crash_storage`].
     pub fn restart_storage(&mut self) {
         for object in &mut self.objects.objects {
             object.staged = object.committed.clone();
         }
         self.objects.done.clear();
         self.buffers.clear();
+        self.objects.unsaved = false;
+        self.objects.lost = FakeLost::No;
     }
 
     /// The storage service crashed and was started again, and the caller lives on (#826):
@@ -1661,6 +1665,27 @@ mod crash_tests {
         sys.restart_storage();
         HOME.commit(&mut sys).unwrap();
         assert_eq!(sys.object_committed(file.id), Some(&b"kept"[..]));
+    }
+
+    /// What the kernel owed the old program, told of its loss or not, is not the new one's; nor
+    /// is what the old one had staged a loss of the new one's at a later crash.
+    #[test]
+    fn a_reboot_forgets_what_was_owed_for_a_crash() {
+        for told in [false, true] {
+            let mut sys = kernel();
+            let file = HOME.create_file(&mut sys, b"a").unwrap();
+            HOME.file(&file).write_at(&mut sys, 0, b"lost").unwrap();
+            sys.crash_storage();
+            if told {
+                assert_eq!(HOME.commit(&mut sys), EIO);
+            }
+            sys.restart_storage();
+            HOME.commit(&mut sys).unwrap();
+            HOME.file(&file).write_at(&mut sys, 0, b"lost").unwrap();
+            sys.restart_storage();
+            sys.crash_storage();
+            HOME.commit(&mut sys).unwrap();
+        }
     }
 
     /// `Directory::replace` and `rename` go on after the refusal of their last but one step, and
