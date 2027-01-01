@@ -21,12 +21,12 @@ use clean_slate_native_abi::storage_v2::{
 use clean_slate_store::slatefs::{
     abandonment_reserve, check_orphan_records, check_volume_namespace, commit_objects, format,
     CoordinatorFaults, DatasetClass, MountOptions, ObjectFaults, ObjectInfo, ObjectKind, Scope,
-    SessionEndSpace, SessionId, Volume, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_TEMPORARIES,
-    PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES,
+    SessionEndSpace, SessionId, Volume, MAX_IO_BYTES, MAX_PAYLOAD_PAGES, MAX_SESSIONS,
+    MAX_TEMPORARIES, PAGE_SIZE, RESERVE_FULL_VOLUME_PAGES,
 };
 use clean_slate_store::slatefs_service::{
     service_format_request, Attested, CapabilityScopes, NoAliases, Notice, ServiceNames,
-    SessionEnd, SlateService, V2Request,
+    SessionEnd, SlateService, V2Request, MAX_READER_SESSIONS,
 };
 use slatefs_testkit::{check_scrub, Disk, UUID};
 
@@ -1039,4 +1039,47 @@ fn on_a_full_64_mib_volume_large_deletes_are_accepted_where_a_write_is_refused()
     }
     assert_eq!(refusals[0], 0);
     assert!(refusals[1] > 0, "the control refused nothing");
+}
+
+/// #550, P10d: a full disk and full session tables at the same time are told apart. A session the
+/// service has gets `NoSpace` for a create, a new one `TooManySessions`, for a read too. After
+/// another session has ended, the new one's same create gets the disk's own answer.
+#[test]
+fn a_full_disk_and_full_session_tables_are_told_apart() {
+    let fixture = provision();
+    let home = &fixture.home;
+    let mut service = start(&fixture);
+    full_of_files(&mut service, home, 0, 0);
+    let create = in_home(V2Op::CreateFile, 1, home);
+    // A name no create takes binds a writer and writes nothing.
+    let mut writer = 10_000;
+    while service.writer_bindings() < MAX_SESSIONS {
+        writer += 1;
+        let (bound, _) = answer(&mut service, writer, create, b"a/b");
+        assert_eq!(bound.status, V2Status::Invalid);
+    }
+    let mut reader = 20_000;
+    while service.reader_bindings() < MAX_READER_SESSIONS {
+        reader += 1;
+        let (bound, _) = answer(&mut service, reader, V2Header::new(V2Op::Commit), &[]);
+        assert_eq!(bound.status, V2Status::Ok);
+    }
+    let published = generation(&service);
+    let ask = |service: &mut Service, session, header, name: &[u8]| {
+        let (completion, output) = answer(service, session, header, name);
+        assert_eq!((completion.generation, output), (0, vec![]));
+        completion.status
+    };
+    assert_eq!(
+        ask(&mut service, writer, create, b"more"),
+        V2Status::NoSpace
+    );
+    let too_many = V2Status::TooManySessions;
+    assert_eq!(ask(&mut service, 9, create, b"more"), too_many);
+    let lookup = in_home(V2Op::Lookup, 1, home);
+    assert_eq!(ask(&mut service, 9, lookup, b"small"), too_many);
+
+    service.session_ended(holder(writer), writer);
+    assert_eq!(ask(&mut service, 9, create, b"more"), V2Status::NoSpace);
+    assert_eq!(generation(&service), published, "nothing was written");
 }

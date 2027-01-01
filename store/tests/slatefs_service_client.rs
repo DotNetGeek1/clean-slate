@@ -22,6 +22,7 @@ use clean_slate_runtime::storage::{StorageV2, V2Reply, V2Target, WriteCounter};
 use clean_slate_runtime::{Error, Syscalls};
 use clean_slate_store::slatefs::{
     commit_objects, format, DatasetClass, MountOptions, ObjectInfo, ObjectKind, Scope, Volume,
+    MAX_SESSIONS,
 };
 use clean_slate_store::slatefs_service::{
     service_format_request, Attested, CapabilityScopes, ServiceNames, SlateService, V2Request,
@@ -943,5 +944,96 @@ fn a_resend_needs_room_for_the_record() {
         made(large.create_temporary(&mut sys, home));
         assert_eq!(sys.generation(), applied + 1);
         assert_eq!(sys.writes(), [1, 1, 2]);
+    }
+}
+
+/// The first of the other programs' sessions; a session's holder is its number too.
+const OTHERS: u64 = 1000;
+
+/// Other programs' sessions fill the service's writer table. Each asks for a name no create takes,
+/// so none has a record.
+fn fill_writer_table(sys: &mut Kernel, home: V2Target) {
+    for session in OTHERS..OTHERS + MAX_SESSIONS as u64 {
+        let header = V2Header {
+            sequence: 1,
+            object_id: home.id,
+            epoch: home.epoch,
+            input_len: 3,
+            ..V2Header::new(V2Op::CreateFile)
+        };
+        let attested = Attested {
+            holder: session,
+            session,
+            capability: HOME,
+            rights: 0,
+            capacity: SLICE as u64,
+            epoch: 0,
+        };
+        let mut out = [0; SLICE];
+        sys.service
+            .serve(&V2Request { header, attested }, b"a/b", &mut out);
+    }
+    assert_eq!(sys.service.writer_bindings(), MAX_SESSIONS);
+}
+
+/// P10d: a first write refused with `TooManySessions` keeps its number, and no other write waits
+/// for it.
+#[test]
+fn a_write_refused_for_too_many_sessions_keeps_its_number() {
+    let (mut sys, home, _) = start();
+    let mut slice = buffer(&mut sys);
+    let writes = WriteCounter::new();
+    let mut client = StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+    fill_writer_table(&mut sys, home);
+    let before = sys.generation();
+    for name in [b"a", b"b"] {
+        assert_eq!(
+            status(client.create_file(&mut sys, home, name, ANY)),
+            Ok(V2Status::TooManySessions)
+        );
+        assert!(!writes.is_unsettled());
+    }
+    assert_eq!(sys.generation(), before, "nothing ran");
+    sys.service.session_ended(OTHERS, OTHERS);
+    assert_eq!(status(client.create_file(&mut sys, home, b"b", ANY)), OK);
+    assert_eq!(status(client.create_file(&mut sys, home, b"a", ANY)), OK);
+    assert_eq!(sys.writes(), [1, 1, 1, 2]);
+}
+
+/// P10d: a write of unknown outcome, sent again to a restarted service whose writer table is full.
+/// If it was recorded it gets its outcome (#761). If not, `TooManySessions` leaves it unsettled, and
+/// it runs once when a session has ended.
+#[test]
+fn a_resend_with_too_many_sessions_gets_its_record_or_stays_unsettled() {
+    for recorded in [true, false] {
+        let (mut sys, home, _) = start();
+        let mut slice = buffer(&mut sys);
+        let writes = WriteCounter::new();
+        let mut client =
+            StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+        let before = sys.generation();
+        sys.fail_next_commit(recorded);
+        assert_eq!(
+            status(client.create_file(&mut sys, home, b"f", ANY)),
+            Ok(V2Status::UnknownOutcome)
+        );
+        sys.restart();
+        fill_writer_table(&mut sys, home);
+        if !recorded {
+            assert_eq!(
+                status(client.create_file(&mut sys, home, b"f", ANY)),
+                Ok(V2Status::TooManySessions)
+            );
+            assert!(writes.is_unsettled());
+            assert_eq!(
+                status(client.create_file(&mut sys, home, b"g", ANY)),
+                PENDING
+            );
+            assert_eq!(sys.generation(), before, "nothing ran");
+            sys.service.session_ended(OTHERS, OTHERS);
+        }
+        made(client.create_file(&mut sys, home, b"f", ANY));
+        assert!(!writes.is_unsettled());
+        assert_eq!(sys.generation(), before + 1, "it ran once");
     }
 }

@@ -1741,6 +1741,15 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         self.durable.len() + admitted
     }
 
+    /// Whether the bound on sessions refuses `session`: it is neither recorded nor admitted, and
+    /// as many as the bound allows are. [`Coordinator::admit`] gives [`ObjectError::NoSpace`] for
+    /// this alone, and a caller that must tell it from a full volume asks here.
+    pub fn admission_full(&self, session: &SessionId) -> bool {
+        !self.durable.contains(session)
+            && !self.sessions.contains_key(session)
+            && self.sessions_counted() >= self.options.max_sessions
+    }
+
     /// Records of boots older than the previous one still on the volume (#718): counted when
     /// the coordinator opened and lowered by each published retirement batch. The storage
     /// service reports it above [`BACKLOG_NOTICE_RECORDS`].
@@ -1916,8 +1925,7 @@ impl<D: BlockDevice, N: NameCheck> Coordinator<D, N> {
         if let Some(found) = self.sessions.get(&session) {
             return Ok(found.latest);
         }
-        if !self.durable.contains(&session) && self.sessions_counted() >= self.options.max_sessions
-        {
+        if self.admission_full(&session) {
             return Err(ObjectError::NoSpace);
         }
         let latest = self
