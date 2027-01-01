@@ -102,8 +102,8 @@ pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
 /// A rescue save at a stop that could not give the text its name (#823): the whole text is
 /// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
-/// saved is as it was. 0 is no status, so nothing else fails so. When the storage service crashed
-/// during the save the text is gone, and the commit fails (#826): the save then fails with the
+/// saved is as it was. 0 is no status, so nothing else fails so. When a crash of the storage
+/// service lost staged text of the save, the commit fails (#826): the save then fails with the
 /// rename's error, and is never this.
 pub const SAVE_KEPT: Error = Error::Failed(0);
 

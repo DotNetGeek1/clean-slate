@@ -113,11 +113,13 @@ fn check_crash(segment: &str, shell: u64, fault: Fault, attempt: u32) -> Result<
     Ok(number(armed, "commits")? == 0)
 }
 
-/// Whether every row that ends because of a fault runs again. `transcript` is all output so far,
-/// `segment` that since the fault was asked for. A client that lost changes has a hook line; if it
+/// Whether every row that ends because of a fault runs again. `before` is the output until the
+/// fault was asked for, `segment` that since. A client that lost changes has a hook line; if it
 /// is the audit service, it must have ended, since it will. Each row that ended must be ready
-/// again, and init must have said so, and then that all rows run.
-fn check_rows(transcript: &str, segment: &str) -> Result<(), String> {
+/// again, and init must have said so, and then that all rows run. The audit service may say that
+/// its write was refused only when the crash explains it: it lost something, or the crash failed
+/// a change that was in service. It ends then as well.
+fn check_rows(before: &str, segment: &str) -> Result<(), String> {
     let lost = only_kernel_line(segment, "[CAP ] object queue lost staged changes ")?;
     let clients: Vec<u64> = kernel_lines(segment, "[HOOK] storage loss client=")
         .map(|line| number(line, "client"))
@@ -125,14 +127,26 @@ fn check_rows(transcript: &str, segment: &str) -> Result<(), String> {
     if clients.len() as u64 != number(lost, "clients")? {
         return Err(format!("{lost:?}, but hook lines for {clients:?}"));
     }
-    for client in clients {
+    let audit = audit_pid(before)?;
+    let refused = segment.contains(&audit_refused(audit));
+    if refused
+        && !clients.contains(&audit)
+        && kernel_lines(segment, "[CAP ] object queue failed in-service=")
+            .next()
+            .is_none()
+    {
+        return Err(format!(
+            "the audit service pid={audit} says its write was refused, but it lost nothing and no change in service failed"
+        ));
+    }
+    for client in clients.into_iter().chain(refused.then_some(audit)) {
         let launched = format!("[SVC ] launch service={AUDIT_SERVICE} pid={client} ");
         let reaped = format!("[SVC ] reaped service={AUDIT_SERVICE} pid={client} ");
-        if kernel_lines(transcript, &launched).next().is_some()
+        if kernel_lines(before, &launched).next().is_some()
             && kernel_lines(segment, &reaped).next().is_none()
         {
             return Err(format!(
-                "the audit service pid={client} lost changes and has not ended for it yet"
+                "the audit service pid={client} was or will be refused and has not ended for it yet"
             ));
         }
     }
@@ -216,7 +230,8 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
             says(segment, shell, "ready=0")
         })?;
         expect(lane, shell, OLD, "before the fault")?;
-        let audit = match audit_pid(&lane.session.transcript()) {
+        let before = lane.session.transcript();
+        let audit = match audit_pid(&before) {
             Ok(pid) => pid,
             Err(reason) => return lane.session.fail(reason),
         };
@@ -233,7 +248,6 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
         })?;
         expect(lane, shell, NEW, "after the second copy")?;
         lane.session.mark_at(faulted);
-        let before = lane.session.transcript();
         lane.session
             .wait("every row runs again", STEP_TIMEOUT, &mut |segment| {
                 check_rows(&before, segment)
@@ -340,6 +354,33 @@ mod tests {
             assert_eq!(check(&segment).is_ok(), over, "{line}");
         }
         assert_eq!(audit_pid(&format!("{LAUNCHED}{segment}")), Ok(15));
+    }
+
+    /// Its refused write is explained by its own loss (the test above), by a change that the crash
+    /// failed in service, or not at all.
+    #[test]
+    fn a_refused_write_of_the_audit_service_needs_its_reason() {
+        let ended = format!(
+            "[IPC ] {}\n\
+             [SVC ] reaped service=21760 pid=10 residue=0\n\
+             [SVC ] ready service=21760 pid=15 gen=2\n\
+             [IPC ] console pid=1: [INIT] service=21760 ready gen=2\n\
+             [IPC ] console pid=1: {SETTLED_TERMINAL_DESKTOP}\n",
+            audit_refused(10)
+        );
+        let lost = marked() + &ended;
+        assert_eq!(check_rows(LAUNCHED, &lost), Ok(()));
+        let unexplained = lost
+            .replace("[HOOK] storage loss client=10\n", "")
+            .replace("clients=2", "clients=1");
+        let refused = check_rows(LAUNCHED, &unexplained);
+        assert!(refused.unwrap_err().contains("lost nothing"));
+        let in_service = format!("[CAP ] object queue failed in-service=1\n{unexplained}");
+        assert_eq!(check_rows(LAUNCHED, &in_service), Ok(()));
+        let running = in_service.replace("[SVC ] reaped service=21760", "[X] 21760");
+        assert!(check_rows(LAUNCHED, &running)
+            .unwrap_err()
+            .contains("has not ended"));
     }
 
     #[test]

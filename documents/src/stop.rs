@@ -21,11 +21,12 @@
 //! stop: a save whose rename was given up on, or failed, commits it, and the next start keeps it
 //! under a name the person sees (`store::SAVE_KEPT`). That is one request, sent first, and each
 //! request waited 57 ms (median) for a place: 150 ms are mostly enough. Without a place the text
-//! is durable at the next commit, anyone's. All this holds unless the storage service crashes
-//! during the save, which drops what was staged: the commit then fails (#826), the save says that
-//! the text was not kept, and the temporary file can be left. It is empty then, or, when another
-//! program committed during the save, it holds what was staged by that commit: zeros, or part of
-//! the text with zeros after it. For a file from elsewhere two more requests remove the empty file made for it, which often do not fit in.
+//! is durable at the next commit, anyone's. All this holds unless a crash of the storage service
+//! loses staged text: the commit then fails (#826), the save says that the text was not kept, and
+//! the temporary file can be left. It is empty then, or, when another program committed during the
+//! save, it holds what was staged by that commit: zeros, or part of the text with zeros after it.
+//! For a file from elsewhere two more requests remove the empty file made for it, which often do
+//! not fit in.
 //!
 //! **An old refusal is taken first (#826).** After a crash of the storage service the kernel
 //! refuses the next change of a program that was given an answer while something was not durable.
