@@ -87,7 +87,6 @@ struct TreeEntry {
     epoch: u64,
 }
 
-/// The fake's object capability (syscall 8): grants, objects and completed requests.
 /// Whether the caller lost staged changes, and was told by an `EIO` (#826).
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum FakeLost {
@@ -97,6 +96,7 @@ enum FakeLost {
     Told,
 }
 
+/// The fake's object capability (syscall 8): grants, objects and completed requests.
 #[derive(Default)]
 struct FakeObjects {
     /// `(handle, object id, write right)`.
@@ -517,7 +517,8 @@ impl FakeKernel {
     /// The storage service crashed and was started again, and the caller lives on (#826):
     /// everything staged since the last commit is forgotten. When the caller had been answered
     /// since, the kernel refuses its next change with `EIO`, and then its commits until a change
-    /// succeeds, as for a real one (`native-abi/src/object.rs`).
+    /// succeeds, as for a real one (`native-abi/src/object.rs`). A request is served when it is
+    /// submitted here, so none is ever in service at the crash.
     pub fn crash_storage(&mut self) {
         for object in &mut self.objects.objects {
             object.staged = object.committed.clone();

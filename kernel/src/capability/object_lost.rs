@@ -17,6 +17,9 @@
 //!   told yet has its next change refused, whatever it is. From then on only its commits are
 //!   refused, until a change of it succeeds: a commit with nothing behind it has nothing to say.
 //!   Reads always pass.
+//! - **An error given at the crash itself** ([`LostChanges::told`]). A change that must not run
+//!   twice and was in service is answered with the same error right away
+//!   (`ObjectRequestQueue::fail_unfinished_changes`). That tells a client that lost something.
 //!
 //! The package loader's requests and v2 requests are never looked at, and an instance that takes
 //! session ends (a SlateFS disk: every change is durable, or nothing of it is) never makes a
@@ -176,6 +179,16 @@ impl LostChanges {
             }
         });
         refused
+    }
+
+    /// `client`'s change was answered with a storage error because its service ended: if it lost
+    /// something in that crash, it is told by it. [`Self::service_gone`] must have run.
+    pub(super) fn told(&mut self, client: HolderId) {
+        self.update(|mark| {
+            if mark.client == client && mark.lost == Lost::Untold {
+                mark.lost = Lost::Told;
+            }
+        });
     }
 
     /// `client` ended. `changing`: the living instance that had a change of it in service, which

@@ -19,7 +19,7 @@ use clean_slate_block::fake::FakeBlockDevice;
 use clean_slate_block::fault::{FaultAction, FaultInjectingBlockDevice, FaultPlan, FaultTrigger};
 use clean_slate_block::{BlockDeviceId, BlockGeometry, BlockIoError, BlockTransportError};
 use clean_slate_capability::syscall_abi::SYSCALL_NR_CAP_DELEGATE;
-use clean_slate_documents::store::{DocStore, Store};
+use clean_slate_documents::store::{DocStore, Store, SAVE_TEMP, SAVE_UNCONFIRMED};
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::directory::{
     app_state_directory_id, DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID,
@@ -547,6 +547,35 @@ fn documents_saves_whole_or_says_so() {
             look: &note,
             again: true,
         });
+    }
+}
+
+/// Storage crashed with the save's rename waiting or in service: Documents removes its temporary
+/// file, whose text is gone. When the rename was done and only its answer was lost there is none,
+/// and the save is not confirmed.
+#[test]
+fn documents_cleans_up_after_a_rename_that_storage_crashed_in() {
+    let disk = Machine::disk(|machine| with_note(&mut machine.client()));
+    let save = |crash: Option<(usize, When)>| {
+        let mut machine = Machine::from(&disk);
+        machine.arm(crash.as_slice());
+        let result = DocStore::new(machine.client(), DOCUMENTS).write(b"note", &bytes(b'n', 1300));
+        let ops = machine.ops.clone();
+        let look = |sys: &mut Process<'_>| {
+            let temp = holds(sys, DOCUMENTS_FOLDER, SAVE_TEMP);
+            format!("{}; {temp}", note(sys))
+        };
+        (result, ops, machine.durable(look))
+    };
+    let (_, ops, _) = save(None);
+    let rename = ops.iter().position(|op| *op == OBJECT_OP_RENAME).unwrap();
+    for when in WHENS {
+        let (result, _, files) = save(Some((rename, when)));
+        let (error, left) = match when {
+            When::Idle | When::Before => (Error::Failed(STATUS_EIO), "700xo; no file"),
+            When::After => (SAVE_UNCONFIRMED, "1300xn; no file"),
+        };
+        assert_eq!((result, files.as_str()), (Err(error), left), "{when:?}");
     }
 }
 

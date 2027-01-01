@@ -85,6 +85,11 @@ mod lost_tests;
 #[path = "object_lost_saves.rs"]
 mod lost_saves;
 
+/// #826: the storage service ends with requests in service.
+#[cfg(test)]
+#[path = "object_service_end.rs"]
+mod service_end;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
     Free,
@@ -1138,6 +1143,34 @@ impl ObjectRequestQueue {
         reclaimed
     }
 
+    /// #826: the storage-service instance `server` ended with these requests in service. A
+    /// change that [`runs_once`] may have been carried out, so the next instance never gets it:
+    /// it is done with `OBJECT_STATUS_STORE_ERROR`, outcome not known, its buffer goes to
+    /// `release` and its client wakes. Requests of any other kind are left as they are. Called
+    /// after [`Self::service_gone`]: a client that lost changes in the crash is told by the error.
+    pub fn fail_unfinished_changes(
+        &mut self,
+        server: HolderId,
+        mut release: impl FnMut(SharedBufferId),
+    ) -> usize {
+        let mut failed = 0usize;
+        for slot in &mut self.slots {
+            if slot.state != SlotState::InService || slot.server != server || !runs_once(slot.op) {
+                continue;
+            }
+            slot.state = SlotState::Done;
+            slot.status = OBJECT_STATUS_STORE_ERROR;
+            slot.len = 0;
+            if let Some((buffer, _)) = slot.buffer.take() {
+                release(buffer);
+            }
+            wake_all_registered(object_request_wait_key(slot.request_id));
+            self.lost.told(slot.client);
+            failed += 1;
+        }
+        failed
+    }
+
     /// Returns in-flight work to the pending queue after the object service holder exits.
     pub fn requeue_in_service(&mut self) -> usize {
         let mut requeued = 0usize;
@@ -1233,6 +1266,21 @@ fn completion_status(status: u64) -> u64 {
     } else {
         status
     }
+}
+
+/// #826: whether carrying `op` out a second time gives a wrong answer: a file already renamed
+/// or removed is "not found", one already created is "name taken". A file picker's save is a
+/// `CREATE_FILE` too. The other v1 changes give the same answer again, and a v2 request is
+/// answered from its outcome record.
+fn runs_once(op: u64) -> bool {
+    matches!(
+        op,
+        OBJECT_OP_RENAME
+            | OBJECT_OP_REMOVE
+            | OBJECT_OP_DELETE
+            | OBJECT_OP_CREATE_FILE
+            | OBJECT_OP_CREATE_FOLDER
+    )
 }
 
 /// Wait key the client of `request_id` blocks on until the object service completes
@@ -1961,15 +2009,23 @@ pub(crate) fn storage_service_saved(holder: HolderId) {
     queue_mut().lost.service_saved(holder);
 }
 
-/// Requeues in-service object requests when the storage-service holder tears down. #826: first,
-/// whatever the role says (it may be revoked already), the clients that relied on changes that
-/// went with `holder` are remembered.
+/// Requeues in-service object requests when the storage-service holder tears down. First (#826),
+/// whatever the role says, since it may be revoked already: the clients that relied on changes
+/// that went with `holder` are remembered, and then the changes `holder` had in service that must
+/// not run twice fail, which tells those of them.
 pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
     let clients = queue_mut().service_gone(holder);
     if clients > 0 {
         flush_submit_lines();
         kernel_log_fmt(format_args!(
             "[CAP ] object queue lost staged changes clients={clients}\n",
+        ));
+    }
+    let failed = queue_mut().fail_unfinished_changes(holder, object_io::unpin);
+    if failed > 0 {
+        flush_submit_lines();
+        kernel_log_fmt(format_args!(
+            "[CAP ] object queue failed in-service={failed}\n",
         ));
     }
     if !holder_holds_object_service_role(holder) {

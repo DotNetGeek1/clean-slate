@@ -238,6 +238,47 @@ fn a_change_waiting_or_in_service_at_the_crash_is_refused_at_the_hand_over() {
     }
 }
 
+/// A change that must not run twice, in service at the crash, is answered with the error at once.
+/// For a client that lost something it is the one error: the next change passes, its commits do
+/// not before that. A client that lost nothing gains no refusal by it, commits included.
+#[test]
+fn the_error_of_a_change_in_service_tells_its_client_of_a_loss() {
+    for op in COMMITTING.into_iter().filter(|op| runs_once(*op)) {
+        for (lost, commits_first) in [(false, true), (true, true), (true, false)] {
+            launch(S1);
+            if lost {
+                assert_eq!(ask(S1, A, OBJECT_OP_WRITE_AT, OK), Ok(0));
+            }
+            let request = submit(A, op);
+            assert_eq!(taken_by(S1), Some(request));
+            assert_eq!(crash(S1, S2), usize::from(lost), "{op}");
+            assert_eq!(poll(A, request), EIO, "{op}: before any instance asks");
+            if commits_first {
+                assert_eq!(refused(S2, A, OBJECT_OP_COMMIT), lost, "{op}");
+            }
+            assert!(!refused(S2, A, OBJECT_OP_REMOVE), "{op}: told once");
+            assert!(!refused(S2, A, OBJECT_OP_COMMIT), "{op}");
+            ends(S2);
+            ends(A);
+        }
+    }
+}
+
+/// It tells its own client alone, also when the role was revoked first.
+#[test]
+fn the_error_of_a_change_in_service_tells_no_other_client() {
+    launch(S1);
+    assert_eq!(ask(S1, A, OBJECT_OP_WRITE_AT, OK), Ok(0));
+    assert!(!refused(S1, B, OBJECT_OP_READ_AT));
+    let request = submit(A, OBJECT_OP_RENAME);
+    assert_eq!(taken_by(S1), Some(request));
+    revoke_for_resource(ResourceRef::object(OBJECT_SERVICE_ROLE_ID));
+    assert_eq!(crash(S1, S2), 2);
+    assert_eq!(poll(A, request), EIO);
+    assert!(!refused(S2, A, OBJECT_OP_REMOVE));
+    assert!(refused(S2, B, OBJECT_OP_REMOVE));
+}
+
 /// The others' requests go on, oldest first, and a refused one is not in their way.
 #[test]
 fn a_refusal_holds_up_no_one() {

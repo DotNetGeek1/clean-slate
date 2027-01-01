@@ -298,8 +298,10 @@ pub const OBJECT_OP_TRUNCATE: u64 = 6;
 ///
 /// #826: when the storage service crashed since the caller was given an answer and before
 /// everything was durable, the caller's next change, whatever it is, fails with the store error
-/// (`EIO`) and is not carried out, and so does each of its commits until a change succeeds. So
-/// after `EIO` on a change, look everything up again and begin the save from its first step;
+/// (`EIO`) and is not carried out, and so does each of its commits until a change succeeds. A
+/// rename, remove, delete or create that the service had when it crashed fails so as well, and
+/// is that next change: whether it was carried out is not known ([`OBJECT_STATUS_STORE_ERROR`]).
+/// So after `EIO` on a change, look everything up again and begin the save from its first step;
 /// never go on with other changes built on what was read before.
 pub const OBJECT_OP_COMMIT: u64 = 7;
 
@@ -537,6 +539,11 @@ pub const OBJECT_POLL_NO_DEADLINE: u64 = 0;
 pub const OBJECT_STATUS_PENDING: u64 = u64::MAX - 200;
 pub const OBJECT_STATUS_OK: u64 = 0;
 pub const OBJECT_STATUS_NOT_FOUND: u64 = 1;
+/// The store could not do it. For an [`OBJECT_OP_RENAME`], [`OBJECT_OP_REMOVE`],
+/// [`OBJECT_OP_DELETE`], [`OBJECT_OP_CREATE_FILE`] or [`OBJECT_OP_CREATE_FOLDER`] the outcome
+/// is not known (`EIO` from [`OBJECT_SUBOP_SUBMIT_AT`]'s poll): it may have been done, when its
+/// commit failed or when the storage service ended while it had the request, which is never
+/// carried out a second time (#826). Look the names up before repeating it.
 pub const OBJECT_STATUS_STORE_ERROR: u64 = 2;
 pub const OBJECT_STATUS_TOO_LARGE: u64 = 3;
 /// The request's capability is bound to an object epoch, and the object it names is gone
