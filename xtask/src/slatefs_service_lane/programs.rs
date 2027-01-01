@@ -202,7 +202,7 @@ fn converse(
     qemu.stdin(Stdio::null()).stdout(Stdio::null());
     let mut child = ReapOnDrop(qemu.spawn()?);
     let stream = accept_serial(listener, &mut child, deadline)?;
-    let mut writer = stream.try_clone()?;
+    let mut writer = stream.writer()?;
     let (sender, events) = mpsc::channel();
     let reader = spawn_output_reader(stream, false, sender);
     let mut talk = type_steps(&events, &mut writer, steps, deadline);

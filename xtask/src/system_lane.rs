@@ -1293,7 +1293,7 @@ fn drive(
     let deadline = Instant::now() + LANE_TIMEOUT;
     let mut child = ReapOnDrop(vm.qemu.spawn()?);
     let stream = accept_serial(listener, &mut child, deadline)?;
-    let mut writer = stream.try_clone()?;
+    let mut writer = stream.writer()?;
     let (tx, rx) = mpsc::channel();
     let _reader = spawn_serial_reader(stream, tx);
     converse(

@@ -871,7 +871,7 @@ Two intermittent problems hit local builds and QEMU lanes on the Windows develop
 
 It points at code the change did not touch, often in a dependency, and the same command builds the same tree when run again. Retry the same command; under load it can take several attempts. A different case with a similar effect: when an earlier build ran out of disk space, the build cache can be left damaged so that one crate keeps failing to build; `cargo clean -p <crate>` for that crate has helped.
 
-**QEMU dies during a lane ([#251](https://github.com/DotNetGeek1/clean-slate/issues/251)).** The lane fails with `reading the serial port failed (An existing connection was forcibly closed by the remote host. (os error 10054))`, QEMU's exit code is `0` or `0xc0000005` (an access violation in QEMU), and the transcript tail the lane prints is cut off mid-line with no guest `[FAIL]` line. With exit code `0` it typically happens at guest power-off, while the lane waits for the shutdown lines; `0xc0000005` has also been seen earlier in a boot. It is more frequent when the machine is busy. Re-run the same lane.
+**QEMU dies during a lane ([#251](https://github.com/DotNetGeek1/clean-slate/issues/251)).** The lane fails with `reading the serial port failed (An existing connection was forcibly closed by the remote host. (os error 10054))`, or with `QEMU closed the serial port`, QEMU's exit code is `0xc0000005` (an access violation in QEMU), and the transcript the lane prints ends with no guest `[FAIL]` line. Re-run the same lane. With exit code `0`, at the guest's power-off, this was not QEMU dying but Windows dropping the end of its output; the lanes now recover that (`SerialPort`, under the acceptance loops' deadlines below), so such a failure is not one to re-run but to look into.
 
 A build or lane that passed only on a retry, or a failure you cannot place, is settled by CI on Linux: push the commit and read the job that runs it (for a lane, the acceptance shard that `bash scripts/run-tests.sh --exhaustive --list --shard I/4` lists it in).
 
@@ -1134,6 +1134,17 @@ forbids or a closed serial port fails the lane whenever the loop takes it in, on
 port may close where QEMU's exit is what is awaited: in `Session::wait_for_exit`, and in
 `test-serial-input` once the `done` record has arrived. (`run_session` checks its output once QEMU
 has ended, and expects both readers to end with it.)
+
+QEMU ends without closing its serial socket, and Windows then resets the connection and drops what
+the reader had not read yet: the guest's last lines. QEMU therefore logs COM1 to a file too
+(`-chardev socket,…,logfile=target/com1.<pid>.<port>.log`), and `SerialPort`
+(`xtask/src/serial_port.rs`) takes the rest from there after a reset, once QEMU has closed the log.
+What came over the socket must be exactly how the log begins. The rest counts as read when it is
+taken from the log, so the deadlines and the failure checks treat it like any other output, and the
+lane prints `[COM1] the serial connection was reset; N lost bytes recovered from QEMU's log`. If the
+log does not fit, is missing or stays open for 5 s, the port fails, and `Session::wait_for_exit`
+with it: `the serial connection was reset and output was lost`. This covers every lane with COM1 on
+a socket. The lanes with COM1 on `-serial stdio` read a pipe, which keeps what was written to it.
 
 When the pass that decides a step or a wait finds its time up and nothing read in time left, the
 loop also takes what is queued behind that point before it types the next step or passes. None of

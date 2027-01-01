@@ -1,8 +1,8 @@
 //! `test-serial-input` (#218 S4): COM1 receive, the canonical line discipline and its echo,
 //! driven by bytes the host sends to the guest's serial port.
 //!
-//! COM1 is a TCP socket for this lane only (`-serial tcp:127.0.0.1:PORT`, QEMU connecting out
-//! to a loopback listener xtask binds on port 0, as the QMP endpoint does). Piped stdin is not
+//! COM1 is a TCP socket ([`crate::serial_port`], QEMU connecting out to a loopback listener
+//! xtask binds on port 0, as the QMP endpoint does). Piped stdin is not
 //! usable: QEMU's Windows stdio backend drops every `\r` it reads from a pipe, and discards a
 //! byte whenever the guest's receive FIFO is full instead of applying backpressure. The socket
 //! backend only reads the socket while the FIFO has room.
@@ -14,7 +14,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
 use crate::marker_spec::{note_searched, GuestFailureScan};
+use crate::serial_port::SerialPort;
 use crate::{
     announce_qemu_version, prepare_vm, xtask_artifact_root, ReapOnDrop, VmLaunchConfig, XtaskError,
     QEMU_DEBUG_EXIT_SUCCESS,
@@ -545,7 +546,8 @@ pub(crate) fn accept_serial(
     listener: &TcpListener,
     child: &mut ReapOnDrop,
     deadline: Instant,
-) -> Result<TcpStream, XtaskError> {
+) -> Result<SerialPort, XtaskError> {
+    let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     loop {
         match listener.accept() {
@@ -556,7 +558,7 @@ pub(crate) fn accept_serial(
                     )));
                 }
                 stream.set_nonblocking(false)?;
-                return Ok(stream);
+                return Ok(SerialPort::new(stream, port));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(XtaskError::Io(error)),
@@ -606,14 +608,18 @@ fn save_transcript(transcript: &[u8]) -> Result<(), XtaskError> {
 }
 
 /// Takes the output still queued once QEMU is gone, for the checks of the whole transcript.
-fn drain_queued(rx: &mpsc::Receiver<SerialRead>, transcript: &mut Vec<u8>) {
-    while let Ok(SerialRead {
-        event: SerialEvent::Bytes(bytes),
-        ..
-    }) = rx.try_recv()
-    {
-        transcript.extend_from_slice(&bytes);
+fn drain_queued(
+    rx: &mpsc::Receiver<SerialRead>,
+    transcript: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    while let Ok(SerialRead { event, .. }) = rx.try_recv() {
+        match event {
+            SerialEvent::Bytes(bytes) => transcript.extend_from_slice(&bytes),
+            SerialEvent::Closed => break,
+            SerialEvent::Failed(error) => return Err(error),
+        }
     }
+    Ok(())
 }
 
 /// Echoes `late`, the first output read after a wait's deadline, and what is queued behind it,
@@ -746,7 +752,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let mut child = ReapOnDrop(vm.qemu.spawn()?);
     let stream = accept_serial(&listener, &mut child, deadline)?;
     drop(listener);
-    let mut writer = stream.try_clone()?;
+    let mut writer = stream.writer()?;
     let (tx, rx) = mpsc::channel();
     let reader = spawn_serial_reader(stream, tx);
 
@@ -762,8 +768,9 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let status = wait_for_exit(&mut child)?;
     drop(writer);
     let _ = reader.join();
-    drain_queued(&rx, &mut transcript);
+    let drained = drain_queued(&rx, &mut transcript);
     save_transcript(&transcript)?;
+    drained?;
     if status.code() != Some(QEMU_DEBUG_EXIT_SUCCESS) {
         return Err(XtaskError::Validation(format!(
             "serial input: QEMU exited with {status}, expected debug-exit success"
