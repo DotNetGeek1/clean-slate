@@ -35,13 +35,20 @@
 //!   exactly the new bytes or exactly as it was, decided by the next commit or a storage
 //!   restart); the temporary file still under its own name means the rename never happened,
 //!   so it is removed and the error returned; anything else is an error, never a save. Two
-//!   commits: the create and the rename.
+//!   commits: the create and the rename. At a stop it is not removed once it holds the whole
+//!   text, which the app is about to lose: it is committed, and the next start shows it to the
+//!   person ([`SAVE_KEPT`], #823).
 //! - In a name table (the app's own state directory), `storage::Directory::replace` writes the
 //!   bytes into a free slot, which no name reaches, and names it in one table write and one
 //!   commit.
 //!
 //! A picked file (Save copy) is reached only through its own capability, so it cannot be
 //! written beside and renamed; see [`Store::write_picked`].
+//!
+//! **Few, large writes (#823).** With a shared buffer ([`DocStore::use_large_writes`]) a file's
+//! bytes go to storage 128 KiB a request in place of 512 bytes: a save of 1 MiB is 13 requests,
+//! not 2,053. When the app is being stopped ([`DocStore::stop_by`]) a request the busy queue
+//! refuses is sent again until shortly before the kernel ends the app (see [`crate::stop`]).
 
 use alloc::vec::Vec;
 
@@ -49,7 +56,7 @@ use clean_slate_native_abi::directory::is_folder_directory;
 use clean_slate_native_abi::directory::{
     validate_name, DirectoryError, DirectoryTable, DIRECTORY_MAX_ENTRY_BYTES, DIRECTORY_NAME_MAX,
 };
-use clean_slate_native_abi::object::FolderRecord;
+use clean_slate_native_abi::object::{FolderRecord, OBJECT_MAX_BUFFER_PAYLOAD_BYTES};
 use clean_slate_native_abi::status::{
     Status, STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EINVAL, STATUS_EIO,
     STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC,
@@ -57,9 +64,13 @@ use clean_slate_native_abi::status::{
 use core::fmt::Write;
 
 use clean_slate_graphics::protocol::picker::PICKED_NAME_MAX;
+use clean_slate_runtime::buffer::SharedBuffer;
 use clean_slate_runtime::picker::{verified_file, PickedFile};
-use clean_slate_runtime::storage::{Directory, Folder, Replaced};
+use clean_slate_runtime::port::WorkSet;
+use clean_slate_runtime::storage::{Directory, Folder, Object, Replaced};
 use clean_slate_runtime::{Error, Syscalls};
+
+use crate::stop::{Step, StopCalls};
 
 /// The file a save writes before it replaces the one it saves (#573), beside it in the
 /// Documents folder. Documents never lists it, and never makes or renames a file of its own to
@@ -89,6 +100,14 @@ const RECOVERED: [&str; 9] = [
 /// them.
 pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
+/// A rescue save at a stop that could not give the text its name (#823): the whole text is
+/// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
+/// saved is as it was. 0 is no status, so nothing else fails so.
+///
+/// Not so when the storage service restarted during the save (#826): what was staged is gone
+/// then, the commit can answer OK all the same, and the file can hold zeros or nothing.
+pub const SAVE_KEPT: Error = Error::Failed(0);
+
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell
 /// can change it too.
 pub trait Store {
@@ -99,6 +118,7 @@ pub trait Store {
     /// Replaces `name`'s bytes with `data` (creating it when missing) and commits. An error
     /// leaves `name` exactly as it was, staged and durable, whatever is committed later (#573);
     /// except [`SAVE_UNCONFIRMED`], after which it is either as it was or exactly `data`.
+    /// [`SAVE_KEPT`], at a stop only: `name` is as it was, and `data` is kept elsewhere.
     fn write(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error>;
     /// Creates an empty `name`; `EEXIST` when there is one.
     fn create(&mut self, name: &[u8]) -> Result<(), Error>;
@@ -145,23 +165,69 @@ pub trait Store {
 
 /// The store over a directory capability: a folder directory's, or a name table's.
 pub struct DocStore<S: Syscalls> {
-    sys: S,
+    sys: StopCalls<S>,
     dir: Directory,
     /// The folder `dir`'s capability names, when it is a folder directory (#509).
     folder: Option<Folder>,
     /// [`Store::needed_room_for_a_copy`] for the last write.
     copy_refused: bool,
+    /// Whether to write through a shared buffer, and the buffer, when there was one to have.
+    large_writes: bool,
+    buffer: Option<SharedBuffer>,
 }
 
 impl<S: Syscalls> DocStore<S> {
     pub fn new(sys: S, dir: Directory) -> Self {
         let folder = is_folder_directory(dir.id()).then(|| Folder::new(dir.handle(), dir.id()));
         Self {
-            sys,
+            sys: StopCalls::new(sys),
             dir,
             folder,
             copy_refused: false,
+            large_writes: false,
+            buffer: None,
         }
+    }
+
+    /// Writes files through a shared buffer of 128 KiB from now on (#823). It is allocated here,
+    /// since there may be none to have at a stop. Without one, files are written 512 bytes at a
+    /// time as before, and the next write asks for one again.
+    pub fn use_large_writes(&mut self) {
+        self.large_writes = true;
+        self.ask_for_buffer();
+    }
+
+    fn ask_for_buffer(&mut self) {
+        if self.large_writes && self.buffer.is_none() {
+            self.buffer =
+                SharedBuffer::allocate(&mut self.sys, OBJECT_MAX_BUFFER_PAYLOAD_BYTES).ok();
+        }
+    }
+
+    /// The app is being stopped and ends at `deadline_ns` (`process::stop_requested`; `None` when
+    /// that is not known): a request the busy storage queue refuses is sent again from now on,
+    /// asleep on `idle_bit` of `work` in between, a bit nothing sets (#823). False when too
+    /// little time is left for that, or the time is not known; a refusal is then an error at
+    /// once, as before a stop. Either way, a whole text that cannot be given its name is kept
+    /// ([`SAVE_KEPT`]).
+    pub fn stop_by(&mut self, deadline_ns: Option<u64>, work: WorkSet, idle_bit: u32) -> bool {
+        self.sys.stop_by(deadline_ns, work, idle_bit)
+    }
+
+    /// Stages `data` from the start of `object`.
+    fn write_data(&mut self, object: Object, data: &[u8]) -> Result<(), Error> {
+        self.ask_for_buffer();
+        let Some(buffer) = &mut self.buffer else {
+            return object.write_at(&mut self.sys, 0, data);
+        };
+        let mut offset = 0;
+        for piece in data.chunks(buffer.len()) {
+            let len = piece.len() as u64;
+            buffer.bytes()[..piece.len()].copy_from_slice(piece);
+            object.write_from(&mut self.sys, offset, buffer.handle(), 0, len)?;
+            offset += len;
+        }
+        Ok(())
     }
 
     /// Moves a file of [`SAVE_TEMP`]'s name found in the folder when Documents starts aside, to
@@ -178,11 +244,11 @@ impl<S: Syscalls> DocStore<S> {
     }
 
     pub fn sys(&self) -> &S {
-        &self.sys
+        &self.sys.sys
     }
 
     pub fn sys_mut(&mut self) -> &mut S {
-        &mut self.sys
+        &mut self.sys.sys
     }
 
     pub const fn directory(&self) -> Directory {
@@ -244,6 +310,7 @@ impl<S: Syscalls> DocStore<S> {
     /// file of [`SAVE_TEMP`]'s name already there is moved aside first (#622), never deleted;
     /// when that fails, the save fails with its error and nothing changes.
     fn write_in_folder(&mut self, folder: Folder, name: &[u8], data: &[u8]) -> Result<(), Error> {
+        self.sys.step = Step::Write;
         self.move_temp_aside(folder)?;
         let old_len = match folder.lookup(&mut self.sys, name) {
             Ok(record) => record.len,
@@ -253,31 +320,43 @@ impl<S: Syscalls> DocStore<S> {
         let object = folder.file(&temp);
         let written = object
             .truncate(&mut self.sys, data.len() as u64)
-            .and_then(|()| object.write_at(&mut self.sys, 0, data));
+            .and_then(|()| self.write_data(object, data));
         if let Err(error) = written {
             self.copy_refused = error == Error::Failed(STATUS_ENOSPC) && old_len > 0;
             let _ = self.remove_temp(folder, temp.id);
             return Err(error);
         }
+        self.sys.step = Step::Rename;
         let Err(error) = folder.rename(&mut self.sys, SAVE_TEMP, folder, name) else {
             return Ok(());
         };
+        self.sys.step = Step::Cleanup;
         // Which way the rename went, by the temporary file's id: under the name saved, the
         // rename was staged and only its commit failed; under its own name, it never happened.
-        match folder.lookup(&mut self.sys, name) {
-            Ok(record) if record.id == temp.id => {
-                folder.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED)
+        // A rename the busy queue refused was never queued: no need to ask.
+        if error != Error::WouldBlock {
+            match folder.lookup(&mut self.sys, name) {
+                Ok(record) if record.id == temp.id => {
+                    return folder.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED);
+                }
+                Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {}
+                Err(_) => return Err(SAVE_UNCONFIRMED),
             }
-            Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {
-                let _ = self.remove_temp(folder, temp.id);
-                Err(error)
-            }
-            Err(_) => Err(SAVE_UNCONFIRMED),
         }
+        if self.sys.stopping {
+            // The app ends, and the temporary file holds the whole text, perhaps its only copy.
+            // When this commit fails the file stays all the same: the next commit, anyone's,
+            // makes the text durable.
+            folder.commit(&mut self.sys).map_err(|_| error)?;
+            return Err(SAVE_KEPT);
+        }
+        let _ = self.remove_temp(folder, temp.id);
+        Err(error)
     }
 
     /// Removes [`SAVE_TEMP`] when it is still the file `id` this save made.
     fn remove_temp(&mut self, folder: Folder, id: u64) -> Result<(), Error> {
+        self.sys.step = Step::Cleanup;
         match folder.lookup(&mut self.sys, SAVE_TEMP) {
             Ok(record) if record.id == id => folder.remove(&mut self.sys, SAVE_TEMP),
             Ok(_) | Err(_) => Ok(()),
@@ -361,6 +440,7 @@ impl<S: Syscalls> Store for DocStore<S> {
     fn create(&mut self, name: &[u8]) -> Result<(), Error> {
         validate_name(name).map_err(name_error)?;
         not_reserved(name)?;
+        self.sys.step = Step::Write;
         if let Some(folder) = self.folder {
             return folder.create_file(&mut self.sys, name).map(drop);
         }
@@ -387,6 +467,9 @@ impl<S: Syscalls> Store for DocStore<S> {
     }
 
     fn delete(&mut self, name: &[u8]) -> Result<(), Error> {
+        // At a stop, a delete only removes the empty file made for a rescue save that failed for
+        // certain (`App::stop`, #822).
+        self.sys.step = Step::Cleanup;
         if let Some(folder) = self.folder {
             self.file(folder, name)?;
             return folder.remove(&mut self.sys, name);
@@ -414,8 +497,8 @@ impl<S: Syscalls> Store for DocStore<S> {
         // The whole length first, in one request: out of space, it stages nothing. The writes
         // after it then grow nothing, so space cannot fail them.
         object.truncate(&mut self.sys, data.len() as u64)?;
-        let written = object
-            .write_at(&mut self.sys, 0, data)
+        let written = self
+            .write_data(object, data)
             .and_then(|()| object.commit(&mut self.sys));
         let Err(error) = written else {
             return Ok(());

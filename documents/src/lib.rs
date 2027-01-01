@@ -13,6 +13,7 @@
 //! - [`session`]: the compositor protocol client, sans IO.
 //! - [`reference`]: the reference states and their probes.
 //! - [`host`]: the runtime compositor client as the session's host.
+//! - [`stop`]: how long a stop's rescue save keeps trying while storage is busy (#823).
 //! - [`state`]: the last open document, kept in the app's own state directory (#464).
 
 #![cfg_attr(not(test), no_std)]
@@ -29,6 +30,7 @@ pub mod render;
 pub mod report;
 pub mod session;
 pub mod state;
+pub mod stop;
 pub mod store;
 pub mod text;
 

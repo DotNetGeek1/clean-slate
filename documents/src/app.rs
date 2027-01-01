@@ -45,7 +45,7 @@ use crate::document::{self, Loaded, ReadOnly};
 use crate::render;
 use crate::store::{
     describe, describe_picked, list, status_name, FileInfo, Name, Store, DELETE_NO_SPACE,
-    SAVE_UNCONFIRMED,
+    SAVE_KEPT, SAVE_UNCONFIRMED,
 };
 
 /// What Save says for a file opened from elsewhere (#460).
@@ -770,7 +770,8 @@ impl App {
     /// [`Self::stop`], with a busy storage queue (#665: `Error::WouldBlock`, the kernel's
     /// request queue had no slot and nothing was changed) given [`STOP_BUSY_TRIES`] tries in
     /// all, `wait` called between them. Any other error is not retried. At most
-    /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period.
+    /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period. A store that
+    /// waits out a busy queue by itself (`DocStore::stop_by`, #823) needs no `wait`.
     pub fn stop_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
         let mut saved = 0;
         if let Some(open) = self.open.filter(|open| open.elsewhere) {
@@ -780,10 +781,7 @@ impl App {
                         saved += 1;
                         self.log(format!("[DOC ] saved-other bytes={}\n", self.editor.len()));
                     }
-                    Err(error) => self.log(format!(
-                        "[DOC ] error op=recover-other status={}\n",
-                        status_name(error)
-                    )),
+                    Err(error) => self.log_not_rescued("recover-other", error),
                 }
             }
         } else if let Some(open) = self.open {
@@ -799,17 +797,25 @@ impl App {
                             self.editor.len()
                         ));
                     }
-                    Err(error) => {
-                        self.log(format!(
-                            "[DOC ] error op=recover status={}\n",
-                            status_name(error)
-                        ));
-                    }
+                    Err(error) => self.log_not_rescued("recover", error),
                 }
             }
         }
         self.log(format!("[DOC ] stop saved={saved}\n"));
         saved
+    }
+
+    /// The line for a stop's save that failed. When the whole text was kept all the same
+    /// ([`SAVE_KEPT`]), it says under which name the next start puts it (the first free one:
+    /// `recovered-save`, `recovered-save-2`, ...). When all nine are taken the file stays as it is,
+    /// not listed, until one is deleted; and the list shows only the folder's first 15 files.
+    fn log_not_rescued(&mut self, op: &str, error: Error) {
+        self.log(if error == SAVE_KEPT {
+            let bytes = self.editor.len();
+            format!("[DOC ] error op={op} kept=recovered-save bytes={bytes}\n")
+        } else {
+            format!("[DOC ] error op={op} status={}\n", status_name(error))
+        });
     }
 
     /// Saves the buffer of a file from elsewhere into Documents at a stop, as the first of
@@ -818,14 +824,17 @@ impl App {
     /// there is room, as for a Documents file's recovery: when `create` refuses for space, or
     /// every candidate is taken, nothing is written (`ENOSPC`) and the text is lost, since the
     /// app has no other place to put it. A file made whose write then fails is removed again
-    /// (best effort), so the next stop does not skip its name.
+    /// (best effort), so the next stop does not skip its name; but not after
+    /// [`SAVE_UNCONFIRMED`] (#822): the file may hold the whole text, and be its only copy. After
+    /// any other error it is as `create` made it, empty ([`Store::write`]), after [`SAVE_KEPT`]
+    /// as well: the store has made the text durable elsewhere by then.
     fn recover_other(&mut self, name: Name, store: &mut dyn Store) -> Result<(), Error> {
         for n in 1..=DIRECTORY_MAX_ENTRIES + 1 {
             let candidate = name.other_recovery(n);
             match store.create(candidate.as_bytes()) {
                 Ok(()) => {
                     let written = store.write(candidate.as_bytes(), self.editor.bytes());
-                    if written.is_err() {
+                    if written.is_err_and(|error| error != SAVE_UNCONFIRMED) {
                         let _ = store.delete(candidate.as_bytes());
                     }
                     return written;

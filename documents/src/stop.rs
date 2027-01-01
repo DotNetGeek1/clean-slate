@@ -1,0 +1,162 @@
+//! A stop's rescue save while other programs keep storage busy (#823).
+//!
+//! The kernel refuses a storage request with `EAGAIN` when its queue has no place for it. Nothing
+//! was queued then, so the same request can be sent again. `StopCalls` does that while the app
+//! is being stopped: every [`RETRY_NS`], asleep in between, until shortly before the deadline at
+//! which the kernel ends the app. Every other answer is passed on once and never repeated, one
+//! that leaves open whether the request was carried out included. Before a stop it changes
+//! nothing.
+//!
+//! How long before the deadline each part of a save gives up. The times are from 200 measured
+//! saves on a busy PC (#823):
+//!
+//! - Work before the rename: [`RENAME_MARGIN_NS`]. A rename needed 58 ms (median) and 163 ms (9 of
+//!   10) when it found a place at once, and 65 ms and 147 ms with its waits beside two programs
+//!   that never pause. So it gets 200 ms to find a place and then 200 ms to finish.
+//! - The rename: [`CLEANUP_MARGIN_NS`], what it needs to finish. No new work starts after this
+//!   moment either, so that a save too slow to finish can still remove its file.
+//! - What follows a failure: [`EXIT_MARGIN_NS`], for a request just sent and the app's last lines.
+//!
+//! Once every write is done the temporary file holds the whole text, and it is never removed at a
+//! stop: a save whose rename was given up on, or failed, commits it, and the next start keeps it
+//! under a name the person sees (`store::SAVE_KEPT`). That is one request, sent first, and each
+//! request waited 57 ms (median) for a place: 150 ms are mostly enough. Without a place the text
+//! is durable at the next commit, anyone's. All this holds unless the storage service restarts
+//! during the save, which drops what was staged (#826). For a file from elsewhere two more
+//! requests remove the empty file made for it, which often do not fit in.
+//!
+//! A save given up on during its writes removes the temporary file, which holds part of the text:
+//! 350 ms for two requests, or four for a file from elsewhere, mostly enough. Both removals are
+//! best effort; the next start keeps a temporary file left here as well.
+
+use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
+use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
+use clean_slate_native_abi::status::STATUS_EAGAIN;
+use clean_slate_runtime::port::{Deadline, WorkSet};
+use clean_slate_runtime::{clock, Syscalls};
+
+/// The sleep before a refused request is sent again. With 10 ms only 3 of 40 saves beside two
+/// programs that never pause were done in time, with 1 ms 24 of 40.
+pub const RETRY_NS: u64 = 1_000_000;
+pub const RENAME_MARGIN_NS: u64 = 400_000_000;
+pub const CLEANUP_MARGIN_NS: u64 = 200_000_000;
+pub const EXIT_MARGIN_NS: u64 = 50_000_000;
+const _: () = assert!(
+    EXIT_MARGIN_NS < CLEANUP_MARGIN_NS
+        && CLEANUP_MARGIN_NS < RENAME_MARGIN_NS
+        && RENAME_MARGIN_NS < SERVICE_STOP_GRACE_NS / 2
+);
+
+/// What a save is doing, which decides how long a refused request is sent again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Everything up to the rename.
+    Write,
+    Rename,
+    /// What follows a failure: finding out how the rename went, keeping the whole text, and
+    /// removing the files made.
+    Cleanup,
+}
+
+impl Step {
+    const fn margin_ns(self) -> u64 {
+        match self {
+            Self::Write => RENAME_MARGIN_NS,
+            Self::Rename => CLEANUP_MARGIN_NS,
+            Self::Cleanup => EXIT_MARGIN_NS,
+        }
+    }
+}
+
+/// A stop under way.
+struct Stop {
+    /// When the kernel ends the app.
+    deadline_ns: u64,
+    work: WorkSet,
+    /// A work-set mask nothing sets, to sleep on.
+    idle: u32,
+    /// A request was given up on: no further save is begun.
+    given_up: bool,
+}
+
+/// The system calls of a store, with the retries of a stop.
+pub(crate) struct StopCalls<S> {
+    pub(crate) sys: S,
+    pub(crate) step: Step,
+    /// The app is being stopped, whether or not requests are sent again.
+    pub(crate) stopping: bool,
+    stop: Option<Stop>,
+}
+
+impl<S: Syscalls> StopCalls<S> {
+    pub(crate) const fn new(sys: S) -> Self {
+        Self {
+            sys,
+            step: Step::Write,
+            stopping: false,
+            stop: None,
+        }
+    }
+
+    /// See [`crate::store::DocStore::stop_by`].
+    pub(crate) fn stop_by(
+        &mut self,
+        deadline_ns: Option<u64>,
+        work: WorkSet,
+        idle_bit: u32,
+    ) -> bool {
+        self.stopping = true;
+        let Some(deadline_ns) = deadline_ns else {
+            return false;
+        };
+        let in_time = clock::monotonic(&mut self.sys)
+            .is_ok_and(|now| now < deadline_ns.saturating_sub(RENAME_MARGIN_NS));
+        self.stop = in_time.then_some(Stop {
+            deadline_ns,
+            work,
+            idle: 1 << idle_bit,
+            given_up: false,
+        });
+        in_time
+    }
+}
+
+impl<S: Syscalls> Syscalls for StopCalls<S> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        let Self {
+            sys, step, stop, ..
+        } = self;
+        let Some(stop) = stop
+            .as_mut()
+            .filter(|_| nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT)
+        else {
+            return sys.syscall(nr, args);
+        };
+        let passed = |sys: &mut S, margin_ns: u64| {
+            clock::monotonic(sys).map_or(true, |now| {
+                now >= stop.deadline_ns.saturating_sub(margin_ns)
+            })
+        };
+        if *step == Step::Write && (stop.given_up || passed(sys, CLEANUP_MARGIN_NS)) {
+            stop.given_up = true;
+            return STATUS_EAGAIN;
+        }
+        loop {
+            let answer = sys.syscall(nr, args);
+            if answer != STATUS_EAGAIN {
+                return answer;
+            }
+            let slept = !passed(sys, step.margin_ns())
+                && clock::monotonic(sys)
+                    .and_then(|now| {
+                        let until = Deadline::after(now, RETRY_NS);
+                        stop.work.sleep_until(sys, stop.idle, until)
+                    })
+                    .is_ok();
+            if !slept {
+                stop.given_up = true;
+                return answer;
+            }
+        }
+    }
+}
