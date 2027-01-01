@@ -2528,9 +2528,9 @@ fn n725_session_end_releases_bindings_and_acknowledges_never_bound_sessions() {
     assert_eq!(service.coordinator().unwrap().retiring(), 0);
 }
 
-/// #725: the holder cap is unchanged: the 1,025th admitted session is `NoSpace`. A request
-/// whose capability reaches nothing is `NotFound` even then (it is refused before the table is
-/// looked at), and bound sessions are still served.
+/// #725: the holder cap is unchanged: the 1,025th admitted session is `TooManySessions`. A
+/// request whose capability reaches nothing is `NotFound` even then (it is refused before the
+/// table is looked at), and bound sessions are still served.
 #[test]
 fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
     let fixture = provision();
@@ -2578,8 +2578,8 @@ fn n725_the_holder_cap_still_refuses_the_1025th_admitted_session() {
 /// bounded reader table): until then this test pinned that `MAX_SESSIONS` open authorised
 /// read-only sessions refused a writer's first request (`NoSpace`). Now readers are bound in a
 /// table of their own that does not count against the `MAX_SESSIONS` writers: with 1,024
-/// readers bound a writer is admitted, and a 1,025th new reader is `NoSpace` while writers are
-/// still admitted.
+/// readers bound a writer is admitted, and a 1,025th new reader is `TooManySessions` while writers
+/// are still admitted.
 #[test]
 fn n725_open_authorised_readers_take_no_writer_slots() {
     let fixture = provision();
@@ -2680,7 +2680,7 @@ fn n725r_check_tables(service: &Service, seen: &[u64]) {
 }
 
 /// #725: both tables at their caps at once. 1,024 readers and then 1,024 writers are all
-/// served; a new reader and a new writer are then `NoSpace` (the reader for a read and a
+/// served; a new reader and a new writer are then `TooManySessions` (the reader for a read and a
 /// `COMMIT`); an existing reader still reads and an existing writer still writes.
 #[test]
 fn n725r_1024_readers_and_1024_writers_fill_both_tables() {
@@ -2803,11 +2803,12 @@ fn n725r_a_readers_first_mutation_moves_it_to_the_writer_table() {
     n725r_check_tables(&service, &[7]);
 }
 
-/// #725: with the writer table full, a reader's mutation is `NoSpace` (generation 0, nothing
-/// made, nothing admitted) and the session stays a bound reader: its reads are served and a
-/// stranger is still `Invalid`. Once a writer's end frees a slot, the same mutation moves it.
+/// #725: with the writer table full, a reader's mutation is `TooManySessions` (generation 0,
+/// nothing made, nothing admitted) and the session stays a bound reader: its reads are served and
+/// a stranger is still `Invalid`. Once a writer's end frees a slot, the same mutation moves it.
 #[test]
-fn n725r_with_the_writer_table_full_a_readers_mutation_is_no_space_and_it_stays_a_reader() {
+fn n725r_with_the_writer_table_full_a_readers_mutation_is_too_many_sessions_and_it_stays_a_reader()
+{
     let fixture = provision();
     let mut service = start(&fixture, None);
     assert_eq!(
@@ -3199,9 +3200,9 @@ fn n725r_the_tables_stay_consistent_under_a_random_sequence() {
 /// readers are bound first and stay bound, so the random sessions fill the last slots of each
 /// table, are refused at the caps and free slots by ending; a reopen (a write whose outcome is
 /// unknown) is one of the random steps. After every step the invariants hold and: a stranger
-/// is `Invalid`; a reader's mutation with the writer table full is `NoSpace` and leaves it a
-/// bound reader; a new reader with the reader table full is `NoSpace` and binds nothing; a new
-/// writer with the writer table full likewise. Each case is counted and must occur.
+/// is `Invalid`; a reader's mutation with the writer table full is `TooManySessions` and leaves it
+/// a bound reader; a new reader with the reader table full is `TooManySessions` and binds nothing;
+/// a new writer with the writer table full likewise. Each case is counted and must occur.
 #[test]
 fn n725r_the_tables_stay_consistent_at_their_caps_under_a_random_sequence() {
     use clean_slate_store::slatefs_service::MAX_READER_SESSIONS;
@@ -3415,8 +3416,9 @@ fn n761_refused(reply: &Reply, status: V2Status, what: &str) {
 
 /// #761: with the writer table full of other sessions, a request an earlier instance recorded gets
 /// its recorded answer, byte for byte, as an unbound session and as a reader; it takes no slot and
-/// writes nothing. Any other request of that session is the plain `NoSpace`: the same body under
-/// the number before, the next one and a later one, and another body under the recorded number.
+/// writes nothing. Any other request of that session is the plain `TooManySessions`: the same body
+/// under the number before, the next one and a later one, and another body under the recorded
+/// number.
 #[test]
 fn n761_a_recorded_request_is_answered_with_the_writer_table_full() {
     let fixture = provision();

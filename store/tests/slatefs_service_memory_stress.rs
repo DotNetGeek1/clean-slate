@@ -10,11 +10,11 @@
 //! 2. **`MAX_SESSIONS` admitted, each with a durable outcome record**: 1,024 sessions each run
 //!    a create through the service; the coordinator counts 1,024, an inquiry finds every
 //!    record on the volume, the coordinator's own bound refuses one more, and so does the
-//!    service's writer cap (`NoSpace`). In the "2 sessions" and "all five" runs the reader
-//!    table (#725) is then filled too: `MAX_READER_SESSIONS` further sessions each send an
-//!    authorised `COMMIT` and are bound as readers, one more is refused (`NoSpace`), and the
-//!    table's growth is measured against the `session_tables` line beside the 1,024 recorded
-//!    sessions'.
+//!    service's writer cap (`TooManySessions`). In the "2 sessions" and "all five" runs the
+//!    reader table (#725) is then filled too: `MAX_READER_SESSIONS` further sessions each send
+//!    an authorised `COMMIT` and are bound as readers, one more is refused (`TooManySessions`),
+//!    and the table's growth is measured against the `session_tables` line beside the 1,024
+//!    recorded sessions'.
 //! 3. **A retirement backlog**: two earlier boots of 1,024 recorded sessions each, so the
 //!    measured boot opens with 1,024 records of boot E − 2 waiting for retirement and 1,024 of
 //!    E − 1 kept; then this boot's 1,024 sessions are ended with no housekeeping between, so
