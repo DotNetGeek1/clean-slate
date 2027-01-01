@@ -40,7 +40,7 @@ const FILLING: u8 = 6;
 
 /// `fill` stops here if it never finds the disk full: no lane's disk is larger.
 const FILL_BYTES_MAX: u64 = 64 * 1024 * 1024;
-/// The additions of one unit of `compute`: about a millisecond.
+/// The additions of one unit of `compute`: 0.2 ms on the PC this was written on.
 const UNIT_STEPS: u64 = 1_000_000;
 
 type Checked<T = ()> = Result<T, SlateFailure>;
