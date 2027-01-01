@@ -729,6 +729,11 @@ fn answer(ask: SlateAsk, argument: u64) -> u64 {
         }
         // One role runs at a time, so no more can be started beside this one.
         SlateAsk::Release => 0,
+        // Only the programs of a load script ask these, and none runs here.
+        SlateAsk::StreamNext
+        | SlateAsk::StreamRuns
+        | SlateAsk::HoldersReady
+        | SlateAsk::EndWave => STATUS_EINVAL,
     }
 }
 

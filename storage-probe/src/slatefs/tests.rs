@@ -556,7 +556,32 @@ impl World {
             },
             SlateAsk::Release if self.is(Wrong::NeverReleased) => STATUS_EAGAIN,
             SlateAsk::Release => 0,
+            // One write more than fill the file, so the stream starts again once.
+            SlateAsk::StreamNext => match self.asked(ask) <= SLATE_STREAM_WRITES {
+                true => SLATE_STREAM_GOES_ON,
+                false => SLATE_STREAM_OVER,
+            },
+            // The second call is told to wait.
+            SlateAsk::StreamRuns => match self.asked(ask) {
+                1 => SLATE_TURN_CREATE,
+                2 => STATUS_EAGAIN,
+                3 => SLATE_TURN_OVERWRITE,
+                _ => SLATE_STREAM_OVER,
+            },
+            SlateAsk::HoldersReady | SlateAsk::EndWave => {
+                let asked = SlateCall::Ask(ask, argument);
+                match self.calls[..self.calls.len() - 1].last() == Some(&asked) {
+                    true => 0,
+                    false => STATUS_EAGAIN,
+                }
+            }
         }
+    }
+
+    /// How often the role has asked this, now included.
+    fn asked(&self, ask: SlateAsk) -> u64 {
+        let same = |call: &&SlateCall| matches!(call, SlateCall::Ask(is, _) if *is == ask);
+        self.calls.iter().filter(same).count() as u64
     }
 }
 

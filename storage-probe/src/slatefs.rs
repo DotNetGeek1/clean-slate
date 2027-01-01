@@ -132,6 +132,12 @@ impl<S: Syscalls> Lane<'_, S> {
                 SlateRole::Faults => self.faults(&mut client, &writes, root),
                 SlateRole::Session => self.session(&mut client, data, root, page.probe.self_pid),
                 SlateRole::ListAll => self.list_all(&mut client, root),
+                // The roles of the load cases are not in this image yet.
+                SlateRole::Stream
+                | SlateRole::Peer
+                | SlateRole::Compute
+                | SlateRole::Holder
+                | SlateRole::Fill => Err(self.wrong(role.code())),
             }
         });
         // A session that waits must not keep others from starting: the kernel has 32 buffers for all.
