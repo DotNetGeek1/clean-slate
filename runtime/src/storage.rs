@@ -7,7 +7,8 @@
 //!
 //! Writes and truncates are staged, not durable: [`Object::commit`] makes every staged change
 //! in the store durable at once, and a crash or a storage service restart before it forgets
-//! them. A write that would take the store past its live-byte budget fails with
+//! them; the next change then fails with `EIO` ([`OBJECT_OP_COMMIT`], #826). A write that would
+//! take the store past its live-byte budget fails with
 //! [`Error::Failed`]`(STATUS_ENOSPC)` and stages nothing; a capability bound to an object
 //! that was deleted fails with [`Error::Gone`]. A request the kernel's request queue has no
 //! slot for (#649: other clients hold both slots clients may; #665: of the four, one is the

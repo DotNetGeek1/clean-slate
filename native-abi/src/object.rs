@@ -284,7 +284,8 @@ pub const OBJECT_OP_READ_AT: u64 = 4;
 /// Stages the payload at `offset`, creating the object when it is missing and zero-filling
 /// past its end. It is not committed: `OBJECT_STATUS_OK` means staged, and the next
 /// committing op ([`OBJECT_OP_WRITE`] or [`OBJECT_OP_DELETE`]) makes it durable. A crash
-/// or service restart before then forgets it. Needs `Rights::WRITE`.
+/// or service restart before then forgets it, and the next change is told ([`OBJECT_OP_COMMIT`]).
+/// Needs `Rights::WRITE`.
 pub const OBJECT_OP_WRITE_AT: u64 = 5;
 /// Stages the object cut or zero-extended to `offset` bytes, creating it when it is
 /// missing. Staged like [`OBJECT_OP_WRITE_AT`]. Needs `Rights::WRITE`.
@@ -294,6 +295,12 @@ pub const OBJECT_OP_TRUNCATE: u64 = 6;
 /// `Rights::WRITE` on the object it names. The store has one commit point, so this also
 /// commits other holders' staged changes, as [`OBJECT_OP_WRITE`] and [`OBJECT_OP_DELETE`]
 /// always have.
+///
+/// #826: when the storage service crashed since the caller was given an answer and before
+/// everything was durable, the caller's next change, whatever it is, fails with the store error
+/// (`EIO`) and is not carried out, and so does each of its commits until a change succeeds. So
+/// after `EIO` on a change, look everything up again and begin the save from its first step;
+/// never go on with other changes built on what was read before.
 pub const OBJECT_OP_COMMIT: u64 = 7;
 
 // Folder operations (#509), through [`OBJECT_SUBOP_SUBMIT_AT`] on a folder directory capability
