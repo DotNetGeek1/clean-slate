@@ -356,6 +356,20 @@ impl AuditStore {
         Self::open_reporting(sys, directory, |_, _, _| Ok(()))
     }
 
+    /// [`Self::open_reporting`] for the audit service's start. #826: one commit first, so that what
+    /// an earlier instance only staged is durable before it is read and believed. Without it a
+    /// storage crash could take it back, and the one error that tells of that could go to a step
+    /// whose errors the service survives; the next append would then count records that are
+    /// gone. A commit that fails ends the open.
+    pub fn open_at_start<S: Syscalls>(
+        sys: &mut S,
+        directory: Directory,
+        before_loss: impl FnMut(&'static [u8], Damage, u64) -> Result<(), Error>,
+    ) -> Result<(Self, OpenReport), Error> {
+        directory.commit(sys)?;
+        Self::open_reporting(sys, directory, before_loss)
+    }
+
     /// [`Self::open`], calling `before_loss(name, damage, bytes)` before a damaged segment is
     /// removed, so the audit service can say so while the segment still exists. The removal
     /// goes ahead only when `before_loss` returns `Ok`; an error from it ends the open with
