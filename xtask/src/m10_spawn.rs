@@ -147,7 +147,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 
 /// One app the lane installs: its name, program number, requested and allowed grants (package
 /// grant id bits), the package bytes on disk and the hash and length its record states.
-struct Installed {
+pub(crate) struct Installed {
     name: &'static str,
     program: u16,
     requested: u64,
@@ -156,21 +156,26 @@ struct Installed {
     recorded_hash: [u8; 32],
     recorded_len: usize,
     /// #563: the memory a version 2 record approves; `None` writes a version 1 record.
-    memory: Option<ApprovedMemory>,
+    pub(crate) memory: Option<ApprovedMemory>,
 }
 
-fn bits(grants: &[GrantId]) -> u64 {
+pub(crate) fn bits(grants: &[GrantId]) -> u64 {
     grants.iter().fold(0, |bits, grant| bits | 1 << grant.id())
 }
 
-fn hash_of(package: &[u8]) -> [u8; 32] {
+pub(crate) fn hash_of(package: &[u8]) -> [u8; 32] {
     let mut hash = [0u8; 32];
     hash.copy_from_slice(&package[HASH_OFFSET..HEADER_SIZE]);
     hash
 }
 
 /// `package`, installed as `name` with `allowed` of the grants its manifest asks for.
-fn installed(name: &'static str, program: u16, package: Vec<u8>, allowed: u64) -> Installed {
+pub(crate) fn installed(
+    name: &'static str,
+    program: u16,
+    package: Vec<u8>,
+    allowed: u64,
+) -> Installed {
     let requested = clean_slate_package::Package::parse(&package)
         .map(|parsed| {
             parsed
@@ -191,7 +196,7 @@ fn installed(name: &'static str, program: u16, package: Vec<u8>, allowed: u64) -
 }
 
 /// The memory `package`'s manifest asks for, as a version 2 record approves it (#563).
-fn asked_memory(package: &[u8]) -> Result<ApprovedMemory, XtaskError> {
+pub(crate) fn asked_memory(package: &[u8]) -> Result<ApprovedMemory, XtaskError> {
     let parsed = clean_slate_package::Package::parse(package)
         .map_err(|error| XtaskError::Validation(format!("package: {error:?}")))?;
     let pages = |pages: u32| {
@@ -285,6 +290,22 @@ fn record_bytes(app: &Installed) -> Result<[u8; INSTALL_RECORD_BYTES], XtaskErro
     Ok(record.encode())
 }
 
+/// A file's name and bytes.
+pub(crate) type NamedFile = (Vec<u8>, Vec<u8>);
+
+/// `app`'s files `NAME.csapp` and `NAME.app`, in the installer's order: the
+/// package first, the record last.
+pub(crate) fn app_files(app: &Installed) -> Result<[NamedFile; 2], XtaskError> {
+    let name = app.name.as_bytes();
+    let bad_name = || XtaskError::Validation(format!("{}: name", app.name));
+    let package_file = package_file_name(name).ok_or_else(bad_name)?;
+    let record_file = record_file_name(name).ok_or_else(bad_name)?;
+    Ok([
+        (package_file.as_bytes().to_vec(), app.package.clone()),
+        (record_file.as_bytes().to_vec(), record_bytes(app)?.to_vec()),
+    ])
+}
+
 /// Writes the m5 data disk as a formatted store whose apps folder holds [`apps`], each as
 /// `NAME.csapp` and `NAME.app`, the files the installer (#447) writes: the test path that puts
 /// packages in the apps folder without the shell.
@@ -313,14 +334,9 @@ fn write_apps_disk() -> Result<(), XtaskError> {
             .map_err(store_error)
     };
     for app in apps()? {
-        let name = app.name.as_bytes();
-        let package_file = package_file_name(name)
-            .ok_or_else(|| XtaskError::Validation(format!("{}: name", app.name)))?;
-        let record_file = record_file_name(name)
-            .ok_or_else(|| XtaskError::Validation(format!("{}: name", app.name)))?;
-        // The installer's order: the package first, the record last.
-        write_file(package_file.as_bytes(), &app.package)?;
-        write_file(record_file.as_bytes(), &record_bytes(&app)?)?;
+        for (name, bytes) in app_files(&app)? {
+            write_file(&name, &bytes)?;
+        }
         println!(
             "[M10.spawn] installed {} program={} package={} bytes",
             app.name,

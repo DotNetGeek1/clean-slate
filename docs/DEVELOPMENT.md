@@ -1362,9 +1362,9 @@ The store builds at `opt-level = "s"` (root `Cargo.toml`); its extent crypto is 
 
 ### SlateFS service lane and memory gate (#550, #719)
 
-Both boot the storage service on a SlateFS disk that the host makes, with test kernels of their own (`slatefs-service-self-test` and the two memory features that imply it) and without a network. The one exception is the lane's Q12, below. Neither command uses a display.
+Both boot the storage service on a SlateFS disk that the host makes, with test kernels of their own (`slatefs-service-self-test` and the two memory features that imply it) and without a network. The exceptions are the lane's Q12, Q14 and Q14b, below. Neither command uses a display.
 
-**`cargo xtask test-slatefs-service`** (`xtask/src/slatefs_service_lane.rs`) checks what the shipped storage program does. There are 15 boots, each on a fresh 64 MiB disk unless the case is a reboot. Fourteen share one release test kernel and use no network; Q1, Q2 and Q11 are one of them. Q12 builds and boots the default debug image, with the network fixture peer on a local port of the host. The storage probe plays the client in the roles the case names. The host then scrubs the disk, or compares its hash where nothing may have been written.
+**`cargo xtask test-slatefs-service`** (`xtask/src/slatefs_service_lane.rs`) checks what the shipped storage program does. There are 17 boots, each on a fresh 64 MiB disk unless the case is a reboot. Fourteen share one release test kernel and use no network; Q1, Q2 and Q11 are one of them. Q12, Q14 and Q14b boot the default debug image, with the network fixture peer on a local port of the host. In the other cases the storage probe plays the client in the roles the case names. The host then scrubs the disk, or compares its hash where nothing may have been written.
 
 | Cases | What they show |
 |---|---|
@@ -1376,9 +1376,13 @@ Both boot the storage service on a SlateFS disk that the host makes, with test k
 | Q10 | clean-up after a program, with block writes that fail, on the service's own timer |
 | Q12 | the ordinary system image on a disk the service refuses |
 | Q13 | the limit on the service's reports |
+| Q14 | today's programs on a disk the service serves, through the old (v1) protocol. The host types into the serial shell (`xtask/src/slatefs_service_lane/programs.rs`) and compares each answer line by line: `ls`, `cat` in home and in Documents, `app list`, an installed app that starts and ends, an unknown command, and `rm`, `touch` and `>`, which fail with a storage error. The volume then has one commit more, its boot epoch, and the same files |
+| Q14b | the same disk without the apps folder's alias: the start of an app says `cannot start`, not `command not found` |
 | Q3 | a second storage program and a program that only computes get on while another writes 8 MiB |
 | Q7, in Q3's boot | 60 programs end, 15 at a time, while two others write: each end is acknowledged within 64 completed requests, and not before two commits outside a request. Which commits they were is not checked here but in the host test `an_end_is_acknowledged_once_its_clean_up_is_durable` (`store/tests/slatefs_service_loop.rs`) |
 | Q6 | programs end on a disk that is full for programs. Wave 1 has no fault. In wave 2 every block read fails for a time, and afterwards the service's timer alone gets the ends finished |
+
+Q14 does not show two things. `cat Documents/...` in the serial shell goes through home, and nothing in this image uses the Documents folder's own fixed ID; that is checked on the host (`store/tests/slatefs_service_v1.rs`). And the records of who read which file are not on the serial line, because the audit service, which prints them, cannot start on a SlateFS disk.
 
 Q3, Q7 and Q6 are the **load cases**. They name no roles: the `fw_cfg` file `opt/clean-slate/slatefs-load` names a script of the test kernel (`kernel/src/selftest/slatefs_load.rs`), which starts the programs beside one another, counts what the service does and prints a line of figures (`[SLATE] progress`, `many-ends`, and `full-disk` once a wave). The host judges them in `check_load`. The kernel fails such a boot itself only for a stall, an end in Q7 that waited 128 completions, a service that is gone or whose answer fits no request, or a program that failed or gave no verdict of its own. It then prints the figures so far and each program's last step. In Q7 and Q6 a program that spins keeps the kernel from seeing a stall: the boot then ends at the 180 s limit without figures. They do **not** show:
 
@@ -1390,7 +1394,7 @@ Q3, Q7 and Q6 are the **load cases**. They name no roles: the `fw_cfg` file `opt
 - how fast anything is. No time is judged in Q3, only printed, so a system that is slower throughout passes;
 - the timer's tick under load, or clean-up under a queue that is guaranteed never to be empty. Those are the host tests `the_timer_ticks_under_load_too` and `a_flood_of_refused_frames_does_not_hold_clean_up_back` (`store/tests/slatefs_service_loop.rs`).
 
-The lane takes 210 to 238 s, of which Q3 with Q7 take 44 to 49 s and Q6 8 to 9 s (eight runs, Windows development host, 2027-01-01). Its first run on CI took 277 s with the builds, Q3 with Q7 61 s and Q6 14 s. With all 32 logical processors kept busy it took 457 s, and Q3 with Q7 87 s. A boot is stopped after 180 s, which is "no verdict".
+The lane takes 210 to 238 s, of which Q3 with Q7 take 44 to 49 s and Q6 8 to 9 s (eight runs, Windows development host, 2027-01-01). Its first run on CI took 277 s with the builds, Q3 with Q7 61 s and Q6 14 s. Q14 and Q14b came after those runs and add about 16 s each on the same host, most of it the boot itself; not measured on CI yet. With all 32 logical processors kept busy the lane without them took 457 s, and Q3 with Q7 87 s. A boot is stopped after 180 s, which is "no verdict".
 
 It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number. The shard uploads the transcripts, without the disk, as `slatefs-service-<shard>`.
 
