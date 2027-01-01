@@ -14,6 +14,10 @@
 //!    way, the kernel resets the machine, and the guest boots a second time in the same QEMU
 //!    session, all the way to the settled desktop with the shell listing its apps again.
 //!
+//! Before the shutdown the storage service faults twice in the middle of a save of the serial
+//! shell, which must say so, and after it the file saved then must be there (#826,
+//! [`crate::system_storage_crash`]).
+//!
 //! Each stop must also log how deep the storage service used its guarded stack (#550).
 
 use std::time::Duration;
@@ -30,8 +34,8 @@ use crate::storage_stack::{check_stack_use, EXITED};
 use crate::system_boot::{ensure_data_disk, start_shell_fixture_peer};
 use crate::system_desktop::{GIVE_UP_LINES, SETTLED_TERMINAL_DESKTOP};
 use crate::system_desktop_faults::Session;
-use crate::system_shell::lines;
-use crate::system_terminal_lane::{config, Lane, HOOKS_FEATURE, START};
+use crate::system_shell::{lines, SHELL_SERVICE};
+use crate::system_terminal_lane::{config, launched_pid, Lane, HOOKS_FEATURE, START};
 use crate::{workspace_root, XtaskError};
 
 const LANE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -221,6 +225,14 @@ fn boot(
     Ok(lane)
 }
 
+/// The serial shell's pid.
+fn serial_shell(lane: &mut Lane) -> Result<u64, XtaskError> {
+    lane.session
+        .wait("serial shell", STEP_TIMEOUT, &mut |segment| {
+            launched_pid(segment, SHELL_SERVICE)
+        })
+}
+
 fn shut_down(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("[SSD ] step: boot");
     let mut lane = boot(disk, fixture_port, false, SERIAL_LOG)?;
@@ -230,6 +242,9 @@ fn shut_down(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
     if let Err(error) = check_power_entry(&before, QualityTier::Q1, lane.pointer) {
         return lane.session.fail(error);
     }
+
+    let shell = serial_shell(&mut lane)?;
+    crate::system_storage_crash::run(&mut lane, shell)?;
 
     println!("\n[SSD ] step: click Shutdown");
     lane.power_click(RailPower::ShutDown)?;
@@ -260,6 +275,9 @@ fn shut_down(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
 fn restart(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SSD ] step: boot for the restart");
     let mut lane = boot(disk, fixture_port, true, RESTART_SERIAL_LOG)?;
+
+    let shell = serial_shell(&mut lane)?;
+    crate::system_storage_crash::check_after_reboot(&mut lane, shell)?;
 
     println!("\n[SSD ] step: click Restart");
     lane.session.expect_reboot();

@@ -23,6 +23,13 @@
 //! liveness period passes and restart it under the row's policy. The mute belongs to that pid,
 //! so the restarted instance reports again.
 //!
+//! **Storage crash in a save (#826).** Ctrl-E (`0x05`) and Ctrl-F (`0x06`) ask for the live
+//! storage service to fault at a point of the serial shell's next save: Ctrl-E as it answers the
+//! shell's second good `WRITE_AT` since, Ctrl-F as it takes the shell's next `COMMIT`, which is
+//! not carried out. The syscall it is in returns to address 0, as above. The line says how many
+//! good commits, anyone's, there were since the shell's first such write: with none the shell's
+//! file on the disk is as it was.
+//!
 //! **Display mode (#314).** Ctrl-V (`0x16`) asks the display for its smallest settable mode
 //! other than the current one, through the same `SET_MODE` path the presenter's syscall takes,
 //! on behalf of the bound presenter: a mode change the compositor did not start, so a lane can
@@ -64,9 +71,10 @@
 //!   probe record naming the previous compositor generation's port, which must be refused as
 //!   stale by the live port and is then revoked. The terminal is probed like the app.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use clean_slate_capability::{AuditEvent, AuditKind, HolderId, ResourceClass, ResourceRef, Rights};
+use clean_slate_native_abi::object::{OBJECT_OP_COMMIT, OBJECT_OP_WRITE_AT, OBJECT_STATUS_OK};
 use clean_slate_native_abi::service_ready::{ServiceReadyResult, INIT_BOOT_SETTLED_DETAIL};
 use clean_slate_port::PortError;
 use clean_slate_service_fixtures::manifest::Start;
@@ -76,6 +84,7 @@ use clean_slate_service_fixtures::{
 };
 use clean_slate_service_lifecycle::{ServiceId, ServiceInstanceId, ServiceLifecycleState};
 
+use crate::arch::x86_64::interrupt_context::SyscallContext;
 use crate::capability::network::NETWORK_SERVICE_ID;
 use crate::diagnostics::log::kernel_log_fmt;
 use crate::process::domain::{desktop_resource_snapshot, DesktopResourceSnapshot};
@@ -148,6 +157,17 @@ const AUDIT_FLOOD_COMMIT_BYTE: u8 = 0x02;
 
 const DISPLAY_MODE_BYTE: u8 = 0x16;
 
+/// Ctrl-E and Ctrl-F: fault the storage service in the middle of the serial shell's save (#826).
+const STORAGE_FAULT_AT_WRITE_BYTE: u8 = 0x05;
+const STORAGE_FAULT_AT_COMMIT_BYTE: u8 = 0x06;
+/// The byte whose fault is asked for; 0 for none.
+static STORAGE_FAULT_ARMED: AtomicU8 = AtomicU8::new(0);
+/// Since it was asked for: the shell's good `WRITE_AT`s, and the good commits after the first.
+static STORAGE_SHELL_WRITES: AtomicU32 = AtomicU32::new(0);
+static STORAGE_COMMITS: AtomicU32 = AtomicU32::new(0);
+/// The object syscall the storage service is in returns to [`FAULT_USER_RIP`].
+static STORAGE_FAULT_NOW: AtomicBool = AtomicBool::new(false);
+
 /// Ctrl-N: mute the console service's health reports (#376).
 const HEALTH_MUTE_BYTE: u8 = 0x0e;
 static HEALTH_MUTE_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -161,7 +181,7 @@ static AUDIT_FLOOD_COMMIT: AtomicBool = AtomicBool::new(false);
 /// Printed once COM1 receive is on, so every transcript says which build produced it.
 pub(crate) fn announce() {
     kernel_log_fmt(format_args!(
-        "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service, Ctrl-] the compositor, Ctrl-^ the desktop shell, Ctrl-_ the app, Ctrl-X the console service, Ctrl-Y the audit service, Ctrl-T the terminal, Ctrl-W the terminal's shell; Ctrl-A queues an audit denial, Ctrl-B commits them; Ctrl-V sets the smallest other display mode; Ctrl-N mutes the console service's health reports\n"
+        "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service, Ctrl-] the compositor, Ctrl-^ the desktop shell, Ctrl-_ the app, Ctrl-X the console service, Ctrl-Y the audit service, Ctrl-T the terminal, Ctrl-W the terminal's shell; Ctrl-A queues an audit denial, Ctrl-B commits them; Ctrl-V sets the smallest other display mode; Ctrl-N mutes the console service's health reports; Ctrl-E faults the storage service at the shell's second write, Ctrl-F at its commit\n"
     ));
 }
 
@@ -178,6 +198,11 @@ pub(crate) fn observe_received_byte(byte: u8) {
         AUDIT_FLOOD_COMMIT_BYTE => AUDIT_FLOOD_COMMIT.store(true, Ordering::Relaxed),
         DISPLAY_MODE_BYTE => DISPLAY_MODE_REQUESTED.store(true, Ordering::Relaxed),
         HEALTH_MUTE_BYTE => HEALTH_MUTE_REQUESTED.store(true, Ordering::Relaxed),
+        STORAGE_FAULT_AT_WRITE_BYTE | STORAGE_FAULT_AT_COMMIT_BYTE => {
+            STORAGE_SHELL_WRITES.store(0, Ordering::Relaxed);
+            STORAGE_COMMITS.store(0, Ordering::Relaxed);
+            STORAGE_FAULT_ARMED.store(byte, Ordering::Relaxed);
+        }
         _ => {}
     }
 }
@@ -200,6 +225,57 @@ pub(crate) fn run_pending() {
     }
     if HEALTH_MUTE_REQUESTED.swap(false, Ordering::Relaxed) {
         mute_console_health();
+    }
+}
+
+fn is_serial_shell(client: u64) -> bool {
+    with_service_lifecycle_controller(|controller| controller.live_pid(SYSTEM_SHELL_SERVICE_ID))
+        == Some(client)
+}
+
+/// The storage service `server` takes `client`'s request `op` (#826).
+pub(crate) fn on_storage_request(server: u64, client: u64, op: u64) {
+    if STORAGE_FAULT_ARMED.load(Ordering::Relaxed) == STORAGE_FAULT_AT_COMMIT_BYTE
+        && op == OBJECT_OP_COMMIT
+        && is_serial_shell(client)
+    {
+        fault_storage(server, "commit");
+    }
+}
+
+/// The storage service `server` answers `client`'s request `op` with `status` (#826). `commits`:
+/// a good answer means that everything staged is durable.
+pub(crate) fn on_storage_answer(server: u64, client: u64, op: u64, status: u64, commits: bool) {
+    let armed = STORAGE_FAULT_ARMED.load(Ordering::Relaxed);
+    if armed == 0 || status != OBJECT_STATUS_OK {
+        return;
+    }
+    if commits && STORAGE_SHELL_WRITES.load(Ordering::Relaxed) > 0 {
+        STORAGE_COMMITS.fetch_add(1, Ordering::Relaxed);
+    }
+    if op == OBJECT_OP_WRITE_AT && is_serial_shell(client) {
+        let writes = STORAGE_SHELL_WRITES.fetch_add(1, Ordering::Relaxed) + 1;
+        if armed == STORAGE_FAULT_AT_WRITE_BYTE && writes == 2 {
+            fault_storage(server, "write");
+        }
+    }
+}
+
+fn fault_storage(server: u64, at: &str) {
+    STORAGE_FAULT_ARMED.store(0, Ordering::Relaxed);
+    STORAGE_FAULT_NOW.store(true, Ordering::Relaxed);
+    kernel_log_fmt(format_args!(
+        "[HOOK] storage fault armed pid={server} at={at} writes={} commits={} at-ms={}\n",
+        STORAGE_SHELL_WRITES.load(Ordering::Relaxed),
+        STORAGE_COMMITS.load(Ordering::Relaxed),
+        uptime_ms()
+    ));
+}
+
+/// After every object syscall: the one the fault was asked for in returns to address 0.
+pub(crate) fn redirect_storage_service(frame: &mut SyscallContext) {
+    if STORAGE_FAULT_NOW.swap(false, Ordering::Relaxed) {
+        frame.user_rip = FAULT_USER_RIP;
     }
 }
 

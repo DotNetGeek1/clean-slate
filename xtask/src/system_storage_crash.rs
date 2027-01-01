@@ -1,0 +1,233 @@
+//! #826: the storage service faults in the middle of a save of the serial shell, in the first boot
+//! of `test-system-shutdown`, on the hooks build (`kernel/src/service/system_test_hooks.rs`).
+//!
+//! The shell copies a longer file over an older one. Ctrl-E before it makes the real storage
+//! service fault as it answers the copy's second write; Ctrl-F as it takes the copy's commit, which
+//! is then not carried out. Each time init must start the service again, the kernel must say that
+//! staged changes were lost, and `cp` must say `storage I/O error` and end with status 1, never 0.
+//! Where nothing was committed since the copy's first write (the hook counts the commits: the
+//! audit service makes some) the old file must be whole. The same `cp` again must work, and the
+//! file it leaves must be there after the system was stopped and booted again.
+
+use std::time::Duration;
+
+use crate::system_boot::{field, number};
+use crate::system_ledger_lane::{console_lines, said};
+use crate::system_shell::only_kernel_line;
+use crate::system_terminal_lane::Lane;
+use crate::XtaskError;
+
+/// The restart's backoff (2 s, then 4 s) included.
+const STEP_TIMEOUT: Duration = Duration::from_secs(60);
+/// `STORAGE_SERVICE_ID`.
+const STORAGE_SERVICE: u32 = 0x5100;
+const COPY: &str = "cp crash-new crash-file";
+/// How `wc` counts `crash-file`: the old text, 300 words, and the new, one word. A file that is
+/// part old and part new counts as neither.
+const OLD: [u64; 3] = [1, 300, 601];
+const NEW: [u64; 3] = [1, 1, 1201];
+
+/// One fault: the byte that asks for it, and what the hook calls it.
+#[derive(Clone, Copy, Debug)]
+struct Fault {
+    byte: char,
+    at: &'static str,
+    writes: u64,
+}
+
+const FAULTS: [Fault; 2] = [
+    Fault {
+        byte: '\x05',
+        at: "write",
+        writes: 2,
+    },
+    Fault {
+        byte: '\x06',
+        at: "commit",
+        writes: 3,
+    },
+];
+
+fn says(segment: &str, shell: u64, text: &str) -> Result<(), String> {
+    if said(segment, shell, text) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the serial shell pid={shell} has not said {text:?}"
+        ))
+    }
+}
+
+/// The counts of `wc`'s line for `crash-file`.
+fn counted(segment: &str, shell: u64) -> Result<[u64; 3], String> {
+    let line = console_lines(segment, shell)
+        .find_map(|line| line.strip_suffix(" crash-file"))
+        .ok_or("no count of crash-file yet")?;
+    let counts: Vec<u64> = line
+        .split_whitespace()
+        .filter_map(|word| word.parse().ok())
+        .collect();
+    counts
+        .try_into()
+        .map_err(|_| format!("not a count of crash-file: {line:?}"))
+}
+
+/// What `fault` must cause, in `segment` (the output since it was typed). Returns whether the old
+/// file must be whole: nothing was committed since the copy's first write.
+fn check_crash(segment: &str, shell: u64, fault: Fault, attempt: u32) -> Result<bool, String> {
+    let armed = only_kernel_line(segment, "[HOOK] storage fault armed ")?;
+    let pid = number(armed, "pid")?;
+    if field(armed, "at") != Some(fault.at) || number(armed, "writes")? != fault.writes {
+        return Err(format!("expected {fault:?}: {armed:?}"));
+    }
+    only_kernel_line(segment, &format!("[PROC] fault pid={pid} vector=14 "))?;
+    let lost = only_kernel_line(segment, "[CAP ] object queue lost staged changes ")?;
+    if number(lost, "clients")? == 0 {
+        return Err(format!("no client lost anything: {lost:?}"));
+    }
+    let restart = format!("[SUP ] restart service={STORAGE_SERVICE} attempt={attempt}");
+    if !segment.contains(&restart) {
+        return Err(format!("init has not restarted storage ({restart:?})"));
+    }
+    let launch = only_kernel_line(
+        segment,
+        &format!("[SVC ] launch service={STORAGE_SERVICE} "),
+    )?;
+    if number(launch, "pid")? == pid {
+        return Err(format!("the same instance: {launch:?}"));
+    }
+    says(segment, shell, "copied=1").map_err(|reason| {
+        if says(segment, shell, "copied=0").is_ok() {
+            "FALSE SUCCESS: cp ended with status 0 for a file that was lost".to_owned()
+        } else {
+            reason
+        }
+    })?;
+    says(segment, shell, "nsh: cp: crash-new: storage I/O error")?;
+    Ok(number(armed, "commits")? == 0)
+}
+
+/// The serial shell counts `crash-file`.
+fn count(lane: &mut Lane, shell: u64) -> Result<[u64; 3], XtaskError> {
+    lane.serial("count", "wc crash-file", &mut |segment| {
+        counted(segment, shell).map(drop)
+    })?;
+    match counted(&lane.session.segment(), shell) {
+        Ok(counts) => Ok(counts),
+        Err(reason) => lane.session.fail(reason),
+    }
+}
+
+fn expect(lane: &mut Lane, shell: u64, counts: [u64; 3], when: &str) -> Result<(), XtaskError> {
+    let found = count(lane, shell)?;
+    if found == counts {
+        return Ok(());
+    }
+    lane.session.fail(format!(
+        "{when}: crash-file counts {found:?}, not {counts:?}"
+    ))
+}
+
+/// Both faults, in the first boot.
+pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
+    let o = "o ".repeat(50);
+    let n = "n".repeat(200);
+    for (name, command) in [
+        ("old words", format!("set O='{o}'")),
+        ("new word", format!("set N={n}")),
+        (
+            "old file",
+            "echo -n \"$O$O$O$O$O$O\" > crash-old; echo >> crash-old".to_owned(),
+        ),
+        ("new file", "echo $N$N$N$N$N$N > crash-new".to_owned()),
+    ] {
+        let done = format!("{}=made", name.replace(' ', "-"));
+        let typed = format!("{command}; echo {}=ma''de", name.replace(' ', "-"));
+        lane.serial(name, &typed, &mut |segment| says(segment, shell, &done))?;
+    }
+    for (fault, attempt) in FAULTS.into_iter().zip(1..) {
+        println!("\n[SSD ] step: storage faults at the copy's {}", fault.at);
+        let ready = "cp crash-old crash-file; echo ready=$?";
+        lane.serial("old copy", ready, &mut |segment| {
+            says(segment, shell, "ready=0")
+        })?;
+        expect(lane, shell, OLD, "before the fault")?;
+        let typed = format!("{}{COPY}; echo copied=$?", fault.byte);
+        let whole = lane.session_crash(&typed, shell, fault, attempt)?;
+        if whole {
+            expect(lane, shell, OLD, "after the fault, nothing committed")?;
+        }
+        let again = format!("{COPY}; echo again=$?");
+        lane.serial("the same copy", &again, &mut |segment| {
+            says(segment, shell, "again=0")
+        })?;
+        expect(lane, shell, NEW, "after the second copy")?;
+        println!("\n[SSD ] cp said so; old file checked={whole}; the second cp is right");
+    }
+    Ok(())
+}
+
+/// After a stop and a boot: the last copy is there.
+pub(crate) fn check_after_reboot(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
+    println!("\n[SSD ] step: the file the storage crashes did not take");
+    expect(lane, shell, NEW, "after the reboot")
+}
+
+impl Lane {
+    fn session_crash(
+        &mut self,
+        typed: &str,
+        shell: u64,
+        fault: Fault,
+        attempt: u32,
+    ) -> Result<bool, XtaskError> {
+        self.session.type_serial(format!("{typed}\r").as_bytes())?;
+        self.session
+            .wait("storage fault in a copy", STEP_TIMEOUT, &mut |segment| {
+                check_crash(segment, shell, fault, attempt)
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CRASH: &str = "[CON ] pid=9: nsh$ cp crash-new crash-file; echo copied=$?\n\
+        [HOOK] storage fault armed pid=4 at=write writes=2 commits=0 at-ms=9000\n\
+        [PROC] fault pid=4 vector=14 error=0x14\n\
+        [CAP ] object queue lost staged changes clients=1\n\
+        [IPC ] console pid=1: [SUP ] restart service=20736 attempt=1\n\
+        [SVC ] launch service=20736 pid=12 gen=2\n\
+        [CON ] pid=9: nsh: cp: crash-new: storage I/O error\n\
+        [CON ] pid=9: copied=1\n";
+
+    #[test]
+    fn a_crash_in_a_copy_needs_its_error_and_every_line_of_it() {
+        assert_eq!(check_crash(CRASH, 9, FAULTS[0], 1), Ok(true));
+        let committed = CRASH.replace("commits=0", "commits=1");
+        assert_eq!(check_crash(&committed, 9, FAULTS[0], 1), Ok(false));
+        assert!(check_crash(CRASH, 9, FAULTS[1], 1).is_err());
+        assert!(check_crash(CRASH, 9, FAULTS[0], 2).is_err());
+        for line in CRASH.lines().skip(1) {
+            let without = CRASH.replace(line, "");
+            assert!(check_crash(&without, 9, FAULTS[0], 1).is_err(), "{line}");
+        }
+        let success = CRASH.replace("copied=1", "copied=0");
+        assert!(check_crash(&success, 9, FAULTS[0], 1)
+            .unwrap_err()
+            .contains("FALSE SUCCESS"));
+    }
+
+    #[test]
+    fn the_count_is_of_the_file_and_tells_a_mixed_one() {
+        let counts = |line: &str| counted(&format!("[CON ] pid=9: {line}\n"), 9);
+        assert_eq!(counts("      1     300     601 crash-file"), Ok(OLD));
+        assert_eq!(counts("      1       1    1201 crash-file"), Ok(NEW));
+        assert_eq!(
+            counts("      1      45     600 crash-file"),
+            Ok([1, 45, 600])
+        );
+        assert!(counts("nsh$ wc crash-file").is_err());
+    }
+}

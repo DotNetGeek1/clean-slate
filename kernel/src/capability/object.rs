@@ -975,6 +975,8 @@ impl ObjectRequestQueue {
         self.slots[index].state = SlotState::InService;
         self.slots[index].server = server;
         let slot = &self.slots[index];
+        #[cfg(feature = "system-test-hooks")]
+        crate::service::system_test_hooks::on_storage_request(server.0, slot.client.0, slot.op);
         if takes_session_ends && slot.op == OBJECT_OP_V2_REQUEST {
             let attested = &slot.payload[V2_HEADER_BYTES..V2_FRAME_PAYLOAD_BYTES];
             if let Some(attestation) = V2Attestation::decode(attested) {
@@ -1035,6 +1037,14 @@ impl ObjectRequestQueue {
         if slot.kernel_load || self.sessions.mode_of(slot.server) == Some(true) {
             return status;
         }
+        #[cfg(feature = "system-test-hooks")]
+        crate::service::system_test_hooks::on_storage_answer(
+            slot.server.0,
+            slot.client.0,
+            slot.op,
+            status,
+            lost::change_of(slot.op) == Some(lost::Change::Commits),
+        );
         self.lost
             .answered(slot.server, slot.client, slot.op, status)
     }
@@ -2528,6 +2538,8 @@ pub(crate) fn handle_syscall(frame: &mut SyscallContext) {
         OBJECT_SUBOP_SERVICE_REPORT => report::handle_service_report(frame),
         _ => frame.rax = SYSCALL_ENOSYS,
     }
+    #[cfg(feature = "system-test-hooks")]
+    crate::service::system_test_hooks::redirect_storage_service(frame);
 }
 
 fn handle_claim_bootstrap_grant(frame: &mut SyscallContext) {
