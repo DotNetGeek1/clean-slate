@@ -9,8 +9,10 @@
 //! #550: an instance that takes session ends has its block requests counted, not logged one by
 //! one (`service::block_bridge`); the counts are one line at its teardown, however it ended.
 
+use clean_slate_capability::HolderId;
 use clean_slate_service_fixtures::{
     DiskRefusal, StorageServiceBootstrap, STORAGE_SERVICE_BOOTSTRAP_ADDRESS, STORAGE_SERVICE_ID,
+    STORAGE_SERVICE_RESULT_OK,
 };
 
 use crate::diagnostics::log::kernel_log_fmt;
@@ -105,6 +107,10 @@ fn take_stack_use(pid: u64) -> Option<StackUse> {
 fn log_exiting_service_refusal(pid: u64) {
     match read_user::<StorageServiceBootstrap>(STORAGE_SERVICE_BOOTSTRAP_ADDRESS) {
         Ok(report) => {
+            // #826: an orderly stop commits everything staged before it exits, or fails.
+            if report.result_code == STORAGE_SERVICE_RESULT_OK {
+                crate::capability::object::storage_service_saved(HolderId(pid));
+            }
             log_refusal(&report);
             if report.refusal == 0 {
                 kernel_log_fmt(format_args!(

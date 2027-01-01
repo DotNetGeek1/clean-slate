@@ -72,6 +72,14 @@ pub(crate) mod session;
 #[path = "object_report.rs"]
 mod report;
 
+/// #826: who relied on changes that a crash of the storage service lost.
+#[path = "object_lost.rs"]
+mod lost;
+
+#[cfg(test)]
+#[path = "object_lost_tests.rs"]
+mod lost_tests;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
     Free,
@@ -316,6 +324,8 @@ pub(crate) struct ObjectRequestQueue {
     busy: [u64; 5],
     /// #710: the v2 sessions whose end the storage service is told.
     sessions: session::SessionEnds,
+    /// #826: the clients that rely on changes that are not durable, or lost some.
+    lost: lost::LostChanges,
 }
 
 impl ObjectRequestQueue {
@@ -326,6 +336,7 @@ impl ObjectRequestQueue {
             audit_service: None,
             busy: [0; 5],
             sessions: session::SessionEnds::new(),
+            lost: lost::LostChanges::new(),
         }
     }
 
@@ -941,12 +952,14 @@ impl ObjectRequestQueue {
     /// that goes back to pending keeps its own, so the oldest has the smallest, whatever its
     /// slot: a free slot is taken again by whoever submits next. `takes_session_ends` (#710):
     /// the storage service asking takes session ends, so a v2 request's session is one whose
-    /// end it is told ([`session::SessionEnds::served`]).
+    /// end it is told ([`session::SessionEnds::served`]). #826: first, the changes of clients
+    /// that lost some in a crash are refused.
     fn next_request(
         &mut self,
         takes_session_ends: bool,
         server: HolderId,
     ) -> Option<(ObjectServiceRequest, Option<StagedBytes>)> {
+        self.refuse_after_loss();
         let index = self
             .slots
             .iter()
@@ -986,6 +999,45 @@ impl ObjectRequestQueue {
             request.payload[..slot.len].copy_from_slice(&slot.payload[..slot.len]);
         }
         Some((request, staged))
+    }
+
+    /// #826: completes with `OBJECT_STATUS_STORE_ERROR` every pending change whose client lost
+    /// changes in a crash and must be told ([`lost::LostChanges::refuses`]): its buffer's pin is
+    /// released, its client wakes, and the storage service never sees it.
+    fn refuse_after_loss(&mut self) {
+        for slot in &mut self.slots {
+            if slot.state != SlotState::Pending
+                || slot.kernel_load
+                || !self.lost.refuses(slot.client, slot.op)
+            {
+                continue;
+            }
+            slot.state = SlotState::Done;
+            slot.status = OBJECT_STATUS_STORE_ERROR;
+            slot.len = 0;
+            if let Some((buffer, _)) = slot.buffer.take() {
+                object_io::unpin(buffer);
+            }
+            wake_all_registered(object_request_wait_key(slot.request_id));
+        }
+    }
+
+    /// #826: the status `slot`'s client gets for `status`, which the storage service gave, and
+    /// what it then relies on ([`lost::LostChanges::answered`]).
+    fn answer(&mut self, index: usize, status: u64) -> u64 {
+        let slot = &self.slots[index];
+        let status = completion_status(status);
+        if slot.kernel_load || self.sessions.mode_of(slot.server) == Some(true) {
+            return status;
+        }
+        self.lost
+            .answered(slot.server, slot.client, slot.op, status)
+    }
+
+    /// #826: the process `holder` ended, whatever it held: if it was the storage service, the
+    /// changes that were not durable are lost. How many clients relied on them.
+    pub fn service_gone(&mut self, holder: HolderId) -> usize {
+        self.lost.service_gone(holder)
     }
 
     /// Returns an in-service request to the queue: the service could not take its bytes.
@@ -1045,6 +1097,19 @@ impl ObjectRequestQueue {
         if self.sessions.holder_gone(holder) || ended {
             wake_all_registered(OBJECT_SERVICE_WORK_KEY);
         }
+        // #826: a change of it in service is still carried out, if that instance lives (its mode
+        // is kept until it exits), and answered to nobody.
+        let changing = self
+            .slots
+            .iter()
+            .find(|slot| {
+                slot.state == SlotState::InService
+                    && slot.client == holder
+                    && lost::change_of(slot.op).is_some()
+                    && self.sessions.mode_of(slot.server) == Some(false)
+            })
+            .map(|slot| slot.server);
+        self.lost.client_gone(holder, changing);
         let mut reclaimed = 0usize;
         for slot in &mut self.slots {
             if slot.state != SlotState::Free && slot.client == holder {
@@ -1100,8 +1165,10 @@ impl ObjectRequestQueue {
             release_slot(slot);
             return Ok(());
         }
+        let status = self.answer(index, status);
+        let slot = &mut self.slots[index];
         slot.state = SlotState::Done;
-        slot.status = completion_status(status);
+        slot.status = status;
         slot.len = len;
         slot.payload[..len].copy_from_slice(payload);
         wake_all_registered(object_request_wait_key(request_id));
@@ -1117,17 +1184,20 @@ impl ObjectRequestQueue {
         status: u64,
         moved: u64,
     ) -> Result<Option<SharedBufferId>, SyscallQueueError> {
-        let slot = self
+        let index = self
             .slots
-            .iter_mut()
-            .find(|slot| slot.request_id == request_id && slot.state == SlotState::InService)
+            .iter()
+            .position(|slot| slot.request_id == request_id && slot.state == SlotState::InService)
             .ok_or(SyscallQueueError::InvalidRequest)?;
+        let slot = &self.slots[index];
         // #537: a v2 request completes only with a checked completion record.
         if !slot.staged || slot.op == OBJECT_OP_V2_REQUEST || moved > slot.len as u64 {
             return Err(SyscallQueueError::InvalidRequest);
         }
+        let status = self.answer(index, status);
+        let slot = &mut self.slots[index];
         slot.state = SlotState::Done;
-        slot.status = completion_status(status);
+        slot.status = status;
         slot.len = if status == 0 { moved as usize } else { 0 };
         let buffer = slot.buffer.take().map(|(buffer, _)| buffer);
         wake_all_registered(object_request_wait_key(request_id));
@@ -1871,8 +1941,22 @@ fn rollback_installed_capability(handle: CapabilityHandle) {
     }
 }
 
-/// Requeues in-service object requests when the storage-service holder tears down.
+/// #826: the storage service `holder` is about to exit, and has committed everything it held.
+pub(crate) fn storage_service_saved(holder: HolderId) {
+    queue_mut().lost.service_saved(holder);
+}
+
+/// Requeues in-service object requests when the storage-service holder tears down. #826: first,
+/// whatever the role says (it may be revoked already), the clients that relied on changes that
+/// went with `holder` are remembered.
 pub(crate) fn recover_object_queue_for_service_holder_exit(holder: HolderId) {
+    let clients = queue_mut().service_gone(holder);
+    if clients > 0 {
+        flush_submit_lines();
+        kernel_log_fmt(format_args!(
+            "[CAP ] object queue lost staged changes clients={clients}\n",
+        ));
+    }
     if !holder_holds_object_service_role(holder) {
         return;
     }
