@@ -8,7 +8,7 @@
 //! services, on a disk the storage service refuses.
 //!
 //! Two boots (Q3 with Q7, and Q6) run many programs at once. They name no roles but a script of the
-//! test kernel, in a second `fw_cfg` file ([`Expect::script`]). The kernel prints what it counted,
+//! test kernel, in a second `fw_cfg` file ([`Expect::scripts`]). The kernel prints what it counted,
 //! and the host judges the figures ([`check_load`]).
 //!
 //! The test kernel ends each boot through the debug-exit device after one verdict line. The host then
