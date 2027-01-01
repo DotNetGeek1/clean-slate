@@ -6,21 +6,27 @@
 //! what the service does not serve; the tests ask the service's own code what each really is.
 
 use clean_slate_block::{BlockDevice, BlockDeviceId, BlockGeometry, BlockIoError};
+use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+use clean_slate_native_abi::directory::{
+    DOCUMENTS_DIRECTORY_ID, DOCUMENTS_FOLDER_NAME, HOME_DIRECTORY_ID,
+};
 use clean_slate_service_fixtures::slatefs_lane::{
     slate_numbered, SLATE_FILLER_FILE as FILLER_NAME, SLATE_REQUEST_BYTES,
     SLATE_SPARE_FILES as SPARE_FILES, SLATE_SPARE_PREFIX,
 };
 use clean_slate_store::slatefs::{
     alias_forward_key, check_orphan_records, check_outcome_records, check_volume_namespace,
-    commit_objects, selector_page, session_end_space, MountOptions, ObjectError, ObjectKind, Scope,
-    Selector, SlateError, Volume, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS, MAX_IO_BYTES,
-    MAX_SESSIONS, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_SLOTS,
+    commit_objects, format as format_volume, read_objects, selector_page, session_end_space,
+    DatasetClass, MountOptions, ObjectError, ObjectInfo, ObjectKind, ObjectReader, ObjectWriter,
+    Scope, Selector, SlateError, Volume, GENESIS_RESERVED_PAGES, INCOMPAT_ENCRYPTED_EXTENTS,
+    MAX_IO_BYTES, MAX_LIST_ENTRIES, MAX_SESSIONS, PAGE_SIZE, SELECTOR_COPIES, SELECTOR_SLOTS,
 };
 use clean_slate_store::slatefs_probe_disk::{
     format_probe_disk, load_probe_disk, LoadedDisk, ProbeDisk, ProbeDiskError, ProbeLoad,
 };
-use clean_slate_store::slatefs_service::{service_options, ServiceNames};
+use clean_slate_store::slatefs_service::{service_format_request, service_options, ServiceNames};
 
+use crate::m10_spawn::NamedFile;
 use crate::m8_fixture::sha256;
 
 /// The data disk of every QEMU lane.
@@ -216,6 +222,131 @@ fn nearly_full() -> Result<Vec<u8>, String> {
         })
         .map_err(objects)?;
         offset += (pieces * MAX_IO_BYTES) as u64;
+    }
+}
+
+/// Q14: the file in home, the one in Documents, and home's other folder, which is empty.
+pub(crate) const HOME_FILE: (&str, &str) = ("letter.txt", "A letter in home.\nIts second line.\n");
+pub(crate) const DOCUMENT: (&str, &str) = ("plans.txt", "A document in Documents.\n");
+pub(crate) const HOME_FOLDER: &str = "Receipts";
+
+/// A disk for the programs of the ordinary system image (Q14).
+pub(crate) struct ProgramsDisk {
+    pub bytes: Vec<u8>,
+    /// The roots of its two datasets, for [`contents`]: home and the apps folder.
+    pub roots: [u64; 2],
+}
+
+/// Makes a volume with the folders of a v4 disk: home with [`HOME_FILE`], [`HOME_FOLDER`] and
+/// Documents, which is home's child and has a fixed ID of its own, and in a dataset of its own the
+/// apps folder with `app_files`. Without `apps_alias` the apps folder's fixed ID names nothing.
+pub(crate) fn programs_disk(
+    app_files: &[NamedFile],
+    apps_alias: bool,
+) -> Result<ProgramsDisk, String> {
+    let mut blank = Ram::new(vec![0; DISK_BYTES], false)?;
+    let pages = (DISK_BYTES / PAGE_SIZE) as u64;
+    let request = service_format_request(SECTOR_BYTES as u32, pages, VOLUME_UUID);
+    format_volume(&mut blank, &request).map_err(engine)?;
+    let mut volume = Volume::mount(blank, MountOptions::default())
+        .map_err(|refused| format!("the volume does not mount: {:?}", refused.error))?;
+    let (roots, _) = commit_objects(&mut volume, &ServiceNames, |writer| {
+        let home = writer.create_dataset(DatasetClass::User, 0)?;
+        writer.create_alias(HOME_DIRECTORY_ID, home.dataset, home.id, home.epoch)?;
+        put_file(
+            writer,
+            &home,
+            HOME_FILE.0.as_bytes(),
+            HOME_FILE.1.as_bytes(),
+        )?;
+        let scope = Scope::dataset(home.dataset);
+        let folder = HOME_FOLDER.as_bytes();
+        writer.create(&scope, home.id, folder, ObjectKind::Folder, None)?;
+        let folder = DOCUMENTS_FOLDER_NAME;
+        let docs = writer.create(&scope, home.id, folder, ObjectKind::Folder, None)?;
+        writer.create_alias(DOCUMENTS_DIRECTORY_ID, docs.dataset, docs.id, docs.epoch)?;
+        put_file(writer, &docs, DOCUMENT.0.as_bytes(), DOCUMENT.1.as_bytes())?;
+        let apps = writer.create_dataset(DatasetClass::System, 0)?;
+        if apps_alias {
+            writer.create_alias(APPS_DIRECTORY_ID, apps.dataset, apps.id, apps.epoch)?;
+        }
+        for (name, bytes) in app_files {
+            put_file(writer, &apps, name, bytes)?;
+        }
+        Ok([home.id, apps.id])
+    })
+    .map_err(|error| format!("the disk was not filled: {error:?}"))?;
+    Ok(ProgramsDisk {
+        bytes: volume.into_device().bytes,
+        roots,
+    })
+}
+
+fn put_file(
+    writer: &mut ObjectWriter<'_>,
+    folder: &ObjectInfo,
+    name: &[u8],
+    bytes: &[u8],
+) -> Result<(), ObjectError> {
+    let scope = Scope::dataset(folder.dataset);
+    let file = writer.create(&scope, folder.id, name, ObjectKind::File, None)?;
+    for (at, piece) in (0..).step_by(MAX_IO_BYTES).zip(bytes.chunks(MAX_IO_BYTES)) {
+        writer.write_at(&scope, file.id, file.epoch, at, piece, None)?;
+    }
+    Ok(())
+}
+
+/// A file's or folder's path below its dataset's root, and a file's bytes.
+pub(crate) type Entry = (String, Option<Vec<u8>>);
+
+/// Every file and folder below the dataset roots `roots`.
+pub(crate) fn contents(bytes: Vec<u8>, roots: &[u64]) -> Result<Vec<Entry>, String> {
+    let options = MountOptions { read_only: true };
+    let mut volume = Volume::mount(Ram::new(bytes, true)?, options)
+        .map_err(|refused| format!("the volume does not mount: {:?}", refused.error))?;
+    read_objects(&mut volume, &ServiceNames, |reader| {
+        let mut entries = Vec::new();
+        for root in roots {
+            // A dataset has the ID of its root folder.
+            read_folder(reader, &Scope::dataset(*root), *root, "", &mut entries)?;
+        }
+        Ok(entries)
+    })
+    .map_err(|error| format!("the disk's files cannot be read: {error:?}"))
+}
+
+fn read_folder(
+    reader: &mut ObjectReader<'_>,
+    scope: &Scope,
+    folder: u64,
+    path: &str,
+    entries: &mut Vec<Entry>,
+) -> Result<(), ObjectError> {
+    let mut last: Option<Vec<u8>> = None;
+    loop {
+        let page = reader.list(scope, folder, last.as_deref(), MAX_LIST_ENTRIES, None)?;
+        let Some(end) = page.last() else {
+            return Ok(());
+        };
+        last = Some(end.name.clone());
+        for child in page {
+            let path = format!("{path}/{}", String::from_utf8_lossy(&child.name));
+            if child.kind == ObjectKind::Folder {
+                entries.push((path.clone(), None));
+                read_folder(reader, scope, child.id, &path, entries)?;
+                continue;
+            }
+            let mut bytes = vec![0; child.length as usize];
+            for (at, piece) in (0..)
+                .step_by(MAX_IO_BYTES)
+                .zip(bytes.chunks_mut(MAX_IO_BYTES))
+            {
+                if reader.read_at(scope, child.id, child.epoch, at, piece)? != piece.len() {
+                    return Err(ObjectError::Corrupt);
+                }
+            }
+            entries.push((path, Some(bytes)));
+        }
     }
 }
 
@@ -735,6 +866,41 @@ mod tests {
             let service = Service::start(Watched::new(bytes.clone()), None, AliasScopes);
             assert!(service.is_open(), "slot {slot} copy {copy}");
             assert!(!scrub(bytes).unwrap().redundant, "slot {slot} copy {copy}");
+        }
+    }
+
+    /// Q14: a sound volume with each file once, and the fixed IDs the service looks folders up by.
+    #[test]
+    fn the_programs_disk_holds_its_files_and_the_apps_alias_only_if_asked() {
+        let app = [(b"a.app".to_vec(), vec![7; MAX_IO_BYTES + 1])];
+        let file = |path: &str, bytes: &[u8]| (path.to_owned(), Some(bytes.to_vec()));
+        let folder = |path: &str| (path.to_owned(), None);
+        let wanted = [
+            folder("/Documents"),
+            file("/Documents/plans.txt", DOCUMENT.1.as_bytes()),
+            folder("/Receipts"),
+            file("/letter.txt", HOME_FILE.1.as_bytes()),
+            file("/a.app", &app[0].1),
+        ];
+        for apps_alias in [true, false] {
+            let disk = programs_disk(&app, apps_alias).unwrap();
+            assert!(disk.bytes == programs_disk(&app, apps_alias).unwrap().bytes);
+            let figures = scrub(disk.bytes.clone()).unwrap();
+            assert!(figures.redundant);
+            assert_eq!((figures.boot_epoch, figures.orphans), (0, 0));
+            assert_eq!(contents(disk.bytes.clone(), &disk.roots).unwrap(), wanted);
+            let options = MountOptions { read_only: true };
+            let disk = Ram::new(disk.bytes, true).unwrap();
+            let Ok(mut volume) = Volume::mount(disk, options) else {
+                panic!("does not mount");
+            };
+            let found = [HOME_DIRECTORY_ID, DOCUMENTS_DIRECTORY_ID, APPS_DIRECTORY_ID].map(|id| {
+                let found = read_objects(&mut volume, &ServiceNames, |reader| {
+                    Ok(reader.resolve_alias(id))
+                });
+                matches!(found, Ok(clean_slate_store::slatefs::AliasLookup::Found(_)))
+            });
+            assert_eq!(found, [true, true, apps_alias]);
         }
     }
 

@@ -4,8 +4,9 @@
 //! shipped storage service on a disk the host made (`slatefs_disks`), and the storage probe in the
 //! roles the row names, which QEMU's `fw_cfg` hands the kernel. What a role checks, and the lines the
 //! kernel prints for it, are in `service-fixtures/src/slatefs_lane.rs`; a new case is a row here, and
-//! where it needs one a role there. The last boot (Q12) is the default image's, with its own init and
-//! services, on a disk the storage service refuses.
+//! where it needs one a role there. The last three boots are the default image's, with its own init and
+//! services: on a disk the storage service refuses (Q12), and on two that it serves, where the host
+//! types into the serial shell (Q14 and Q14b, `slatefs_service_lane/programs.rs`).
 //!
 //! Two boots (Q3 with Q7, and Q6) run many programs at once. They name no roles but a script of the
 //! test kernel, in a second `fw_cfg` file ([`Expect::scripts`]). The kernel prints what it counted,
@@ -53,6 +54,8 @@ use crate::{
     kernel_artifact, prepare_built_vm, prepare_vm, push_echoed, rescan_from, spawn_output_reader,
     workspace_root, OutputEvent, ReapOnDrop, VmLaunchConfig, XtaskError,
 };
+
+mod programs;
 
 const FEATURE: &str = "slatefs-service-self-test";
 /// Longer than a role waits for anything it asked, so a role's own failure is seen.
@@ -316,8 +319,10 @@ pub(crate) fn run() -> Result<(), XtaskError> {
 
     let folder = workspace_root().join("target").join("slatefs-service");
     fs::create_dir_all(&folder)?;
+    programs::remove_logs(&folder)?;
     let disk = folder.join("data.img");
-    let boots = CASES.len() + 1;
+    let system = CASES.len() + 1;
+    let boots = system + programs::CASES.len();
     let title = |number: usize, id: &str| format!("[SLT ] boot {number}/{boots} {id}");
     let mut last_epoch = 0;
     for (index, case) in CASES.iter().enumerate() {
@@ -355,9 +360,12 @@ pub(crate) fn run() -> Result<(), XtaskError> {
             last_epoch = disk.boot_epoch;
         }
     }
-    let title = title(boots, "Q12");
-    println!("{title}: the ordinary system image on an encrypted disk");
-    system_image(&title, &folder, &disk)?;
+    let system_title = title(system, "Q12");
+    println!("{system_title}: the ordinary system image on an encrypted disk");
+    system_image(&system_title, &folder, &disk)?;
+    for (number, case) in (system + 1..).zip(&programs::CASES) {
+        programs::run(&title(number, case.id), case, &folder, &disk)?;
+    }
     println!("[SLT ] test-slatefs-service PASS");
     Ok(())
 }
@@ -1632,22 +1640,37 @@ fn judge_system(serial: &str, hashes: &[[u8; 32]; 2]) -> Result<(), GateFailure>
         whole: settled.is_some_and(|at| serial[at..].contains(SYSTEM_IDLE)),
         found: Findings::default(),
     };
-    for fault in serial.lines().filter_map(guest_failure) {
-        boot.found.require(fault.starts_with(AUDIT_FAILED), || {
-            format!("the guest reports a failure: {fault}")
-        });
-    }
     if !boot.whole {
         boot.found
             .missing(format!("{SYSTEM_IDLE:?} after {SYSTEM_SETTLED:?}"));
     }
+    check_settled(&mut boot);
+    boot.exact_lines(LAUNCH_LINE, 1);
+    boot.exact_lines(EPOCH_LINE, 0);
+    for line in boot.exact_lines(READY_LINE, 1) {
+        boot.found
+            .require(field(line, "block-write-requests=") == Some(0), || {
+                format!("the service wrote to a disk it refused: {line}")
+            });
+    }
+    boot.check_reason();
+    check_unchanged(hashes, &mut boot.found);
+    boot.found.finish(Some(()))
+}
+
+/// The default image settled without the audit service, which cannot open its store on any SlateFS
+/// disk. Nothing else failed, and the storage service still runs.
+fn check_settled(boot: &mut Boot<'_>) {
+    for fault in boot.serial.lines().filter_map(guest_failure) {
+        boot.found.require(fault.starts_with(AUDIT_FAILED), || {
+            format!("the guest reports a failure: {fault}")
+        });
+    }
     for (line, wanted) in [
         ("[EXC ] ", 0),
-        (LAUNCH_LINE, 1),
         (AUDIT_LAUNCH, AUDIT_LAUNCHES),
         (AUDIT_FAILED, AUDIT_LAUNCHES),
         (AUDIT_GIVEN_UP, 1),
-        (EPOCH_LINE, 0),
         (REFUSING_LINE, 0),
         // It still runs.
         (ENDED, 0),
@@ -1655,21 +1678,12 @@ fn judge_system(serial: &str, hashes: &[[u8; 32]; 2]) -> Result<(), GateFailure>
     ] {
         boot.exact_lines(line, wanted);
     }
-    for line in boot.exact_lines(READY_LINE, 1) {
-        boot.found
-            .require(field(line, "block-write-requests=") == Some(0), || {
-                format!("the service wrote to a disk it refused: {line}")
-            });
-    }
     for line in boot.exact_lines(SYSTEM_SETTLED, 1) {
         boot.found
             .require(line.ends_with(SYSTEM_SETTLED_FIELDS), || {
                 format!("not {SYSTEM_SETTLED_FIELDS:?}: {line}")
             });
     }
-    boot.check_reason();
-    check_unchanged(hashes, &mut boot.found);
-    boot.found.finish(Some(()))
 }
 
 #[cfg(test)]
