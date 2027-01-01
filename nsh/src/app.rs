@@ -348,12 +348,49 @@ fn read_record<S: Syscalls>(
     Ok(record.filter(|record| app_of_record_file(file.name()) == Some(record.name())))
 }
 
+/// The apps folder's program mark, as far as it could be read.
+enum Mark {
+    Absent,
+    Present(ProgramMark),
+    /// Read, but not a mark (or a folder, or the wrong length).
+    Damaged,
+    /// Storage failed the read: the mark may be good.
+    Unreadable(Error),
+}
+
+impl Mark {
+    /// The mark to take a number past, `None` when it is missing or damaged. An unreadable
+    /// one is an error: without it a removed app's number could be given again.
+    fn for_install(self) -> Result<Option<ProgramMark>, String> {
+        match self {
+            Self::Present(mark) => Ok(Some(mark)),
+            Self::Absent | Self::Damaged => Ok(None),
+            Self::Unreadable(error) => Err(format!(
+                "cannot read programs.next, which says what program numbers were given: {}",
+                describe(error)
+            )),
+        }
+    }
+}
+
+/// The program mark in `file` of the apps folder.
+fn mark_in<S: Syscalls>(sys: &mut S, apps: Folder, file: &FolderRecord) -> Mark {
+    if file.is_folder() || file.len != PROGRAM_MARK_BYTES as u64 {
+        return Mark::Damaged;
+    }
+    let mut bytes = [0u8; PROGRAM_MARK_BYTES];
+    match apps.file(file).read_at(sys, 0, &mut bytes) {
+        Ok(read) => ProgramMark::decode(&bytes[..read]).map_or(Mark::Damaged, Mark::Present),
+        Err(error) => Mark::Unreadable(error),
+    }
+}
+
 /// The apps folder's record files with their records (`None`: empty, being written, or
 /// damaged), its package files, and its program mark.
 struct Contents {
     records: Vec<(FolderRecord, Option<InstallRecord>)>,
     packages: Vec<FolderRecord>,
-    mark: Option<ProgramMark>,
+    mark: Mark,
 }
 
 impl Contents {
@@ -375,7 +412,7 @@ fn contents<S: Syscalls>(sys: &mut S, apps: Folder) -> Result<Contents, String> 
     let mut out = Contents {
         records: Vec::new(),
         packages: Vec::new(),
-        mark: None,
+        mark: Mark::Absent,
     };
     for child in children(sys, apps)? {
         if app_of_record_file(child.name()).is_some() {
@@ -384,9 +421,7 @@ fn contents<S: Syscalls>(sys: &mut S, apps: Folder) -> Result<Contents, String> 
         } else if app_of_package_file(child.name()).is_some() {
             out.packages.push(child);
         } else if child.name() == PROGRAM_MARK_FILE {
-            out.mark = read_all(sys, apps, &child, PROGRAM_MARK_BYTES as u64)
-                .ok()
-                .and_then(|bytes| ProgramMark::decode(&bytes));
+            out.mark = mark_in(sys, apps, &child);
         }
     }
     Ok(out)
@@ -422,7 +457,8 @@ fn text(name: &AppFileName) -> &str {
     core::str::from_utf8(name.as_bytes()).unwrap_or_default()
 }
 
-/// The program mark's file, and the mark it holds when it decodes.
+/// The program mark's file, and the mark it holds when it decodes; an error when it cannot
+/// be read.
 fn read_mark<S: Syscalls>(
     sys: &mut S,
     apps: Folder,
@@ -431,9 +467,7 @@ fn read_mark<S: Syscalls>(
     match find(apps, sys, name)? {
         Some(file) if file.is_folder() => Err(format!("{name} is a folder")),
         Some(file) => {
-            let mark = read_all(sys, apps, &file, PROGRAM_MARK_BYTES as u64)
-                .ok()
-                .and_then(|bytes| ProgramMark::decode(&bytes));
+            let mark = mark_in(sys, apps, &file).for_install()?;
             Ok((Some(file), mark))
         }
         None => Ok((None, None)),
@@ -656,6 +690,11 @@ fn install<S: Syscalls>(
     }
     let record_name = record_file_name(name.as_bytes()).ok_or("bad app name")?;
     let package_name = package_file_name(name.as_bytes()).ok_or("bad app name")?;
+    // The number is taken after the claim; an unreadable mark is refused before it too.
+    current
+        .mark
+        .for_install()
+        .map_err(|message| format!("{message}; nothing was installed"))?;
 
     // 1. Claim the name: of two installs of one name, only one creates the record file.
     let claim = match apps.create_file(sys, record_name.as_bytes()) {
@@ -678,16 +717,16 @@ fn install<S: Syscalls>(
     // more right before it is written: it only ever moves forwards.
     const EXHAUSTED: &str =
         "every program number has been given on this store; no app can be installed";
-    let now = match contents(sys, apps) {
+    let now = contents(sys, apps).and_then(|now| Ok((now.records, now.mark.for_install()?)));
+    let (records, mark) = match now {
         Ok(now) => now,
         Err(message) => return fail(sys, message, &[&record_name]),
     };
-    let used: Vec<u16> = now
-        .records
+    let used: Vec<u16> = records
         .iter()
         .filter_map(|(_, record)| record.map(|record| record.program))
         .collect();
-    let Some(mut program) = next_program(now.mark, &used) else {
+    let Some(mut program) = next_program(mark, &used) else {
         return fail(sys, EXHAUSTED.to_string(), &[&record_name]);
     };
     let mark_file = match read_mark(sys, apps) {
@@ -761,6 +800,7 @@ fn install<S: Syscalls>(
     // Another shell may have installed an app with the same number, or a name equal to this
     // one but for case, between the listing and the claim. Each install checks after its own
     // record is written, so of two such installs at least one sees the other and backs out.
+    // The mark is not needed any more, so an unreadable one changes nothing here.
     let after = contents(sys, apps)?;
     let clash = after.records.iter().any(|(file, other)| {
         let other_name = app_of_record_file(file.name()).unwrap_or_default();
