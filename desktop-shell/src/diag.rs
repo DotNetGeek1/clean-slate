@@ -108,8 +108,8 @@ pub fn installed_unavailable_line(reason: &str) -> ConsoleLine {
 }
 
 /// #448: `[SHELL] run <name> pid=<pid>`, the installed app started, or
-/// `[SHELL] run <name> refused=<status>`, the kernel refused it (and audited every refusal
-/// but an unknown name, `not-found`).
+/// `[SHELL] run <name> refused=<status>`, the kernel did not start it (and audited every
+/// refusal; an unknown name, `not-found`, and a storage error, `io-failed`, are not audited).
 pub fn run_line(name: &AppName, result: Result<u64, HostError>) -> ConsoleLine {
     match result {
         Ok(pid) => ConsoleLine::format(format_args!("[SHELL] run {} pid={pid}", name.as_str())),

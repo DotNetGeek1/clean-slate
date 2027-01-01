@@ -780,7 +780,8 @@ impl ServiceLifecycleController {
         })
     }
 
-    #[cfg(feature = "m7-net-caps-self-test")]
+    #[cfg(any(test, feature = "m7-net-caps-self-test"))]
+    #[cfg_attr(not(clean_slate_native_spawn), allow(dead_code))]
     pub(crate) fn test_advance_authoritative_generation(
         &mut self,
         service: ServiceId,

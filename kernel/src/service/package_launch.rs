@@ -36,12 +36,13 @@
 
 use clean_slate_native_abi::apps::{
     app_of_record_file, package_file_name, record_file_name, reserved_app_name, same_app_name,
-    AppFileName, InstallRecord, RecordError, APPROVED_HEAP_PAGES_MAX, APPROVED_STACK_PAGES_MAX,
-    APPS_MAX_INSTALLED, APPS_MAX_OBJECTS, INSTALLABLE_GRANTS, INSTALL_RECORD_BYTES,
+    valid_app_name, AppFileName, InstallRecord, RecordError, APPROVED_HEAP_PAGES_MAX,
+    APPROVED_STACK_PAGES_MAX, APPS_MAX_INSTALLED, APPS_MAX_OBJECTS, INSTALLABLE_GRANTS,
+    INSTALL_RECORD_BYTES,
 };
 use clean_slate_native_abi::object::{
     FolderEntryKind, FolderRecord, FOLDER_LIST_RECORDS, FOLDER_RECORD_BYTES,
-    OBJECT_MAX_PAYLOAD_BYTES,
+    OBJECT_MAX_PAYLOAD_BYTES, OBJECT_STATUS_NOT_FOUND,
 };
 use clean_slate_native_abi::spawn::{
     package_refusal, SpawnGrants, PROGRAM_LAUNCH_PAGE_ADDRESS, PROGRAM_NAME_MAX,
@@ -248,7 +249,8 @@ pub(crate) fn check_install<'a>(
     // name in any case. A record that does not decode installs nothing.
     //
     // What this rests on (review L5): `others` is what the storage service's paged listing
-    // and reads gave the loader, and a record it could not read whole counts as absent. Only
+    // and reads gave the loader. A record that reads short counts as absent; one the service
+    // could not read has already refused the start ([`LoadOutcome::OtherUnreadable`]). Only
     // the installer grant's holder (the native shell) and the storage service can write the
     // apps folder, and both are trusted; a running program's number is held apart by
     // `in_use` below whatever the folder says.
@@ -633,8 +635,14 @@ pub(crate) enum LoadOutcome {
     },
     /// No record of that name: not installed, whatever else the folder holds.
     NotInstalled,
+    /// The storage service answered the record's lookup with this object status, which is not
+    /// "not found": whether the app is installed is not known.
+    StorageFailed(u64),
     /// The record is there but a file cannot be read whole.
     Unreadable(&'static str),
+    /// The `index`th other install record cannot be read, so the name and number checks
+    /// cannot be made. [`other_app_name`] says whose it is.
+    OtherUnreadable { index: usize },
     /// The load passed [`LOAD_TIMEOUT_NS`].
     TimedOut,
     /// The storage service went away during the load.
@@ -658,8 +666,23 @@ pub(crate) enum LoadStep {
 pub(crate) struct LoadBuffers<'a> {
     pub(crate) record: &'a mut [u8; INSTALL_RECORD_BYTES],
     pub(crate) others: &'a mut [[u8; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED],
-    /// At least the package; its length is the largest package the load takes.
+    /// At least the package; its length is the largest package the load takes. The package is
+    /// read last: until then the buffer holds the other records' app names
+    /// ([`other_app_name`]).
     pub(crate) package: &'a mut [u8],
+}
+
+/// The app whose record is the `index`th other one of the load that filled `package`
+/// ([`LoadBuffers::package`]), for the kernel log; `"?"` when there is none. Only for a load
+/// that ended before it read its package.
+pub(crate) fn other_app_name(package: &[u8], index: usize) -> &str {
+    package
+        .chunks_exact(PROGRAM_NAME_MAX)
+        .nth(index)
+        .and_then(|slot| slot.split(|byte| *byte == 0).next())
+        .filter(|name| valid_app_name(name))
+        .and_then(|name| core::str::from_utf8(name).ok())
+        .unwrap_or("?")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -830,16 +853,26 @@ impl Load {
                     let Some(child) = FolderRecord::decode(child) else {
                         return unreadable("apps listing");
                     };
-                    let other_record = child.kind == FolderEntryKind::File
-                        && app_of_record_file(child.name()).is_some()
-                        && own.is_some_and(|own| own.as_bytes() != child.name());
-                    if !other_record {
+                    let other_record = app_of_record_file(child.name()).filter(|_| {
+                        child.kind == FolderEntryKind::File
+                            && own.is_some_and(|own| own.as_bytes() != child.name())
+                    });
+                    let Some(app) = other_record else {
                         continue;
-                    }
+                    };
                     if self.other_count == APPS_MAX_INSTALLED {
                         return unreadable("too many install records");
                     }
                     self.others[self.other_count] = child.id;
+                    // Kept for the log line of a record that cannot be read.
+                    if let Some(slot) = buffers
+                        .package
+                        .chunks_exact_mut(PROGRAM_NAME_MAX)
+                        .nth(self.other_count)
+                    {
+                        slot.fill(0);
+                        slot[..app.len()].copy_from_slice(app);
+                    }
                     self.other_count += 1;
                 }
                 let listed = bytes.len() / FOLDER_RECORD_BYTES;
@@ -884,21 +917,32 @@ impl Load {
         }
     }
 
-    /// The outstanding request completed with a store status; `Some` when the load is over.
-    pub(crate) fn failed(&mut self) -> Option<LoadOutcome> {
+    /// The outstanding request completed with the object status `status`, not OK; `Some` when
+    /// the load is over. Only `OBJECT_STATUS_NOT_FOUND` means that a file is not there.
+    pub(crate) fn failed_with(&mut self, status: u64) -> Option<LoadOutcome> {
         self.request = 0;
+        let not_found = status == OBJECT_STATUS_NOT_FOUND;
         match self.phase {
-            Phase::FindRecord => Some(LoadOutcome::NotInstalled),
-            Phase::FindPackage => Some(LoadOutcome::Unreadable("no package")),
-            // Another record that cannot be read installs nothing: its slot stays zeros.
-            Phase::ReadOther { index } => {
+            Phase::FindRecord if not_found => Some(LoadOutcome::NotInstalled),
+            Phase::FindRecord => Some(LoadOutcome::StorageFailed(status)),
+            Phase::FindPackage if not_found => Some(LoadOutcome::Unreadable("no package")),
+            // Another record removed since the listing installs nothing: its slot stays zeros.
+            Phase::ReadOther { index } if not_found => {
                 self.phase = self.next_other(index + 1);
                 None
             }
-            Phase::ReadRecord { .. } | Phase::List { .. } | Phase::ReadPackage { .. } => {
-                Some(LoadOutcome::Unreadable("read failed"))
-            }
+            Phase::ReadOther { index } => Some(LoadOutcome::OtherUnreadable { index }),
+            Phase::FindPackage
+            | Phase::ReadRecord { .. }
+            | Phase::List { .. }
+            | Phase::ReadPackage { .. } => Some(LoadOutcome::Unreadable("read failed")),
         }
+    }
+
+    /// [`Self::failed_with`] for a file that is not there.
+    #[cfg(test)]
+    pub(crate) fn failed(&mut self) -> Option<LoadOutcome> {
+        self.failed_with(OBJECT_STATUS_NOT_FOUND)
     }
 }
 
@@ -954,6 +998,8 @@ mod kernel {
     use clean_slate_native_abi::apps::{APPS_MAX_BYTES, APPS_MAX_INSTALLED, INSTALL_RECORD_BYTES};
 
     const PACKAGE_MAX: usize = APPS_MAX_BYTES as usize;
+    // Room for every other record's app name ([`super::other_app_name`]).
+    const _: () = assert!(APPS_MAX_INSTALLED * super::PROGRAM_NAME_MAX <= PACKAGE_MAX);
 
     static RECORD: GlobalCell<[u8; INSTALL_RECORD_BYTES]> =
         GlobalCell::new([0; INSTALL_RECORD_BYTES]);
@@ -1392,6 +1438,165 @@ mod tests {
             LoadOutcome::Unreadable("install record size")
         );
         assert!(Load::new(b"no/slash", 1).is_none());
+    }
+
+    /// Drives a load of `hellopkg` against `folder`, whose storage service answers each request
+    /// `fails` gives a status with that status. Returns how it ended, the other records and the
+    /// package buffer, which starts full of an earlier load's bytes.
+    fn drive_failing(
+        folder: &FakeFolder,
+        fails: impl Fn(LoadRequest) -> Option<u64>,
+    ) -> (LoadOutcome, Vec<[u8; INSTALL_RECORD_BYTES]>, Vec<u8>) {
+        let mut load = Load::new(b"hellopkg", LOAD_TIMEOUT_NS).unwrap();
+        let mut record = [0u8; INSTALL_RECORD_BYTES];
+        let mut others = [[0xa5; INSTALL_RECORD_BYTES]; APPS_MAX_INSTALLED];
+        let mut package = vec![b'z'; clean_slate_native_abi::apps::APPS_MAX_BYTES as usize];
+        loop {
+            let LoadStep::Submit(request) = load.step(0, true) else {
+                panic!("nothing is outstanding")
+            };
+            load.submitted(1);
+            let outcome = match fails(request) {
+                Some(status) => load.failed_with(status),
+                None => load.took(
+                    &folder.answer(request).unwrap().unwrap(),
+                    &mut LoadBuffers {
+                        record: &mut record,
+                        others: &mut others,
+                        package: &mut package,
+                    },
+                ),
+            };
+            assert_eq!(load.outstanding(), None);
+            if let Some(outcome) = outcome {
+                return (outcome, others.to_vec(), package);
+            }
+        }
+    }
+
+    fn other_record(name: &str, program: u16) -> [u8; INSTALL_RECORD_BYTES] {
+        InstallRecord::new(name.as_bytes(), program, [0; 3], 0, 0, 1, [0; 32])
+            .unwrap()
+            .encode()
+    }
+
+    /// #550: in every phase, "not found" and a storage error. Only the first means that the
+    /// app is not installed, that its package is missing, or that another app was removed.
+    #[test]
+    fn a_storage_error_is_not_a_missing_file_in_any_phase() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_STORE_ERROR;
+        let (record, package) = good();
+        let folder = FakeFolder::with(&[
+            ("hellopkg.app", &record),
+            ("hellopkg.csapp", &package),
+            ("other.app", &other_record("other", PROGRAM + 1)),
+            ("third.app", &other_record("third", PROGRAM + 2)),
+        ]);
+        let lookup = |name: &[u8], file: fn(&[u8]) -> Option<AppFileName>| {
+            LoadRequest::Lookup(file(name).unwrap())
+        };
+        let read = |object, len| LoadRequest::Read {
+            object,
+            offset: 0,
+            len,
+        };
+        let installed = LoadOutcome::Installed {
+            package_len: package.len(),
+            other_count: 2,
+        };
+        let read_failed = LoadOutcome::Unreadable("read failed");
+        // The request that fails, its outcome when not found, and on a storage error.
+        let cases = [
+            (
+                lookup(b"hellopkg", record_file_name),
+                LoadOutcome::NotInstalled,
+                LoadOutcome::StorageFailed(OBJECT_STATUS_STORE_ERROR),
+            ),
+            (read(100, INSTALL_RECORD_BYTES), read_failed, read_failed),
+            (LoadRequest::List { start: 0 }, read_failed, read_failed),
+            (
+                read(102, INSTALL_RECORD_BYTES),
+                installed,
+                LoadOutcome::OtherUnreadable { index: 0 },
+            ),
+            (
+                read(103, INSTALL_RECORD_BYTES),
+                installed,
+                LoadOutcome::OtherUnreadable { index: 1 },
+            ),
+            (
+                lookup(b"hellopkg", package_file_name),
+                LoadOutcome::Unreadable("no package"),
+                read_failed,
+            ),
+            (read(101, package.len()), read_failed, read_failed),
+        ];
+        for (failing, not_found, store_error) in cases {
+            for (status, expected) in [
+                (OBJECT_STATUS_NOT_FOUND, not_found),
+                (OBJECT_STATUS_STORE_ERROR, store_error),
+            ] {
+                let (outcome, ..) =
+                    drive_failing(&folder, |request| (request == failing).then_some(status));
+                assert_eq!(outcome, expected, "{failing:?} status {status}");
+            }
+        }
+    }
+
+    /// #550: another app's record that cannot be read ends the load, and the log can name the
+    /// app, whatever an earlier load left in the buffer. One removed after the listing counts
+    /// as no record, and the package that is then read replaces the names.
+    #[test]
+    fn another_apps_unreadable_record_is_named_and_a_removed_one_is_skipped() {
+        use clean_slate_native_abi::object::OBJECT_STATUS_STORE_ERROR;
+        let (record, package) = good();
+        // As many others as the folder holds, the longest name last.
+        let mut names: Vec<String> = (1..APPS_MAX_INSTALLED).map(|n| format!("app{n}")).collect();
+        names.push("n".repeat(clean_slate_native_abi::apps::APP_NAME_MAX));
+        let mut folder =
+            FakeFolder::with(&[("hellopkg.app", &record), ("hellopkg.csapp", &package)]);
+        for (index, name) in names.iter().enumerate() {
+            folder.files.push((
+                format!("{name}.app").into_bytes(),
+                200 + index as u64,
+                other_record(name, PROGRAM + 1 + index as u16).to_vec(),
+            ));
+        }
+        let failing = |index: usize, status| {
+            drive_failing(&folder, |request| {
+                matches!(request, LoadRequest::Read { object, .. } if object == 200 + index as u64)
+                    .then_some(status)
+            })
+        };
+        for (index, name) in names.iter().enumerate() {
+            let (outcome, _, buffer) = failing(index, OBJECT_STATUS_STORE_ERROR);
+            assert_eq!(outcome, LoadOutcome::OtherUnreadable { index });
+            assert_eq!(other_app_name(&buffer, index), name);
+
+            let (outcome, others, buffer) = failing(index, OBJECT_STATUS_NOT_FOUND);
+            assert_eq!(
+                outcome,
+                LoadOutcome::Installed {
+                    package_len: package.len(),
+                    other_count: names.len(),
+                }
+            );
+            assert_eq!(others[index], [0; INSTALL_RECORD_BYTES]);
+            assert_eq!(&buffer[..package.len()], &package[..]);
+            assert!(check_install(
+                &record,
+                &buffer[..package.len()],
+                b"hellopkg",
+                &others,
+                free
+            )
+            .is_ok());
+        }
+        // No such slot, or no name in it.
+        assert_eq!(other_app_name(&[b'a'; 40], 1), "?");
+        assert_eq!(other_app_name(&[b'a'; PROGRAM_NAME_MAX], 0), "?");
+        assert_eq!(other_app_name(&[0; PROGRAM_NAME_MAX], 0), "?");
+        assert_eq!(other_app_name(b"a\nb", 0), "?");
     }
 
     /// Review M3: a service that never answers ends the load at its deadline, with the request

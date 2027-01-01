@@ -47,7 +47,7 @@ The kernel refuses the app unless all of these hold:
 
 - the record decodes and names it;
 - its name is not reserved and not a program-table name in any case;
-- no other record matches its name (case-insensitively) or its program number;
+- every other record could be read (one removed since the listing counts as none), and none matches its name (case-insensitively) or its program number, so one unreadable record stops every installed app;
 - the package is the recorded length, passes the package checker, and has the recorded SHA-256;
 - the manifest names it and asks for exactly the recorded requested grants;
 - every requested grant is allowed by the record, installable (`Console`, `ConsoleClient`, `ConsoleSession`, `NetworkClient`, `Spawn`), held by the caller now, and (since #448) named by the caller in its START (`package_grants_missing` in `kernel/src/service/native_spawn.rs`), so a caller bounds what an installed app gets as it does for a program-table program;
@@ -60,7 +60,9 @@ Every refusal is audited once, charged to the caller, with the app's row and pro
 
 - a grant the record does not allow, or one the caller does not hold or did not name, is `grant-not-held`, with the missing grant bits as its count;
 - any other refused check is `invalid-request`, with the check's code (`native_abi::spawn::package_refusal`) as its count;
-- a name with no record is `STATUS_ENOENT` and is not audited.
+- another app's record that cannot be read is `package_refusal::UNREADABLE`, and the kernel's log line names that app;
+- a name with no record is `STATUS_ENOENT` and is not audited;
+- a storage error while the record is looked up, or a storage service that has run since boot but is not running, is `STATUS_EIO`, never "no such program", and is not audited.
 
 An installed app gets exactly its manifest's grants and no directory capability: no home, Documents or apps-folder handle. It is identified in audit records by its row and the program number from its record, and the kernel reports it by its manifest's name. The audit service's console lines give it by the name its install record gave (`prog=greeter`, #594), taken from the privacy ledger's table of installed names (below) under the same rules, and by its number when the ledger has not learned a name, has none (no ledger index), or the name is digits alone.
 
