@@ -557,12 +557,12 @@ impl World {
             SlateAsk::Release if self.is(Wrong::NeverReleased) => STATUS_EAGAIN,
             SlateAsk::Release => 0,
             // One write more than fill the file, so the stream starts again once.
-            SlateAsk::StreamNext => match self.asked(ask) <= SLATE_STREAM_WRITES {
+            SlateAsk::StreamNext => match asked(&self.calls, ask) <= SLATE_STREAM_WRITES {
                 true => SLATE_STREAM_GOES_ON,
                 false => SLATE_STREAM_OVER,
             },
             // The second call is told to wait.
-            SlateAsk::StreamRuns => match self.asked(ask) {
+            SlateAsk::StreamRuns => match asked(&self.calls, ask) {
                 1 => SLATE_TURN_CREATE,
                 2 => STATUS_EAGAIN,
                 3 => SLATE_TURN_OVERWRITE,
@@ -576,12 +576,6 @@ impl World {
                 }
             }
         }
-    }
-
-    /// How often the role has asked this, now included.
-    fn asked(&self, ask: SlateAsk) -> u64 {
-        let same = |call: &&SlateCall| matches!(call, SlateCall::Ask(is, _) if *is == ask);
-        self.calls.iter().filter(same).count() as u64
     }
 }
 
@@ -1194,6 +1188,12 @@ fn the_fixed_ids_include_the_other_datasets() {
 
 // --- Q3, Q7 and Q6 ------------------------------------------------------------------------
 
+/// How often `ask` is among the `calls` of a role.
+fn asked(calls: &[SlateCall], ask: SlateAsk) -> u64 {
+    let same = |call: &&SlateCall| matches!(call, SlateCall::Ask(is, _) if *is == ask);
+    calls.iter().filter(same).count() as u64
+}
+
 /// One fault of the load cases' service or kernel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LoadFault {
@@ -1501,7 +1501,7 @@ fn compute_asks_after_each_unit_and_sends_the_service_nothing() {
     fresh(None);
     assert_eq!(load_verdict(SlateRole::Compute, 7, None), Ok(()));
     world(|world| {
-        assert_eq!(world.asked(SlateAsk::StreamRuns), 4);
+        assert_eq!(asked(&world.calls, SlateAsk::StreamRuns), 4);
         assert_eq!(world.handed, 0);
     });
     for (answer, failed_with) in [(STATUS_EIO, STATUS_EIO), (STATUS_EAGAIN, STATUS_ETIMEDOUT)] {
@@ -1518,7 +1518,7 @@ fn a_holder_leaves_its_temporaries_and_waits_without_buffers() {
     fresh(None);
     assert_eq!(load_verdict(SlateRole::Holder, 7, None), Ok(()));
     world(|world| {
-        assert_eq!(world.asked(SlateAsk::Release), 1);
+        assert_eq!(asked(&world.calls, SlateAsk::Release), 1);
         let left: Vec<_> = world
             .objects
             .values()
