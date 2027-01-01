@@ -692,8 +692,8 @@ mod kernel {
     use crate::process::live_instance_generation;
     use crate::sched::work_set::{self, WorkSetBinding};
     use crate::service::package_launch::{
-        load_buffers, load_deadline, loaded, resume_for, Answer, Load, LoadOutcome, LoadRequest,
-        LoadStep, LoaderQueue, Resume, Turn,
+        load_buffers, load_deadline, loaded, other_app_name, resume_for, Answer, Load, LoadOutcome,
+        LoadRequest, LoadStep, LoaderQueue, Resume, Turn,
     };
     use crate::service::service_lifecycle_controller_mut;
     use crate::sync::global_cell::GlobalCell;
@@ -705,7 +705,8 @@ mod kernel {
         SPAWN_OP_STOP, SPAWN_OP_WAIT,
     };
     use clean_slate_native_abi::status::{
-        STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF, STATUS_EINVAL, STATUS_ENOENT, STATUS_ETIMEDOUT,
+        STATUS_EACCES, STATUS_EAGAIN, STATUS_EBADF, STATUS_EINVAL, STATUS_EIO, STATUS_ENOENT,
+        STATUS_ETIMEDOUT,
     };
     use clean_slate_service_fixtures::native_programs::find_program;
 
@@ -1123,7 +1124,7 @@ mod kernel {
             ));
             return STATUS_EAGAIN;
         }
-        if let Err(status) = package_ready(request.name()) {
+        if let Err(status) = package_ready(request.name(), storage_has_run()) {
             return status;
         }
         // Review L-a: no calibrated clock, no deadline, so no load.
@@ -1202,28 +1203,46 @@ mod kernel {
     }
 
     /// The checks of an installed-app start that depend on the kernel's state, made each time
-    /// it asks for the loader: room in the child table (`STATUS_EAGAIN`), and a name that can
-    /// be installed with a store to read it from (`STATUS_ENOENT`; checked before the clock,
-    /// so a kernel without storage answers an unknown name as before).
-    fn package_ready(name: &[u8]) -> Result<(), u64> {
+    /// it asks for the loader: room in the child table (`STATUS_EAGAIN`), a name that can be
+    /// installed (`STATUS_ENOENT`), and a live storage service to read it from. Without one,
+    /// what is installed is not known: `STATUS_EIO` if storage has run (`storage_ran`), and
+    /// `STATUS_ENOENT` on a kernel that never had it. Checked before the clock, so a kernel
+    /// without storage answers an unknown name as before.
+    fn package_ready(name: &[u8], storage_ran: bool) -> Result<(), u64> {
         if !with_children(|children| children.has_room()) {
             return Err(STATUS_EAGAIN);
         }
-        if clean_slate_native_abi::apps::record_file_name(name).is_none()
-            || !crate::capability::object::object_service_available()
-        {
+        if clean_slate_native_abi::apps::record_file_name(name).is_none() {
             return Err(STATUS_ENOENT);
+        }
+        if !crate::capability::object::object_service_available() {
+            return Err(if storage_ran {
+                STATUS_EIO
+            } else {
+                STATUS_ENOENT
+            });
         }
         Ok(())
     }
 
+    /// Whether the storage service has been launched since this kernel booted: its generation
+    /// is 0 until its first launch succeeds and never goes back. It reads the controller, as
+    /// [`held_by`] does, so only a caller's own syscall may ask.
+    fn storage_has_run() -> bool {
+        crate::service::instance_generation::live_instance_generation_for_service(
+            clean_slate_service_fixtures::STORAGE_SERVICE_ID,
+        )
+        .is_some_and(|generation| generation.0 != 0)
+    }
+
     /// #578 review F4: what a blocking START checks again each time it runs from the top to
     /// ask for the loader, for a queued start's turn: [`refuse_undelegated`] against what
-    /// `owner` holds now, then [`package_ready`].
+    /// `owner` holds now, then [`package_ready`]. Storage has run: the start passed
+    /// [`package_ready`] with the service live before it got its place.
     fn recheck_start(owner: u64, requested: SpawnGrants, name: &[u8]) -> Result<(), u64> {
         let held = held_by(owner).map_or(SpawnGrants::empty(), |(held, _)| held);
         refuse_undelegated(owner, held, requested, name)?;
-        package_ready(name)
+        package_ready(name, true)
     }
 
     /// #578 review F2: a queued start's load began. A blocking START that waits for the loader
@@ -1352,9 +1371,13 @@ mod kernel {
                             }),
                             None => Some(LoadOutcome::Unreadable("oversized read")),
                         },
-                        Err(SyscallQueueError::CompletionStatus(_)) => with_pending(|pending| {
-                            pending.as_mut().and_then(|pending| pending.load.failed())
-                        }),
+                        Err(SyscallQueueError::CompletionStatus(status)) => {
+                            with_pending(|pending| {
+                                pending
+                                    .as_mut()
+                                    .and_then(|pending| pending.load.failed_with(status))
+                            })
+                        }
                         Err(_) => Some(LoadOutcome::QueueFull),
                     }
                 }
@@ -1893,11 +1916,16 @@ mod kernel {
                 )
             }
             LoadOutcome::NotInstalled => STATUS_ENOENT,
-            LoadOutcome::QueueFull | LoadOutcome::ServiceGone => {
+            LoadOutcome::QueueFull | LoadOutcome::ServiceGone | LoadOutcome::StorageFailed(_) => {
                 kernel_log_fmt(format_args!(
                     "[SPWN] package load failed parent={caller} package={name} reason={outcome:?}\n"
                 ));
-                STATUS_EAGAIN
+                // Not audited as a refused package: no record was found to refuse.
+                if matches!(outcome, LoadOutcome::StorageFailed(_)) {
+                    STATUS_EIO
+                } else {
+                    STATUS_EAGAIN
+                }
             }
             LoadOutcome::TimedOut => {
                 kernel_log_fmt(format_args!(
@@ -1915,6 +1943,21 @@ mod kernel {
                 );
                 kernel_log_fmt(format_args!(
                     "[SPWN] package refused parent={caller} package={name} reason=unreadable ({why})\n"
+                ));
+                STATUS_EINVAL
+            }
+            LoadOutcome::OtherUnreadable { index } => {
+                audit_package_refusal(
+                    caller,
+                    ended.app,
+                    0,
+                    PolicyRefusal::InvalidRequest,
+                    package_refusal::UNREADABLE,
+                );
+                // The buffer is read after the loader is freed, as [`loaded`]'s are above.
+                let other = other_app_name(load_buffers().package, index);
+                kernel_log_fmt(format_args!(
+                    "[SPWN] package refused parent={caller} package={name} reason=unreadable (read failed) record-of={other}\n"
                 ));
                 STATUS_EINVAL
             }
@@ -2323,8 +2366,15 @@ mod kernel {
     pub(super) mod tests {
         use super::*;
         use crate::capability::audit::with_audit_log;
+        use crate::capability::object::serve_next_for_tests;
         use crate::diagnostics::log::{capture_test_log, take_test_log};
         use clean_slate_capability::{AuditEvent, ResourceRef, Rights};
+        use clean_slate_native_abi::apps::INSTALL_RECORD_BYTES;
+        use clean_slate_native_abi::directory::FOLDER_ID_BASE;
+        use clean_slate_native_abi::object::{
+            FolderEntryKind, FolderRecord, OBJECT_STATUS_NOT_FOUND, OBJECT_STATUS_OK,
+            OBJECT_STATUS_STORE_ERROR,
+        };
         use clean_slate_native_abi::spawn::SYSCALL_NR_SPAWN;
         use clean_slate_native_abi::status::is_status;
         use clean_slate_service_fixtures::OBJECT_SERVICE_ROLE_ID;
@@ -2899,7 +2949,7 @@ mod kernel {
 
         /// F4: a queued start's turn makes a blocking START's checks again: a caller that lost
         /// its spawn grant while it waited is refused as START would refuse it, audited, and
-        /// gives up its place; one whose storage service went away gets `STATUS_ENOENT`.
+        /// gives up its place; one whose storage service went away gets `STATUS_EIO`.
         #[test]
         fn a_queued_start_is_checked_again_when_its_turn_comes() {
             let (_, b, _) = a_loading_b_waiting();
@@ -2930,9 +2980,145 @@ mod kernel {
             assert!(in_line(12));
             crate::capability::revoke_for_resource(ResourceRef::object(OBJECT_SERVICE_ROLE_ID));
             at(d_deadline);
-            assert_eq!(read_result(12, c), STATUS_ENOENT);
+            assert_eq!(read_result(12, c), STATUS_EIO);
             assert!(!in_line(12));
             assert_eq!(loading(), None);
+        }
+
+        /// The load of `notes` queued by pid 10, whose storage service has answered
+        /// `answers`; log and audit records are kept from here on. Returns its ticket and the
+        /// next audit sequence.
+        fn load_after(answers: &[&[u8]]) -> (u64, u64) {
+            at(T0);
+            storage_on();
+            spawner(10, SHELL_ROW);
+            let ticket = queue(10, NAME);
+            for answer in answers {
+                serve_next_for_tests(OBJECT_STATUS_OK, answer);
+                assert_eq!(read_result(10, ticket), SPAWN_LOAD_PENDING);
+            }
+            capture_test_log();
+            (ticket, with_audit_log(|log| log.next_sequence()))
+        }
+
+        /// The audit records since `first`, time stamps cleared.
+        fn audited_since(first: u64) -> Vec<AuditEvent> {
+            let mut out = [AuditEvent::EMPTY; 4];
+            let (count, _) = with_audit_log(|log| log.read_from(first, &mut out));
+            out[..count]
+                .iter()
+                .map(|record| AuditEvent {
+                    timestamp_ns: 0,
+                    ..*record
+                })
+                .collect()
+        }
+
+        fn file(id: u64, name: &[u8]) -> Vec<u8> {
+            FolderRecord::new(
+                id,
+                1,
+                INSTALL_RECORD_BYTES as u64,
+                FolderEntryKind::File,
+                name,
+            )
+            .encode()
+            .to_vec()
+        }
+
+        /// #550: a storage error while the record is looked up is `STATUS_EIO` with a log line
+        /// and no audit record; only "not found" is `STATUS_ENOENT`, which says nothing.
+        #[test]
+        fn a_failed_record_lookup_is_a_storage_error_and_not_a_missing_program() {
+            let (ticket, first) = load_after(&[]);
+            serve_next_for_tests(OBJECT_STATUS_STORE_ERROR, &[]);
+            assert_eq!(read_result(10, ticket), STATUS_EIO);
+            assert_eq!(
+                take_test_log(),
+                "[SPWN] package load failed parent=10 package=notes reason=StorageFailed(2)\n"
+            );
+            assert_eq!(audited_since(first), []);
+            assert_eq!(loading(), None, "the loader is free");
+
+            let ticket = queue(10, NAME);
+            serve_next_for_tests(OBJECT_STATUS_NOT_FOUND, &[]);
+            assert_eq!(read_result(10, ticket), STATUS_ENOENT);
+            assert_eq!(take_test_log(), "");
+            assert_eq!(audited_since(first), []);
+        }
+
+        /// #550: another app's install record that cannot be read refuses the start, audited
+        /// once as unreadable, and the log line names that app. One that is not found was
+        /// removed since the listing, and the load goes on.
+        #[test]
+        fn another_apps_unreadable_record_refuses_the_start_and_is_named() {
+            let record = [0; INSTALL_RECORD_BYTES];
+            let notes = file(FOLDER_ID_BASE + 1, b"notes.app");
+            let mut listing = notes.clone();
+            listing.extend(file(FOLDER_ID_BASE + 2, b"greeter.app"));
+            let answers: [&[u8]; 3] = [&notes, &record, &listing];
+
+            let (ticket, first) = load_after(&answers);
+            serve_next_for_tests(OBJECT_STATUS_STORE_ERROR, &[]);
+            assert_eq!(read_result(10, ticket), STATUS_EINVAL);
+            assert_eq!(
+                take_test_log(),
+                "[SPWN] package refused parent=10 package=notes reason=unreadable (read failed) record-of=greeter\n"
+            );
+            let records = audited_since(first);
+            assert_eq!(records.len(), 1, "audited once");
+            assert_eq!(
+                (records[0].actor, records[0].handle, records[0].count),
+                (
+                    HolderId(10),
+                    child_app_for(child_app_for(SHELL_ROW, 0x40), 0),
+                    package_refusal::UNREADABLE as u32
+                )
+            );
+            assert_eq!(loading(), None, "the loader is free");
+
+            let ticket = queue(10, NAME);
+            for answer in answers {
+                serve_next_for_tests(OBJECT_STATUS_OK, answer);
+                assert_eq!(read_result(10, ticket), SPAWN_LOAD_PENDING);
+            }
+            serve_next_for_tests(OBJECT_STATUS_NOT_FOUND, &[]);
+            assert_eq!(read_result(10, ticket), SPAWN_LOAD_PENDING);
+            assert_eq!(loading(), Some(10), "on to the package");
+            assert_eq!(audited_since(first).len(), 1);
+            assert_eq!(take_test_log(), "");
+        }
+
+        /// #550: with no storage service live, an app's start is `STATUS_ENOENT` on a kernel
+        /// whose storage never ran (declared or not) and `STATUS_EIO` once it has; a name that
+        /// cannot be installed is `STATUS_ENOENT` either way.
+        #[test]
+        fn a_start_without_storage_says_whether_storage_ever_ran() {
+            use clean_slate_service_fixtures::STORAGE_SERVICE_ID;
+            const NO_APP: &[u8] = b"no/app";
+            fn starts(name: &[u8]) -> [u64; 2] {
+                let ticket = queue(10, name);
+                [
+                    start_call(10, SPAWN_OP_START, name, 0),
+                    read_result(10, ticket),
+                ]
+            }
+            at(T0);
+            spawner(10, SHELL_ROW);
+            assert_eq!(starts(NAME), [STATUS_ENOENT; 2], "no storage service");
+            crate::service::control::set_live_pid_for_tests(STORAGE_SERVICE_ID, None);
+            assert_eq!(starts(NAME), [STATUS_ENOENT; 2], "never launched");
+            assert_eq!(starts(NO_APP), [STATUS_ENOENT; 2]);
+
+            unsafe { service_lifecycle_controller_mut() }
+                .test_advance_authoritative_generation(STORAGE_SERVICE_ID)
+                .expect("declared");
+            assert_eq!(starts(NAME), [STATUS_EIO; 2], "launched, and gone");
+            assert_eq!(starts(NO_APP), [STATUS_ENOENT; 2]);
+
+            storage_on();
+            let ticket = queue(10, NAME);
+            assert_eq!(ticket_state(10, ticket), Some(TicketState::Pending));
         }
 
         fn test_allocator() -> PageAllocator {
