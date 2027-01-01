@@ -46,7 +46,7 @@
 //! 2026-12-08), from the first request on. Reads take no admission slot in the
 //! coordinator and no writer slot: an authorised read binds its session in the reader table
 //! (one of [`MAX_READER_SESSIONS`]) until the session ends or makes a mutation, so readers can
-//! refuse a new reader (`NoSpace`) but never a writer: an admitted
+//! refuse a new reader (`TooManySessions`) but never a writer: an admitted
 //! session reads as itself through `read_as` (its temporaries), any other plainly. A mutation
 //! runs `admit`, then `begin` (with the [`request_tag`]), its targets opened through `read_as`
 //! with the capability's scope (both folders of a rename), `stage`, `commit` and `run`, in one
@@ -62,9 +62,9 @@
 //! its session's record: an earlier instance may have applied it and exited before completing it.
 //! If the session's latest record has its sequence and its tag, the recorded outcome is the
 //! answer, whole, with nothing run, bound or written. This is the one exception to the `NotFound`,
-//! `Stale` and `NoSpace` of those three (owner decision 2026-12-30); every other request gets the
-//! plain refusal, which says nothing of the record. If the record cannot be read the answer is
-//! that error, never the refusal.
+//! `Stale` and `TooManySessions` of those three (owner decision 2026-12-30); every other request
+//! gets the plain refusal, which says nothing of the record. If the record cannot be read the
+//! answer is that error, never the refusal.
 //!
 //! **Permissions** (#706). The capability becomes the engine scope it reaches through
 //! [`CapabilityScopes::resolve`], before the session is bound: [`AliasScopes`] reads the alias
@@ -82,9 +82,9 @@
 //! plus one), and its outcome is recorded with the request's tag. The completion's generation
 //! is the one that recorded the outcome, or 0 when the answer is not from a record: a non-zero
 //! generation means the sequence is used, without exception. Generation 0 does not say that the
-//! sequence is free: a `NotFound`, `Stale` or `NoSpace` given before `begin` says only that the
-//! session's latest record is not this request (another request, or a later one, may have used the
-//! sequence), and `Corrupt`, `UnknownOutcome` and an `Invalid` without a latest number say nothing
+//! sequence is free: a `NotFound`, `Stale` or `TooManySessions` given before `begin` says only that
+//! the session's latest record is not this request (another request, or a later one, may have used
+//! the sequence), and `Corrupt`, `UnknownOutcome` and an `Invalid` without a latest number say nothing
 //! of it. The same sequence with the identical request (through the same capability) returns the
 //! recorded outcome (or, if nothing was recorded, runs once); with a different request, or for an
 //! older sequence, it is [`V2Status::SequenceUsed`] with the record's generation, nothing run. v2
@@ -242,8 +242,8 @@ pub const ENDS_PER_STEP: usize = 4;
 /// sessions whose authorised requests so far were reads and `COMMIT`s only. Its own bound, not
 /// counted against the `MAX_SESSIONS` writers: at most 1,024 readers plus 1,024 writers. Kernel
 /// sessions are process instances, and the process registry is far smaller than either. A
-/// full reader table refuses a new reader (`NoSpace`), never a mutation: a session whose first
-/// authorised request is a mutation is bound in the writer table directly.
+/// full reader table refuses a new reader (`TooManySessions`), never a mutation: a session whose
+/// first authorised request is a mutation is bound in the writer table directly.
 pub const MAX_READER_SESSIONS: usize = MAX_SESSIONS;
 /// A committing transaction's working memory, a line of [`memory_budget`] of its own and a
 /// standalone allowance (owner decisions of 2026-12-09, #719: added at 128 KiB, then made
@@ -2233,12 +2233,13 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         // new or a reader, takes a writer slot here, before the coordinator is asked, so a
         // mutation the coordinator or the operation then refuses still holds that slot until
         // the session ends, as a new session's first mutation always has. A reader moves:
-        // with the writer table full it stays a bound reader and the mutation is `NoSpace`
-        // (or its own recorded outcome, which binds nothing either);
+        // with the writer table full it stays a bound reader and the mutation is
+        // `TooManySessions` (or its own recorded outcome, which binds nothing either);
         // otherwise its entry leaves the reader table and enters the writer table in this one
         // step, so the number is never in neither or both. Reads and `COMMIT` bind a session
         // that is in neither table in the reader table, at most `MAX_READER_SESSIONS`: a full
-        // reader table refuses a new reader (`NoSpace`), never a mutation or a bound session.
+        // reader table refuses a new reader (`TooManySessions`), never a mutation or a bound
+        // session.
         // The match on `header.op` below runs a mutation for exactly the ops not listed here.
         let session_number = attested.session;
         let mutation = !matches!(
@@ -2248,7 +2249,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         if mutation {
             if !self.holders.contains_key(&session_number) {
                 if self.holders.len() >= MAX_SESSIONS {
-                    let refusal = Answer::status(V2Status::NoSpace);
+                    let refusal = Answer::status(V2Status::TooManySessions);
                     return self.refuse(request, input, refusal, out);
                 }
                 self.readers.remove(&session_number);
@@ -2258,7 +2259,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             && !self.readers.contains_key(&session_number)
         {
             if self.readers.len() >= MAX_READER_SESSIONS {
-                return Err(Answer::status(V2Status::NoSpace));
+                return Err(Answer::status(V2Status::TooManySessions));
             }
             self.readers.insert(session_number, attested.holder);
         }
@@ -2289,7 +2290,16 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
             }
             _ => {
                 self.stats.mutations = self.stats.mutations.saturating_add(1);
-                let latest = coordinator.admit(session).map_err(Answer::error)?;
+                let latest = match coordinator.admit(session) {
+                    Ok(latest) => latest,
+                    // The coordinator's own bound, which also counts sessions recorded before
+                    // this instance started. Such a session is admitted, so the one refused has
+                    // no record.
+                    Err(ObjectError::NoSpace) if coordinator.admission_full(&session) => {
+                        return Err(Answer::status(V2Status::TooManySessions));
+                    }
+                    Err(error) => return Err(Answer::error(error)),
+                };
                 let tag = request_tag(sent, input, attested.capability);
                 let result = mutate(
                     coordinator,

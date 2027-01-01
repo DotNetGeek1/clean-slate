@@ -769,6 +769,36 @@ mod tests {
         assert!(is_reclaimed(id));
     }
 
+    /// The newest status (#550) reaches the client as the service gave it.
+    #[test]
+    fn a_too_many_sessions_completion_is_delivered() {
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let request_id = bind_and_queue(
+            HolderId(CLIENT),
+            &create_file(5, 4, 0),
+            attestation(64),
+            0,
+            root.encode(),
+        );
+        service_takes();
+        let completion = V2Completion {
+            status: V2Status::TooManySessions,
+            sequence: 5,
+            generation: 0,
+            returned: 0,
+        }
+        .encode();
+        assert_eq!(complete_from(request_id, 0, &completion), 0);
+        assert_eq!(
+            queue_mut().poll(HolderId(CLIENT), request_id, &mut []),
+            Ok(V2_COMPLETION_BYTES as u64)
+        );
+        assert_eq!(read_buffer(id, 0, V2_COMPLETION_BYTES), completion);
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
     /// A completion that does not answer the request, or that passes the slice, is never
     /// written: the request fails (so the client is not left waiting) and the pin is released.
     /// A service's failing status fails the request with nothing written.
@@ -783,8 +813,8 @@ mod tests {
         let mut wrong_version = good.encode();
         wrong_version[0] = 1;
         let mut unknown_status = good.encode();
-        // 12 is `SequenceUsed` since #550 slice 1; 13 is the first status no version defines.
-        unknown_status[2] = 13;
+        // 12 is `SequenceUsed` since #550 slice 1; 14 is the first status no version defines.
+        unknown_status[2] = 14;
         let counted = V2Completion {
             returned: 4,
             ..good

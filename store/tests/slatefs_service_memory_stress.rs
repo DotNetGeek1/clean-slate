@@ -1029,7 +1029,7 @@ fn prove_sessions(rig: &mut Rig, first: u64) {
     assert_eq!(rig.service.writer_bindings(), MAX_SESSIONS);
     assert_eq!(
         rig.create(first + MAX_SESSIONS as u64, "x"),
-        V2Status::NoSpace
+        V2Status::TooManySessions
     );
 }
 
@@ -1052,7 +1052,7 @@ fn bind_readers(rig: &mut Rig, sessions: impl Iterator<Item = u64>, refused: u64
     assert_eq!(rig.service.reader_bindings(), MAX_READER_SESSIONS);
     assert_eq!(
         rig.serve(refused, V2Header::new(V2Op::Commit), &[]).0,
-        V2Status::NoSpace
+        V2Status::TooManySessions
     );
     assert_eq!(rig.service.reader_bindings(), MAX_READER_SESSIONS);
     assert_eq!(rig.service.writer_bindings(), writers);

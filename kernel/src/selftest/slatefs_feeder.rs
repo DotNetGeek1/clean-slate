@@ -899,13 +899,13 @@ impl Feeder {
         Ok(())
     }
 
-    /// Everything succeeds but the three requests past a table's end.
+    /// Everything succeeds but the three requests past a table's end. The two sessions are not
+    /// told that the disk is full; the session with one temporary too many is.
     fn wanted(&self, session: u64) -> V2Status {
         let last_temporary = TEMPORARY_WRITERS * TEMPORARIES_EACH;
-        let refused = session == REFUSED_WRITER
-            || session == REFUSED_READER
-            || self.stage == Stage::Temporaries && self.step == last_temporary;
-        if refused {
+        if session == REFUSED_WRITER || session == REFUSED_READER {
+            V2Status::TooManySessions
+        } else if self.stage == Stage::Temporaries && self.step == last_temporary {
             V2Status::NoSpace
         } else {
             V2Status::Ok

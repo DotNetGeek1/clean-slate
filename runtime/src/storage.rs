@@ -760,7 +760,9 @@ pub struct V2Target {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct V2Reply<'r> {
     /// What the service answered; every request is [`V2Status::Unsupported`] until the storage
-    /// service runs on SlateFS (#550).
+    /// service runs on SlateFS (#550). The client turns no status into an error. A program that
+    /// turns [`V2Status::TooManySessions`] into a native status must not use `ENOSPC` or `ENOENT`:
+    /// the disk is not full, and nothing is said of the object.
     pub status: V2Status,
     /// The committed or read generation.
     pub generation: u64,
@@ -783,9 +785,9 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 /// takes the next number. A request refused before it was queued ([`Error::WouldBlock`] of a
 /// busy queue among them) uses none: the next write, whatever it is, takes the same number. So
 /// does a first send answered with generation 0, except those below: the service gives a refusal
-/// such as `NotFound`, `Stale` or `NoSpace` only if the session's latest record is not this
-/// request, so a write sent for the first time, and never abandoned, did not run, also when the
-/// kernel queued it again after an earlier instance had it. A first send answered
+/// such as `NotFound`, `Stale`, `NoSpace` or `TooManySessions` only if the session's latest record
+/// is not this request, so a write sent for the first time, and never abandoned, did not run, also
+/// when the kernel queued it again after an earlier instance had it. A first send answered
 /// `SequenceUsed`, or `Invalid` with the latest recorded number, did not run; the counter
 /// continues after the number the answer carries, and the caller sends the write again.
 ///
@@ -809,9 +811,9 @@ const LATEST_SEQUENCE_BYTES: usize = 8;
 ///
 /// `SequenceUsed` with a later number proves nothing: the service keeps only the latest
 /// record, so it cannot say whose the older number was. Every other answer with generation 0
-/// leaves the write unsettled too, whatever its status: `NotFound`, `Stale` and `NoSpace` say that
-/// the session's latest record is not this request, but not whether a later write was recorded
-/// after it, and `Invalid` can be given without looking for the record. So does a re-send refused
+/// leaves the write unsettled too, whatever its status: `NotFound`, `Stale`, `NoSpace` and
+/// `TooManySessions` say that the session's latest record is not this request, but not whether a
+/// later write was recorded after it, and `Invalid` can be given without looking for the record. So does a re-send refused
 /// at submit. A write whose re-send is never answered with proof, or can no longer be made (its
 /// handle is gone), stops every other write of the counter until the program calls
 /// [`Self::abandon_unsettled`]. Nothing gives up by itself.
@@ -2487,6 +2489,40 @@ mod tests {
             );
         }
         assert_eq!(sequences(&sys), [1, 1]);
+    }
+
+    /// #550: a write refused because the service has room for no more sessions did not run, so it
+    /// keeps its number and nothing waits for it. A re-send refused so settles nothing: the answer
+    /// does not say what became of the first sending. The caller gets the status itself, never an
+    /// error such as `ENOSPC`.
+    #[test]
+    fn too_many_sessions_uses_no_number_and_settles_no_resend() {
+        let refused = |h: &V2Header, _: &[u8]| answered(h, V2Status::TooManySessions, 0, &[]);
+        let (mut sys, mut buffer) = v2_kernel(recorded);
+        let writes = WriteCounter::new();
+        write(&mut sys, &mut buffer, &writes, b"first").unwrap();
+        sys.answer = refused;
+        for data in [b"second", b"third!"] {
+            assert_eq!(
+                write(&mut sys, &mut buffer, &writes, data),
+                Ok(V2Status::TooManySessions)
+            );
+            assert!(!writes.is_unsettled());
+        }
+        sys.answer = unknown;
+        write(&mut sys, &mut buffer, &writes, b"second").unwrap();
+        sys.answer = refused;
+        assert_eq!(
+            write(&mut sys, &mut buffer, &writes, b"second"),
+            Ok(V2Status::TooManySessions)
+        );
+        assert!(writes.is_unsettled());
+        assert_eq!(write(&mut sys, &mut buffer, &writes, b"third!"), PENDING);
+        sys.answer = recorded;
+        write(&mut sys, &mut buffer, &writes, b"second").unwrap();
+        assert!(!writes.is_unsettled());
+        write(&mut sys, &mut buffer, &writes, b"third!").unwrap();
+        assert_eq!(sequences(&sys), [1, 2, 2, 2, 2, 2, 3]);
     }
 
     /// #550: a write the kernel or the client refuses to send takes no number.

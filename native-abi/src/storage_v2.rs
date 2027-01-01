@@ -203,10 +203,17 @@ pub enum V2Status {
     /// recorded sequence, u64 little-endian, so the client can resynchronise. An `Invalid`
     /// answer to a mutation whose sequence leaves a gap carries the same 8 bytes (generation 0).
     SequenceUsed = 12,
+    /// The storage service has room for no more sessions, so it refused this one's request (#550;
+    /// adopted by the owner, 2027-01-01). Nothing ran and nothing was recorded for this sending,
+    /// and the generation is 0. The disk is not what is full: that, and a session's own limit on
+    /// temporary files, is [`V2Status::NoSpace`]. The same request may be sent again later; it can
+    /// be served once another session has ended. As with every refusal with generation 0, it does
+    /// not say what became of an earlier sending.
+    TooManySessions = 13,
 }
 
 impl V2Status {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Ok,
         Self::NotFound,
         Self::Stale,
@@ -220,6 +227,7 @@ impl V2Status {
         Self::NotEmpty,
         Self::StaleCursor,
         Self::SequenceUsed,
+        Self::TooManySessions,
     ];
 
     pub const fn from_u16(raw: u16) -> Option<Self> {
@@ -237,6 +245,7 @@ impl V2Status {
             10 => Some(Self::NotEmpty),
             11 => Some(Self::StaleCursor),
             12 => Some(Self::SequenceUsed),
+            13 => Some(Self::TooManySessions),
             _ => None,
         }
     }
@@ -782,7 +791,7 @@ mod tests {
             assert_eq!(status.as_u16(), index as u16);
             assert_eq!(V2Status::from_u16(status.as_u16()), Some(*status));
         }
-        assert_eq!(V2Status::from_u16(13), None);
+        assert_eq!(V2Status::from_u16(14), None);
         assert_eq!(V2Status::Unsupported.as_u16(), 8);
         assert_eq!(V2Status::StaleCursor.as_u16(), 11);
         assert_eq!(V2Status::SequenceUsed.as_u16(), 12);
@@ -1026,7 +1035,7 @@ mod tests {
             assert_eq!(V2Completion::decode(&bad), Err(error), "byte {at}");
         };
         refused(0, 1, V2CompletionError::WrongVersion);
-        refused(2, 13, V2CompletionError::UnknownStatus);
+        refused(2, 14, V2CompletionError::UnknownStatus);
         refused(3, 1, V2CompletionError::UnknownStatus);
         for at in 4..8 {
             refused(at, 1, V2CompletionError::ReservedNonZero);

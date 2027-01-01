@@ -140,7 +140,7 @@ impl Fake {
             (&mut self.writers, GATE_WRITERS + more)
         };
         if !table.contains(&session) && table.len() as u64 == most {
-            return Err(V2Status::NoSpace);
+            return Err(V2Status::TooManySessions);
         }
         table.insert(session);
         if !reads {
@@ -432,7 +432,7 @@ fn a_wrong_answer_ends_the_run() {
     assert_eq!(fault(Wrong::Sequence), Fault::Completion);
     let admitted = Fault::Status {
         got: V2Status::Ok,
-        wanted: V2Status::NoSpace,
+        wanted: V2Status::TooManySessions,
     };
     assert_eq!(fault(Wrong::AdmitsTooMany), admitted);
     assert_eq!(fault(Wrong::Keeps(CHURN + 70)), Fault::Unacknowledged(1));

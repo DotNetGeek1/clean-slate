@@ -106,6 +106,7 @@ const fn refusal(step: Step, status: V2Status) -> u64 {
             Step::Folder | Step::Object | Step::List | Step::ReadAt => OBJECT_STATUS_STORE_ERROR,
         },
         // `StaleCursor`: a place of another revision is not used, so no list is bound to one.
+        // `TooManySessions`: a v1 read binds no session.
         V2Status::Ok
         | V2Status::Stale
         | V2Status::StaleCursor
@@ -113,6 +114,7 @@ const fn refusal(step: Step, status: V2Status) -> u64 {
         | V2Status::Corrupt
         | V2Status::NoSpace
         | V2Status::SequenceUsed
+        | V2Status::TooManySessions
         | V2Status::Conflict
         | V2Status::TooLarge
         | V2Status::Unsupported
