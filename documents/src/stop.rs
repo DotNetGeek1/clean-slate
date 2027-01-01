@@ -15,15 +15,18 @@
 //!   that never pause. So it gets 200 ms to find a place and then 200 ms to finish.
 //! - The rename: [`CLEANUP_MARGIN_NS`], what it needs to finish. No new work starts after this
 //!   moment either, so that a save too slow to finish can still remove its file.
-//! - Removing the files made: [`EXIT_MARGIN_NS`], for a request just sent and the app's last
-//!   lines.
+//! - What follows a failure: [`EXIT_MARGIN_NS`], for a request just sent and the app's last lines.
 //!
-//! The removal is best effort. Each request waited 57 ms (median) for a place. After a write is
-//! given up on, there are 350 ms for two requests, or four for a file from elsewhere: mostly
-//! enough. After a rename is given up on, there are 150 ms for three requests, or five: often not
-//! enough. More time for it would be taken from the rename, and the text matters more than a file
-//! left over. A temporary file left can hold what was written of the text, and the next start keeps
-//! it under a name the person sees.
+//! Once every write is done the temporary file holds the whole text, and it is never removed at a
+//! stop: a save whose rename was given up on, or failed, commits it, and the next start keeps it
+//! under a name the person sees (`store::SAVE_KEPT`). That is one request, sent first, and each
+//! request waited 57 ms (median) for a place: 150 ms are mostly enough. Without a place the text
+//! is durable at the next commit, anyone's. For a file from elsewhere two more requests remove the
+//! empty file made for it, which often do not fit in.
+//!
+//! A save given up on during its writes removes the temporary file, which holds part of the text:
+//! 350 ms for two requests, or four for a file from elsewhere, mostly enough. Both removals are
+//! best effort; the next start keeps a temporary file left here as well.
 
 use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
 use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
@@ -49,7 +52,8 @@ pub(crate) enum Step {
     /// Everything up to the rename.
     Write,
     Rename,
-    /// What follows a failure: finding out how the rename went, and removing the files made.
+    /// What follows a failure: finding out how the rename went, keeping the whole text, and
+    /// removing the files made.
     Cleanup,
 }
 
@@ -78,6 +82,8 @@ struct Stop {
 pub(crate) struct StopCalls<S> {
     pub(crate) sys: S,
     pub(crate) step: Step,
+    /// The app is being stopped, whether or not requests are sent again.
+    pub(crate) stopping: bool,
     stop: Option<Stop>,
 }
 
@@ -86,12 +92,22 @@ impl<S: Syscalls> StopCalls<S> {
         Self {
             sys,
             step: Step::Write,
+            stopping: false,
             stop: None,
         }
     }
 
     /// See [`crate::store::DocStore::stop_by`].
-    pub(crate) fn stop_by(&mut self, deadline_ns: u64, work: WorkSet, idle_bit: u32) -> bool {
+    pub(crate) fn stop_by(
+        &mut self,
+        deadline_ns: Option<u64>,
+        work: WorkSet,
+        idle_bit: u32,
+    ) -> bool {
+        self.stopping = true;
+        let Some(deadline_ns) = deadline_ns else {
+            return false;
+        };
         let in_time = clock::monotonic(&mut self.sys)
             .is_ok_and(|now| now < deadline_ns.saturating_sub(RENAME_MARGIN_NS));
         self.stop = in_time.then_some(Stop {
@@ -106,7 +122,9 @@ impl<S: Syscalls> StopCalls<S> {
 
 impl<S: Syscalls> Syscalls for StopCalls<S> {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
-        let Self { sys, step, stop } = self;
+        let Self {
+            sys, step, stop, ..
+        } = self;
         let Some(stop) = stop
             .as_mut()
             .filter(|_| nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT)

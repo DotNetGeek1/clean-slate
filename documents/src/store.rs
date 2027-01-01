@@ -35,7 +35,9 @@
 //!   exactly the new bytes or exactly as it was, decided by the next commit or a storage
 //!   restart); the temporary file still under its own name means the rename never happened,
 //!   so it is removed and the error returned; anything else is an error, never a save. Two
-//!   commits: the create and the rename.
+//!   commits: the create and the rename. At a stop it is not removed once it holds the whole
+//!   text, which the app is about to lose: it is committed, and the next start shows it to the
+//!   person ([`SAVE_KEPT`], #823).
 //! - In a name table (the app's own state directory), `storage::Directory::replace` writes the
 //!   bytes into a free slot, which no name reaches, and names it in one table write and one
 //!   commit.
@@ -98,6 +100,11 @@ const RECOVERED: [&str; 9] = [
 /// them.
 pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
+/// A rescue save at a stop that could not give the text its name (#823): the whole text is
+/// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
+/// saved is as it was. 0 is no status, so nothing else fails so.
+pub const SAVE_KEPT: Error = Error::Failed(0);
+
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell
 /// can change it too.
 pub trait Store {
@@ -108,6 +115,7 @@ pub trait Store {
     /// Replaces `name`'s bytes with `data` (creating it when missing) and commits. An error
     /// leaves `name` exactly as it was, staged and durable, whatever is committed later (#573);
     /// except [`SAVE_UNCONFIRMED`], after which it is either as it was or exactly `data`.
+    /// [`SAVE_KEPT`], at a stop only: `name` is as it was, and `data` is kept elsewhere.
     fn write(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error>;
     /// Creates an empty `name`; `EEXIST` when there is one.
     fn create(&mut self, name: &[u8]) -> Result<(), Error>;
@@ -193,11 +201,13 @@ impl<S: Syscalls> DocStore<S> {
         }
     }
 
-    /// The app is being stopped and ends at `deadline_ns` (`process::stop_requested`): a request
-    /// the busy storage queue refuses is sent again from now on, asleep on `idle_bit` of `work`
-    /// in between, a bit nothing sets (#823). False when too little time is left for that; a
-    /// refusal is then an error at once, as before a stop.
-    pub fn stop_by(&mut self, deadline_ns: u64, work: WorkSet, idle_bit: u32) -> bool {
+    /// The app is being stopped and ends at `deadline_ns` (`process::stop_requested`; `None` when
+    /// that is not known): a request the busy storage queue refuses is sent again from now on,
+    /// asleep on `idle_bit` of `work` in between, a bit nothing sets (#823). False when too
+    /// little time is left for that, or the time is not known; a refusal is then an error at
+    /// once, as before a stop. Either way, a whole text that cannot be given its name is kept
+    /// ([`SAVE_KEPT`]).
+    pub fn stop_by(&mut self, deadline_ns: Option<u64>, work: WorkSet, idle_bit: u32) -> bool {
         self.sys.stop_by(deadline_ns, work, idle_bit)
     }
 
@@ -320,16 +330,25 @@ impl<S: Syscalls> DocStore<S> {
         self.sys.step = Step::Cleanup;
         // Which way the rename went, by the temporary file's id: under the name saved, the
         // rename was staged and only its commit failed; under its own name, it never happened.
-        match folder.lookup(&mut self.sys, name) {
-            Ok(record) if record.id == temp.id => {
-                folder.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED)
+        // A rename the busy queue refused was never queued: no need to ask.
+        if error != Error::WouldBlock {
+            match folder.lookup(&mut self.sys, name) {
+                Ok(record) if record.id == temp.id => {
+                    return folder.commit(&mut self.sys).map_err(|_| SAVE_UNCONFIRMED);
+                }
+                Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {}
+                Err(_) => return Err(SAVE_UNCONFIRMED),
             }
-            Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {
-                let _ = self.remove_temp(folder, temp.id);
-                Err(error)
-            }
-            Err(_) => Err(SAVE_UNCONFIRMED),
         }
+        if self.sys.stopping {
+            // The app ends, and the temporary file holds the whole text, perhaps its only copy.
+            // When this commit fails the file stays all the same: the next commit, anyone's,
+            // makes the text durable.
+            folder.commit(&mut self.sys).map_err(|_| error)?;
+            return Err(SAVE_KEPT);
+        }
+        let _ = self.remove_temp(folder, temp.id);
+        Err(error)
     }
 
     /// Removes [`SAVE_TEMP`] when it is still the file `id` this save made.

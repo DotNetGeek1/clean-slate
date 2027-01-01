@@ -165,10 +165,8 @@ fn attached(
             Ok(ready) if stop.asked(ready) => {
                 // #823: the store sends a refused request again until shortly before the
                 // deadline, and then lets no further try of the save begin.
-                let keeps_trying = process::stop_requested(&mut Kernel)
-                    .ok()
-                    .flatten()
-                    .is_some_and(|deadline| store.stop_by(deadline, work, IDLE_BIT));
+                let deadline = process::stop_requested(&mut Kernel).ok().flatten();
+                let keeps_trying = store.stop_by(deadline, work, IDLE_BIT);
                 // #665: without that, a busy storage queue gets a few short waits before the
                 // text is given up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at
                 // most).

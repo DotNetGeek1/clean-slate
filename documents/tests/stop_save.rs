@@ -8,6 +8,7 @@ use clean_slate_documents::stop::{CLEANUP_MARGIN_NS, EXIT_MARGIN_NS, RENAME_MARG
 use clean_slate_documents::store::{DocStore, Name, Store, SAVE_TEMP};
 use clean_slate_documents::App;
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
+use clean_slate_native_abi::desktop::CONSOLE_LINE_BYTES;
 use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, FOLDER_ID_BASE};
 use clean_slate_native_abi::object::{
     ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE,
@@ -302,7 +303,7 @@ impl Setup {
     /// What `bin/documents.rs` does at the stop notice; whether the text was saved.
     fn stop(&mut self) -> bool {
         let work = WorkSet::create(self.store.sys_mut()).unwrap();
-        assert!(self.store.stop_by(self.deadline_ns, work, IDLE_BIT));
+        assert!(self.store.stop_by(Some(self.deadline_ns), work, IDLE_BIT));
         let saved = self.app.stop(&mut self.store) == 1;
         assert!(self.sim().now_ns < self.deadline_ns, "over before the end");
         saved
@@ -341,6 +342,29 @@ impl Setup {
             "{rescue:?} {when}: saved whole"
         );
         assert_eq!(self.file(SAVE_TEMP), None, "{rescue:?} {when}");
+    }
+
+    /// Storage and the app start again: the whole text is in the list as `name`, and opens.
+    fn assert_next_start_shows(&mut self, name: &str) {
+        let rescue = self.rescue;
+        assert_eq!(self.file(SAVE_TEMP).as_deref(), Some(self.text.as_bytes()));
+        self.restart();
+        let moved = self.store.recover_leftover().unwrap();
+        assert_eq!(moved, Some(name), "{rescue:?}");
+        assert_eq!(self.file(SAVE_TEMP), None, "{rescue:?}");
+        let mut app = App::new(Limits::DOCUMENT);
+        app.refresh(&mut self.store);
+        let name = Name::new(name.as_bytes());
+        assert!(app.files().iter().any(|file| file.name == name));
+        app.open(name, &mut self.store);
+        assert!(app.editor().text() == self.text, "{rescue:?}");
+    }
+
+    /// The system starts again: what was not committed is gone.
+    fn restart(&mut self) {
+        let mut kernel = std::mem::take(&mut self.store.sys_mut().kernel);
+        kernel.restart_storage();
+        self.store = store_over(Sim { kernel, ..sim() });
     }
 
     /// Every file that was there before the stop is as it was.
@@ -433,13 +457,13 @@ fn a_rescue_refused_at_any_request_goes_on_from_there() {
     }
 }
 
-/// Refused from any request on until the save must give up. When a place comes while there is
-/// still time, what the save made is removed again.
+/// Refused from any request up to the last write on, until the save must give up. When a place
+/// comes while there is still time, what the save made is removed again: part of a text is never
+/// kept as if it were whole.
 #[test]
 fn a_rescue_that_cannot_finish_removes_what_it_made() {
     for rescue in RESCUES {
-        let requests = rescue.requests(MIB);
-        for n in 1..=requests {
+        for n in 1..rescue.requests(MIB) {
             let mut setup = setup(rescue, MIB);
             let until = setup.deadline_ns - CLEANUP_MARGIN_NS + 50 * MS;
             setup.store.sys_mut().busy = Some((n, until));
@@ -458,6 +482,149 @@ fn a_rescue_that_cannot_finish_removes_what_it_made() {
             assert!(lines[0].ends_with("status=would-block\n"), "{lines:?}");
             assert_eq!(lines[1], "[DOC ] stop saved=0\n");
         }
+    }
+}
+
+/// The rename is refused until it is given up on, then a place comes: the whole text is made
+/// durable first, and the next start shows it. The empty file made for the text of a file from
+/// elsewhere goes after that.
+#[test]
+fn a_rescue_that_only_lacks_its_name_is_kept_for_the_next_start() {
+    for (rescue, line) in [
+        (
+            Rescue::Own,
+            "[DOC ] error op=recover kept=recovered-save bytes=1048576\n",
+        ),
+        (
+            Rescue::Other,
+            "[DOC ] error op=recover-other kept=recovered-save bytes=1048576\n",
+        ),
+    ] {
+        let rename = rescue.requests(MIB);
+        for earlier_left_over in [false, true] {
+            let mut setup = setup(rescue, MIB);
+            if earlier_left_over {
+                plant(
+                    &mut setup.store.sys_mut().kernel,
+                    b"recovered-save",
+                    b"earlier\n",
+                );
+            }
+            let until = setup.deadline_ns - CLEANUP_MARGIN_NS + 50 * MS;
+            setup.store.sys_mut().busy = Some((rename, until));
+            assert!(!setup.stop(), "{rescue:?}");
+            let mut after = vec![OBJECT_OP_COMMIT];
+            if rescue == Rescue::Other {
+                after.extend([OBJECT_OP_LOOKUP, OBJECT_OP_REMOVE]);
+            }
+            let ops: Vec<u64> = setup.sim().taken.iter().map(|taken| taken.op).collect();
+            assert_eq!(ops[rename - 1..], after, "{rescue:?}");
+            let lines = setup.app.take_lines();
+            assert_eq!(lines, [line, "[DOC ] stop saved=0\n"]);
+            assert!(line.len() <= CONSOLE_LINE_BYTES);
+            setup.assert_old_files_whole("given up");
+            assert_eq!(setup.file(b"notes.other.unsaved"), None);
+            setup.assert_next_start_shows(if earlier_left_over {
+                "recovered-save-2"
+            } else {
+                "recovered-save"
+            });
+        }
+    }
+}
+
+/// The rename certainly failed, or was refused, and the commit that keeps the text is refused or
+/// its answer is unclear: it is not repeated, and the text is not removed.
+#[test]
+fn a_text_whose_last_commit_fails_is_left_in_place() {
+    for rescue in RESCUES {
+        let rename = rescue.requests(MIB);
+        for unclear in [
+            None,
+            Some(Unclear::CarriedOut),
+            Some(Unclear::NotCarriedOut),
+        ] {
+            for rename_fails in [false, true] {
+                let when = format!("{rescue:?} {unclear:?} rename_fails={rename_fails}");
+                let mut setup = setup(rescue, MIB);
+                let until = setup.deadline_ns - CLEANUP_MARGIN_NS + 50 * MS;
+                let sim = setup.store.sys_mut();
+                // The commit follows a refused rename at once, a failed one after the lookup.
+                let commit = if rename_fails {
+                    sim.unclear.push((rename, Unclear::NotCarriedOut));
+                    rename + 2
+                } else {
+                    sim.busy = Some((rename, until));
+                    rename
+                };
+                match unclear {
+                    Some(unclear) => sim.unclear.push((commit, unclear)),
+                    None => sim.busy = Some((commit, u64::MAX)),
+                }
+                assert!(!setup.stop(), "{when}");
+                let commits = setup
+                    .sim()
+                    .taken
+                    .iter()
+                    .filter(|taken| taken.op == OBJECT_OP_COMMIT)
+                    .count();
+                assert_eq!(commits, usize::from(unclear.is_some()), "{when}");
+                let lines = setup.app.take_lines();
+                assert!(lines[0].contains(" status="), "{when}: {lines:?}");
+                setup.others_commit();
+                setup.assert_old_files_whole(&when);
+                setup.assert_next_start_shows("recovered-save");
+            }
+        }
+    }
+}
+
+/// A stop noticed too late to send requests again keeps the whole text as well, and does not
+/// begin another try that would write it a second time.
+#[test]
+fn a_late_stop_keeps_a_whole_text_too() {
+    for rescue in RESCUES {
+        for known in [false, true] {
+            let mut setup = setup(rescue, MIB);
+            let sim = setup.store.sys_mut();
+            sim.now_ns = setup.deadline_ns - RENAME_MARGIN_NS;
+            sim.busy = Some((rescue.requests(MIB), u64::MAX));
+            sim.last_refusal_ns = 0;
+            let work = WorkSet::create(sim).unwrap();
+            let deadline = known.then_some(setup.deadline_ns);
+            assert!(!setup.store.stop_by(deadline, work, IDLE_BIT));
+            assert_eq!(setup.app.stop(&mut setup.store), 0);
+            assert_eq!(writes(setup.sim()).len(), 8, "{rescue:?}");
+            setup.assert_next_start_shows("recovered-save");
+        }
+    }
+}
+
+/// Outside a stop the text is still in the editor: a save whose rename is refused or fails
+/// removes its temporary file, as before.
+#[test]
+fn outside_a_stop_a_save_without_its_rename_removes_the_temporary_file() {
+    let rename = Rescue::Own.requests(MIB);
+    for refused in [true, false] {
+        let mut setup = setup(Rescue::Own, MIB);
+        let sim = setup.store.sys_mut();
+        if refused {
+            sim.busy = Some((rename, u64::MAX));
+            sim.last_refusal_ns = 0;
+        } else {
+            sim.unclear = vec![(rename, Unclear::NotCarriedOut)];
+        }
+        assert!(!setup.app.save(&mut setup.store));
+        assert!(setup.app.is_dirty());
+        assert_eq!(setup.file(SAVE_TEMP), None);
+        let mut after = vec![OBJECT_OP_LOOKUP, OBJECT_OP_REMOVE];
+        if !refused {
+            after.splice(0..0, [OBJECT_OP_RENAME, OBJECT_OP_LOOKUP]);
+        }
+        let ops: Vec<u64> = setup.sim().taken.iter().map(|taken| taken.op).collect();
+        assert_eq!(ops[rename - 1..][..after.len()], after);
+        setup.others_commit();
+        setup.assert_old_files_whole("outside a stop");
     }
 }
 
@@ -487,11 +654,13 @@ fn a_rescue_never_given_a_place_leaves_the_old_files_whole() {
             // So can the empty file made for the text of a file from elsewhere.
             let made = (rescue == Rescue::Other && n > 1).then(Vec::new);
             assert_eq!(setup.file(b"notes.other.unsaved"), made, "{when}");
-            let kernel = std::mem::take(&mut setup.store.sys_mut().kernel);
-            setup.store = store_over(Sim {
-                kernel,
-                ..self::sim()
-            });
+            if n == requests {
+                assert!(
+                    left.as_deref() == Some(setup.text.as_bytes()),
+                    "{when}: whole"
+                );
+            }
+            setup.restart();
             let found = setup.store.recover_leftover().unwrap();
             assert_eq!(found, left.is_some().then_some("recovered-save"), "{when}");
             assert!(setup.file(b"recovered-save") == left, "{when}");
@@ -514,7 +683,8 @@ fn an_unclear_answer_is_never_repeated() {
     use OBJECT_OP_WRITE_AT as WRITE;
     const SAVE: [u64; 7] = [LOOKUP, LOOKUP, CREATE, TRUNCATE, WRITE, WRITE, RENAME];
     // The unclear request of the save, what follows it, whether the text is saved, and whether
-    // the temporary file is left: only when the save cannot know that it made one.
+    // the temporary file is left: when the save cannot know that it made one, and when it holds
+    // the whole text.
     let steps: [(usize, Unclear, &[u64], bool, bool); 14] = [
         (1, CarriedOut, &[], false, false),
         (1, NotCarriedOut, &[], false, false),
@@ -530,7 +700,7 @@ fn an_unclear_answer_is_never_repeated() {
         (6, CarriedOut, &[LOOKUP, REMOVE], false, false),
         (6, NotCarriedOut, &[LOOKUP, REMOVE], false, false),
         (7, CarriedOut, &[LOOKUP, COMMIT], true, false),
-        (7, NotCarriedOut, &[LOOKUP, LOOKUP, REMOVE], false, false),
+        (7, NotCarriedOut, &[LOOKUP, COMMIT], false, true),
     ];
     for rescue in RESCUES {
         for (n, unclear, then, saved, temporary_left) in steps {
@@ -572,7 +742,7 @@ fn an_unclear_answer_is_never_repeated() {
 }
 
 /// The rename's outcome is unclear and the queue is busy after it: the save finds out which way
-/// it went, or says that it does not know. It removes nothing but its own temporary file.
+/// it went, or says that it does not know. It removes nothing.
 #[test]
 fn an_unclear_rename_beside_busy_programs_is_looked_up_not_repeated() {
     let rename = Rescue::Own.requests(1);
@@ -591,15 +761,9 @@ fn an_unclear_rename_beside_busy_programs_is_looked_up_not_repeated() {
             assert_eq!(setup.stop(), saved && place_comes, "{when}");
             let count = |op| setup.sim().taken.iter().filter(|t| t.op == op).count();
             assert_eq!(count(OBJECT_OP_RENAME), 1, "{when}");
-            let removed = place_comes && !saved;
-            assert_eq!(count(OBJECT_OP_REMOVE), usize::from(removed), "{when}");
-            let committed = place_comes && saved;
-            assert_eq!(count(OBJECT_OP_COMMIT), usize::from(committed), "{when}");
-            assert_eq!(
-                setup.file(SAVE_TEMP).is_some(),
-                !saved && !place_comes,
-                "{when}"
-            );
+            assert_eq!(count(OBJECT_OP_REMOVE), 0, "{when}");
+            assert_eq!(count(OBJECT_OP_COMMIT), usize::from(place_comes), "{when}");
+            assert_eq!(setup.file(SAVE_TEMP).is_some(), !saved, "{when}");
             let now = setup.file(b"notes.unsaved");
             let expected = if saved { b"a".as_slice() } else { EARLIER };
             assert_eq!(now.as_deref(), Some(expected), "{when}");
@@ -665,7 +829,9 @@ fn a_rescue_refused_for_certain_leaves_no_empty_file() {
                 setup.assert_saved(&when);
             } else {
                 assert_eq!(setup.file(b"notes.other.unsaved"), None, "{when}");
-                assert_eq!(setup.file(SAVE_TEMP), None, "{when}");
+                // All but the rename done: the whole text is kept.
+                let whole = n == Rescue::Other.requests(MIB);
+                assert_eq!(setup.file(SAVE_TEMP).is_some(), whole, "{when}");
             }
             setup.assert_old_files_whole(&when);
         }
@@ -723,7 +889,8 @@ fn the_rename_has_time_of_its_own() {
         let mut setup = setup(Rescue::Own, MIB);
         setup.store.sys_mut().busy = Some((n, setup.deadline_ns - margin_ns));
         assert_eq!(setup.stop(), saved, "request {n} margin {margin_ns}");
-        assert_eq!(setup.file(SAVE_TEMP), None);
+        let whole = !saved && n == requests;
+        assert_eq!(setup.file(SAVE_TEMP).is_some(), whole);
     }
 }
 
@@ -771,7 +938,7 @@ fn a_stop_during_an_ordinary_save_rescues_the_text_in_the_time_left() {
     let sim = setup.store.sys_mut();
     sim.now_ns = setup.deadline_ns - RENAME_MARGIN_NS;
     let work = WorkSet::create(sim).unwrap();
-    assert!(!setup.store.stop_by(setup.deadline_ns, work, IDLE_BIT));
+    assert!(!setup.store.stop_by(Some(setup.deadline_ns), work, IDLE_BIT));
     setup.store.sys_mut().busy = Some((1, u64::MAX));
     let refused = setup.store.write(b"one", b"x");
     assert_eq!(refused, Err(Error::WouldBlock));
