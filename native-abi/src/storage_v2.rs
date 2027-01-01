@@ -56,8 +56,13 @@ pub const V2_NAME_MAX: usize = 255;
 pub const V2_LIST_MAX_RESULTS: u64 = 64;
 /// [`V2Header::expected_revision`]: no revision check.
 pub const V2_NO_REVISION_CHECK: u64 = u64::MAX;
-/// Most bytes of a rename payload: two lengths and two names.
+/// Most bytes of a plain rename payload: two lengths and two names.
 pub const V2_RENAME_MAX_BYTES: usize = 4 + 2 * V2_NAME_MAX;
+/// Bytes a replacing rename's payload has after the names: the replaced file's revision, u64
+/// (#551).
+pub const V2_RENAME_REVISION_BYTES: usize = 8;
+/// Most bytes of a replacing rename's payload, the longest a rename takes.
+pub const V2_REPLACING_RENAME_MAX_BYTES: usize = V2_RENAME_MAX_BYTES + V2_RENAME_REVISION_BYTES;
 /// Bytes of a [`V2Attestation`].
 pub const V2_ATTESTATION_BYTES: usize = 48;
 /// Bytes of a v2 frame's payload the kernel fills: the header, then the attestation.
@@ -66,7 +71,7 @@ pub const V2_FRAME_PAYLOAD_BYTES: usize = V2_HEADER_BYTES + V2_ATTESTATION_BYTES
 pub const V2_RECORD_FIXED_BYTES: usize = 43;
 
 const _: () = assert!(V2_FRAME_PAYLOAD_BYTES <= crate::object::OBJECT_MAX_PAYLOAD_BYTES);
-const _: () = assert!(V2_RENAME_MAX_BYTES <= V2_MAX_DATA_BYTES);
+const _: () = assert!(V2_REPLACING_RENAME_MAX_BYTES <= V2_MAX_DATA_BYTES);
 const _: () = assert!(V2_MAX_SLICE_BYTES <= crate::object::OBJECT_MAX_BUFFER_PAYLOAD_BYTES);
 
 /// A v2 opcode.
@@ -90,7 +95,9 @@ pub enum V2Op {
     /// Cuts or zero-extends file `object_id` to `arg` bytes.
     Truncate = 7,
     /// Renames or moves the child named first in the input, in folder `object_id`, to the
-    /// second name in folder `arg` (epoch `destination_epoch`).
+    /// second name in folder `arg` (epoch `destination_epoch`). A replacing rename
+    /// ([`encode_v2_replacing_rename`]) moves it over the file there, if that has the revision
+    /// at the input's end.
     Rename = 8,
     /// Removes the child named by the input from folder `object_id`.
     Remove = 9,
@@ -102,7 +109,8 @@ pub enum V2Op {
     /// Creates an unnamed temporary file for folder `object_id` (a streaming save).
     CreateTemporary = 12,
     /// Links temporary file `object_id` (epoch `epoch`) into folder `arg` under the input's
-    /// name.
+    /// name: a free one, or with an `expected_revision` that of the file with this revision,
+    /// which it replaces.
     Link = 13,
 }
 
@@ -267,7 +275,8 @@ pub struct V2Header {
     /// The object, or the folder of a child op.
     pub object_id: u64,
     pub epoch: u64,
-    /// [`V2_NO_REVISION_CHECK`], or the revision the object (a child op's folder) must have.
+    /// [`V2_NO_REVISION_CHECK`], or the revision the object (a child op's folder; for a link, the
+    /// file it replaces) must have.
     pub expected_revision: u64,
     pub arg: u64,
     /// Input bytes at the slice's start; a read's requested bytes.
@@ -366,8 +375,9 @@ impl V2Header {
 
     /// Checks the fields the op takes: names 1 to [`V2_NAME_MAX`] bytes, a list limit of 1 to
     /// [`V2_LIST_MAX_RESULTS`] and a cursor of at most one name, data of at most
-    /// [`V2_MAX_DATA_BYTES`] whose end fits a `u64` offset, a rename payload of two names, an
-    /// open's rights in 32 bits, zero where the op takes nothing, and a revision or destination
+    /// [`V2_MAX_DATA_BYTES`] whose end fits a `u64` offset, a rename payload of two names with or
+    /// without a revision (which of the two it is, and its exact length, is the decoder's to say),
+    /// an open's rights in 32 bits, zero where the op takes nothing, and a revision or destination
     /// epoch only where the op takes one. The bytes of a name are the service's to check.
     pub fn validate(&self) -> Result<(), V2HeaderError> {
         let len = self.input_len;
@@ -385,7 +395,10 @@ impl V2Header {
                 self.arg.checked_add(len).is_some(),
             ),
             V2Op::Truncate => (len == 0, true),
-            V2Op::Rename => ((6..=V2_RENAME_MAX_BYTES as u64).contains(&len), true),
+            V2Op::Rename => (
+                (6..=V2_REPLACING_RENAME_MAX_BYTES as u64).contains(&len),
+                true,
+            ),
             V2Op::Commit | V2Op::CreateTemporary => (len == 0, self.arg == 0),
             V2Op::OpenFolder => (len == 0, self.arg <= u64::from(u32::MAX)),
             V2Op::Link => (name, true),
@@ -624,7 +637,45 @@ pub fn encode_v2_rename(from: &[u8], to: &[u8], out: &mut [u8]) -> Result<usize,
     Ok(len)
 }
 
-/// The two names of a rename payload, which must be exactly its two lengths and two valid
+/// Writes a replacing rename's payload into `out` (#551): a plain one, then `replaced_revision`
+/// (u64), the revision the file at `to` must have. Returns the bytes written; `Invalid` when `out`
+/// is too small or the revision is [`V2_NO_REVISION_CHECK`], which no file has.
+pub fn encode_v2_replacing_rename(
+    from: &[u8],
+    to: &[u8],
+    replaced_revision: u64,
+    out: &mut [u8],
+) -> Result<usize, V2NameError> {
+    if replaced_revision == V2_NO_REVISION_CHECK {
+        return Err(V2NameError::Invalid);
+    }
+    let names = encode_v2_rename(from, to, out)?;
+    let len = names + V2_RENAME_REVISION_BYTES;
+    out.get_mut(names..len)
+        .ok_or(V2NameError::Invalid)?
+        .copy_from_slice(&replaced_revision.to_le_bytes());
+    Ok(len)
+}
+
+/// The two names of a rename's input and, of a replacing one, the revision the replaced file must
+/// have.
+pub type V2RenameInput<'a> = (&'a [u8], &'a [u8], Option<u64>);
+
+/// Decodes either form of a rename's input. The lengths at its start say where the names end: nothing follows them, or exactly the
+/// 8 bytes of a revision other than [`V2_NO_REVISION_CHECK`]. Any other length is refused.
+pub fn decode_v2_rename_input(input: &[u8]) -> Result<V2RenameInput<'_>, V2NameError> {
+    if let Some((names, revision)) = input.split_last_chunk::<V2_RENAME_REVISION_BYTES>() {
+        let revision = u64::from_le_bytes(*revision);
+        if revision != V2_NO_REVISION_CHECK {
+            if let Ok((from, to)) = decode_v2_rename(names) {
+                return Ok((from, to, Some(revision)));
+            }
+        }
+    }
+    decode_v2_rename(input).map(|(from, to)| (from, to, None))
+}
+
+/// The two names of a plain rename payload, which must be exactly its two lengths and two valid
 /// names.
 pub fn decode_v2_rename(payload: &[u8]) -> Result<(&[u8], &[u8]), V2NameError> {
     if payload.len() < 4 {
@@ -1083,6 +1134,55 @@ mod tests {
             b"\x01\x00\x01\x00a/",
         ] {
             assert!(decode_v2_rename(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// #551: a replacing rename's payload is a plain one and 8 bytes, and nothing between, after
+    /// or instead of them is taken for either form.
+    #[test]
+    fn a_replacing_rename_is_a_plain_one_and_exactly_eight_bytes() {
+        let mut out = [0u8; V2_REPLACING_RENAME_MAX_BYTES + 1];
+        let len = encode_v2_replacing_rename(b"a.txt", b"b.txt", 0x0102, &mut out).unwrap();
+        assert_eq!(
+            &out[..len],
+            b"\x05\x00\x05\x00a.txtb.txt\x02\x01\0\0\0\0\0\0"
+        );
+        let names = (&b"a.txt"[..], &b"b.txt"[..]);
+        for cut in 0..=len + 1 {
+            let wanted = match len.checked_sub(cut) {
+                Some(0) => Ok((names.0, names.1, Some(0x0102))),
+                Some(V2_RENAME_REVISION_BYTES) => Ok((names.0, names.1, None)),
+                _ => Err(V2NameError::Invalid),
+            };
+            assert_eq!(decode_v2_rename_input(&out[..cut]), wanted, "{cut} bytes");
+        }
+        assert!(decode_v2_rename(&out[..len]).is_err());
+        for room in 0..len {
+            assert_eq!(
+                encode_v2_replacing_rename(b"a.txt", b"b.txt", 1, &mut [0; 64][..room]),
+                Err(V2NameError::Invalid)
+            );
+        }
+        // No revision to check is the plain form's to say, and only its.
+        assert_eq!(
+            encode_v2_replacing_rename(b"a", b"b", V2_NO_REVISION_CHECK, &mut out),
+            Err(V2NameError::Invalid)
+        );
+        assert!(decode_v2_rename_input(b"\x01\0\x01\0ab\xFF\xFF\xFF\xFF\xFF\xFF\xFF\xFF").is_err());
+        assert!(decode_v2_rename_input(b"\x01\0\x01\0a/\x01\0\0\0\0\0\0\0").is_err());
+
+        // The longest of each, and the header's bound.
+        let long = [b'x'; V2_NAME_MAX];
+        let len = encode_v2_replacing_rename(&long, &long, 7, &mut out).unwrap();
+        assert_eq!(len, V2_REPLACING_RENAME_MAX_BYTES);
+        assert_eq!(
+            decode_v2_rename_input(&out[..len]),
+            Ok((&long[..], &long[..], Some(7)))
+        );
+        let mut rename = sample(V2Op::Rename);
+        for (len, ok) in [(5, false), (6, true), (522, true), (523, false)] {
+            rename.input_len = len;
+            assert_eq!(rename.validate().is_ok(), ok, "{len}");
         }
     }
 

@@ -17,8 +17,8 @@ use clean_slate_native_abi::directory::{
     DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
 };
 use clean_slate_native_abi::storage_v2::{
-    encode_v2_rename, V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES,
-    V2_MAX_SLICE_BYTES,
+    encode_v2_rename, encode_v2_replacing_rename, V2Completion, V2Header, V2Op, V2Record, V2Status,
+    V2_COMPLETION_BYTES, V2_MAX_SLICE_BYTES,
 };
 use clean_slate_store::slatefs::{
     alias_forward_key, check_outcome_records, check_volume_namespace, commit_objects, format,
@@ -1444,4 +1444,54 @@ fn corruption_met_while_looking_for_the_record_closes_the_volume() {
     refused(&reply, V2Status::Corrupt, "corrupt leaf");
     assert_eq!(service.holder_bindings(), 0);
     assert_closed(&mut service, 0, "corrupt leaf");
+}
+
+/// #551: a disk read that fails while a replacing link or rename looks at what it replaces is
+/// `Corrupt` with nothing recorded: never "changed", "gone" or "not your temporary". The same request
+/// then replaces the file, once the disk reads again.
+#[test]
+fn a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal() {
+    for by_link in [true, false] {
+        let (device, _) = probe_disk();
+        let probe = through(PROBE, 7);
+        let mut service = start(&device, None);
+        let create = on(V2Op::CreateFile, 1, (PROBE, 0));
+        let old = send(&mut service, probe, create, b"m");
+        let revision = old.record().revision;
+        // So many that the entry looked at is on a page a new instance has not read: it looks at the
+        // folder's ID and, for a temporary, where the folder would have the name `temporary`.
+        for number in 1..=200 {
+            let first = if number % 2 == 0 { "b" } else { "n" };
+            let name = format!("{first}{number:0>200}");
+            let create = on(V2Op::CreateFile, number, (PROBE, 0));
+            send(&mut service, through(PROBE, 8), create, name.as_bytes()).handle();
+        }
+        let (source, mut header, input) = if by_link {
+            let temporary = on(V2Op::CreateTemporary, 2, (PROBE, 0));
+            let source = send(&mut service, probe, temporary, &[]).handle();
+            let (header, _) = link(3, source, PROBE);
+            (source, header, b"m".to_vec())
+        } else {
+            let create = on(V2Op::CreateFile, 2, (PROBE, 0));
+            let source = send(&mut service, probe, create, b"a").handle();
+            let (header, _) = rename(3, (PROBE, 0), (PROBE, 0));
+            let mut input = vec![0u8; 64];
+            let len = encode_v2_replacing_rename(b"a", b"m", revision, &mut input).unwrap();
+            input.truncate(len);
+            (source, header, input)
+        };
+        if by_link {
+            header.expected_revision = revision;
+        }
+        let epoch = Some(service.boot_epoch());
+        drop(service);
+        let mut service = start(&device, epoch);
+        device.fail_after.set(Some(0));
+        let reply = send(&mut service, probe, header, &input);
+        assert_eq!(device.fail_after.take(), None, "the look read nothing");
+        refused(&reply, V2Status::Corrupt, &format!("link {by_link}"));
+        let mut service = start(&device, epoch);
+        let replaced = send(&mut service, probe, header, &input);
+        assert_eq!(replaced.handle(), source, "link {by_link}");
+    }
 }
