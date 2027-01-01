@@ -8,12 +8,20 @@
 //! Where nothing was committed since the copy's first write (the hook counts the commits: the
 //! audit service makes some) the old file must be whole. The same `cp` again must work, and the
 //! file it leaves must be there after the system was stopped and booted again.
+//!
+//! The audit service may have lost something too. Its next write is then refused, once, and it
+//! ends and is started again, which can be after the shell is done. So a fault is over, and the
+//! next step begins, only when it was started again in that case, and init says that every row
+//! runs ([`check_rows`]).
 
 use std::time::Duration;
 
-use crate::system_boot::{field, number};
+use clean_slate_native_abi::status::STATUS_EIO;
+
+use crate::system_boot::{field, number, AUDIT_SERVICE};
+use crate::system_desktop::SETTLED_TERMINAL_DESKTOP;
 use crate::system_ledger_lane::{console_lines, said};
-use crate::system_shell::only_kernel_line;
+use crate::system_shell::{kernel_lines, only_kernel_line};
 use crate::system_terminal_lane::Lane;
 use crate::XtaskError;
 
@@ -107,6 +115,64 @@ fn check_crash(segment: &str, shell: u64, fault: Fault, attempt: u32) -> Result<
     Ok(number(armed, "commits")? == 0)
 }
 
+/// Whether every row that ends because of a fault runs again. `transcript` is all output so far,
+/// `segment` that since the fault was asked for. A client that lost changes has a hook line; if it
+/// is the audit service, it must have ended, since it will. Each row that ended must be ready
+/// again, and init must have said so, and then that all rows run.
+fn check_rows(transcript: &str, segment: &str) -> Result<(), String> {
+    let lost = only_kernel_line(segment, "[CAP ] object queue lost staged changes ")?;
+    let clients: Vec<u64> = kernel_lines(segment, "[HOOK] storage loss client=")
+        .map(|line| number(line, "client"))
+        .collect::<Result<_, _>>()?;
+    if clients.len() as u64 != number(lost, "clients")? {
+        return Err(format!("{lost:?}, but hook lines for {clients:?}"));
+    }
+    for client in clients {
+        let launched = format!("[SVC ] launch service={AUDIT_SERVICE} pid={client} ");
+        let reaped = format!("[SVC ] reaped service={AUDIT_SERVICE} pid={client} ");
+        if kernel_lines(transcript, &launched).next().is_some()
+            && kernel_lines(segment, &reaped).next().is_none()
+        {
+            return Err(format!(
+                "the audit service pid={client} lost changes and has not ended for it yet"
+            ));
+        }
+    }
+    let ended: Vec<&str> = kernel_lines(segment, "[SVC ] reaped service=").collect();
+    if ended.is_empty() {
+        return Err("no row has ended yet".to_owned());
+    }
+    for line in ended {
+        let service = number(line, "service")?;
+        // In this order after the line that it ended. Init can say that all rows run before it
+        // knows that one ended, so that alone is not enough.
+        let mut rest = segment.split_once(line).map_or("", |(_, rest)| rest);
+        for next in [
+            format!("[SVC ] ready service={service} "),
+            format!("[INIT] service={service} ready gen="),
+            SETTLED_TERMINAL_DESKTOP.to_owned(),
+        ] {
+            rest = rest
+                .split_once(&next)
+                .map(|(_, rest)| rest)
+                .ok_or_else(|| format!("no {next:?} yet after {line:?}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The line with which the audit service `pid` ends when its write is refused.
+fn audit_refused(pid: u64) -> String {
+    format!("console pid={pid}: [ADT ] FAIL store write status={STATUS_EIO:#x}")
+}
+
+/// The pid of the audit service's last launch.
+fn audit_pid(transcript: &str) -> Result<u64, String> {
+    let launch = format!("[SVC ] launch service={AUDIT_SERVICE} ");
+    let line = kernel_lines(transcript, &launch).last();
+    number(line.ok_or("the audit service has not launched")?, "pid")
+}
+
 /// The serial shell counts `crash-file`.
 fn count(lane: &mut Lane, shell: u64) -> Result<[u64; 3], XtaskError> {
     lane.serial("count", "wc crash-file", &mut |segment| {
@@ -152,6 +218,12 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
             says(segment, shell, "ready=0")
         })?;
         expect(lane, shell, OLD, "before the fault")?;
+        let audit = match audit_pid(&lane.session.transcript()) {
+            Ok(pid) => pid,
+            Err(reason) => return lane.session.fail(reason),
+        };
+        lane.session.expect_failure(Some(audit_refused(audit)));
+        let faulted = lane.session.offset();
         let typed = format!("{}{COPY}; echo copied=$?", fault.byte);
         let whole = lane.session_crash(&typed, shell, fault, attempt)?;
         if whole {
@@ -162,6 +234,13 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
             says(segment, shell, "again=0")
         })?;
         expect(lane, shell, NEW, "after the second copy")?;
+        lane.session.mark_at(faulted);
+        let before = lane.session.transcript();
+        lane.session
+            .wait("every row runs again", STEP_TIMEOUT, &mut |segment| {
+                check_rows(&before, segment)
+            })?;
+        lane.session.expect_failure(None);
         println!("\n[SSD ] cp said so; old file checked={whole}; the second cp is right");
     }
     Ok(())
@@ -217,6 +296,65 @@ mod tests {
         assert!(check_crash(&success, 9, FAULTS[0], 1)
             .unwrap_err()
             .contains("FALSE SUCCESS"));
+    }
+
+    const LAUNCHED: &str = "[SVC ] launch service=21760 pid=10 gen=1\n";
+
+    /// The fault with the audit service marked as well, and what init logs of storage.
+    fn marked() -> String {
+        format!(
+            "[HOOK] storage loss client=9\n\
+             [HOOK] storage loss client=10\n\
+             [CAP ] object queue lost staged changes clients=2\n\
+             [SVC ] reaped service=20736 pid=4 residue=0\n\
+             [SVC ] ready service=20736 pid=14 gen=2\n\
+             [IPC ] console pid=1: [INIT] service=20736 ready gen=2\n\
+             [IPC ] console pid=1: {SETTLED_TERMINAL_DESKTOP}\n\
+             [CON ] pid=9: again=0\n"
+        )
+    }
+
+    /// The audit service ends after the shell is done: until it runs again, nothing goes on. Init
+    /// can say that all rows run just after it ended, as a guest run showed.
+    #[test]
+    fn a_fault_is_over_only_when_the_audit_service_it_ended_runs_again() {
+        let mut segment = marked();
+        let check = |segment: &str| check_rows(LAUNCHED, segment);
+        assert!(check(&segment).unwrap_err().contains("has not ended"));
+        let settled = format!("[IPC ] console pid=1: {SETTLED_TERMINAL_DESKTOP}\n");
+        for (line, over) in [
+            (format!("[IPC ] {}\n", audit_refused(10)).as_str(), false),
+            ("[SVC ] reaped service=21760 pid=10 residue=0\n", false),
+            (&settled, false),
+            (
+                "[IPC ] console pid=1: [SUP ] restart service=21760 attempt=1\n",
+                false,
+            ),
+            ("[SVC ] launch service=21760 pid=15 gen=2\n", false),
+            ("[SVC ] ready service=21760 pid=15 gen=2\n", false),
+            (
+                "[IPC ] console pid=1: [INIT] service=21760 ready gen=2\n",
+                false,
+            ),
+            (&settled, true),
+        ] {
+            segment.push_str(line);
+            assert_eq!(check(&segment).is_ok(), over, "{line}");
+        }
+        assert_eq!(audit_pid(&format!("{LAUNCHED}{segment}")), Ok(15));
+    }
+
+    #[test]
+    fn an_audit_service_that_lost_nothing_need_not_end() {
+        let segment = marked()
+            .replace("[HOOK] storage loss client=10\n", "")
+            .replace("clients=2", "clients=1");
+        assert_eq!(check_rows(LAUNCHED, &segment), Ok(()));
+        // Every client counted must be named, and storage itself must run again.
+        let unnamed = segment.replace("clients=1", "clients=2");
+        assert!(check_rows(LAUNCHED, &unnamed).is_err());
+        let down = segment.replace(SETTLED_TERMINAL_DESKTOP, "[INIT] settling");
+        assert!(check_rows(LAUNCHED, &down).is_err());
     }
 
     #[test]

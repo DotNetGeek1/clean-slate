@@ -154,6 +154,8 @@ impl LostChanges {
                 mark.depends = false;
                 mark.lost = Lost::Untold;
                 clients += 1;
+                #[cfg(feature = "system-test-hooks")]
+                crate::service::system_test_hooks::on_storage_loss(mark.client.0);
             }
         });
         clients
