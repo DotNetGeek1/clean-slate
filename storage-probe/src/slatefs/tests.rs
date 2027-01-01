@@ -11,7 +11,7 @@ use clean_slate_native_abi::object::{
 };
 use clean_slate_native_abi::status::STATUS_ENOENT;
 use clean_slate_native_abi::storage_v2::{
-    decode_v2_rename, V2Completion, V2Header, V2Op, OBJECT_SUBOP_SUBMIT_V2,
+    decode_v2_rename_input, V2Completion, V2Header, V2Op, OBJECT_SUBOP_SUBMIT_V2,
 };
 use clean_slate_native_abi::work_set::{
     SYSCALL_NR_WORK_SET, WORK_SET_OP_CREATE, WORK_SET_OP_NOW, WORK_SET_OP_WAIT,
@@ -39,6 +39,8 @@ enum Wrong {
     ListSkips,
     /// A stale epoch is not refused.
     EpochIgnored,
+    /// A file is replaced whatever its revision.
+    RevisionIgnored,
     /// The capability reaches the other dataset.
     OtherDataset,
     /// An object outside the folder is `Stale` for a wrong epoch, not `NotFound`.
@@ -95,6 +97,8 @@ struct Object {
     /// `None` for a folder.
     bytes: Option<Vec<u8>>,
     dataset: u64,
+    /// The generation that made, wrote or placed it last. (A folder's is not kept up.)
+    revision: u64,
     cut: Vec<u8>,
 }
 
@@ -144,6 +148,7 @@ impl World {
             name: b"not-for-the-probe".to_vec(),
             bytes: bytes.map(<[u8]>::to_vec),
             dataset,
+            revision: 0,
             cut: Vec::new(),
         };
         Self {
@@ -339,6 +344,28 @@ impl World {
         }
     }
 
+    /// Makes room at the name: it must be free, or with `replaced` the file of that revision,
+    /// which is removed.
+    fn clear_name(
+        &mut self,
+        folder: u64,
+        name: &[u8],
+        replaced: Option<u64>,
+    ) -> Result<(), V2Status> {
+        let Some(revision) = replaced else {
+            return self.free_name(folder, name);
+        };
+        let old = self.child(folder, name).ok_or(V2Status::Conflict)?;
+        let object = &self.objects[&old];
+        let other = object.revision != revision && !self.is(Wrong::RevisionIgnored);
+        if other || object.bytes.is_none() {
+            return Err(V2Status::Conflict);
+        }
+        self.objects.remove(&old);
+        self.removed.push(old);
+        Ok(())
+    }
+
     fn record(&self, id: u64) -> Vec<u8> {
         let object = &self.objects[&id];
         let mut out = vec![0; 512];
@@ -347,7 +374,7 @@ impl World {
             id,
             epoch: object.epoch,
             size: object.bytes.as_ref().map_or(0, Vec::len) as u64,
-            revision: self.generation,
+            revision: object.revision,
             kind: match object.bytes {
                 Some(_) => FILE,
                 None => FOLDER,
@@ -371,6 +398,7 @@ impl World {
                 name: name.to_vec(),
                 bytes,
                 dataset: 1,
+                revision: self.generation + 1,
                 cut: Vec::new(),
             },
         );
@@ -418,7 +446,9 @@ impl World {
                     return Err(V2Status::NoSpace);
                 }
                 let flips = self.is(Wrong::StoredByte);
+                let revision = self.generation + 1;
                 let object = self.file(id, epoch)?;
+                object.revision = revision;
                 let bytes = object.bytes.as_mut().unwrap();
                 let end = arg as usize + input.len();
                 bytes.resize(bytes.len().max(end), 0);
@@ -430,7 +460,9 @@ impl World {
             }
             V2Op::Truncate => {
                 let comes_back = self.is(Wrong::CutBytesComeBack);
+                let revision = self.generation + 1;
                 let object = self.file(id, epoch)?;
+                object.revision = revision;
                 let bytes = object.bytes.as_mut().unwrap();
                 let len = arg as usize;
                 if len < bytes.len() {
@@ -447,9 +479,9 @@ impl World {
             V2Op::Rename => {
                 let folder = self.folder(id, epoch)?;
                 let to = self.folder(arg, header.destination_epoch)?;
-                let (from_name, to_name) = decode_v2_rename(input).unwrap();
+                let (from_name, to_name, replaced) = decode_v2_rename_input(input).unwrap();
                 let object = self.child(folder, from_name).ok_or(V2Status::NotFound)?;
-                self.free_name(to, to_name)?;
+                self.clear_name(to, to_name, replaced)?;
                 self.place(object, to, to_name)
             }
             V2Op::Remove => {
@@ -473,7 +505,8 @@ impl World {
             V2Op::Link => {
                 let object = self.named(id, epoch)?;
                 let folder = self.folder(arg, self.objects.get(&arg).map_or(0, |o| o.epoch))?;
-                self.free_name(folder, input)?;
+                let replaced = header.expected_revision;
+                self.clear_name(folder, input, (replaced != ANY).then_some(replaced))?;
                 self.place(object, folder, input)
             }
             V2Op::OpenFolder => return Err(V2Status::Unsupported),
@@ -539,6 +572,7 @@ impl World {
 
     fn place(&mut self, id: u64, folder: u64, name: &[u8]) -> Vec<u8> {
         let object = self.objects.get_mut(&id).unwrap();
+        object.revision = self.generation + 1;
         object.parent = Some(folder);
         object.name = name.to_vec();
         self.record(id)
@@ -872,6 +906,15 @@ fn basic_fails_on_a_wrong_byte_name_or_status() {
     fresh(None);
     assert_eq!(verdict(SlateRole::Basic), Ok(()));
     assert_eq!(verdict(SlateRole::Basic), Err(value(SlateStep::List, 0)));
+}
+
+/// #551: a service that replaces a file whatever its revision.
+#[test]
+fn basic_fails_when_a_file_is_replaced_at_another_revision() {
+    assert_eq!(
+        fails(SlateRole::Basic, Wrong::RevisionIgnored),
+        answered(SlateStep::Replace, V2Status::Ok, V2Status::Conflict)
+    );
 }
 
 /// Q5: a byte that changed between the boots, and a file that is gone.

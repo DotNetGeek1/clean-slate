@@ -89,6 +89,7 @@ impl Answer {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Made {
     target: V2Target,
+    revision: u64,
     generation: u64,
 }
 
@@ -331,21 +332,22 @@ impl<S: Syscalls> Lane<'_, S> {
         (name, kind, size): (&[u8], FolderEntryKind, u64),
         mut send: impl FnMut(&mut S, &mut dyn FnMut(V2Reply<'_>) -> Answer) -> Result<Answer, Error>,
     ) -> Checked<Made> {
-        let mut target = None;
+        let mut made = None;
         let answer = self.done(|sys| {
             send(sys, &mut |reply| {
-                target = V2Record::decode(reply.output)
+                made = V2Record::decode(reply.output)
                     .filter(|(record, len)| {
                         *len == reply.output.len()
                             && (record.name, record.kind, record.size) == (name, kind, size)
                     })
-                    .map(|(record, _)| target_of(&record));
+                    .map(|(record, _)| (target_of(&record), record.revision));
                 Answer::of(reply)
             })
         })?;
-        let target = target.ok_or(self.wrong(answer.len as u64))?;
+        let (target, revision) = made.ok_or(self.wrong(answer.len as u64))?;
         Ok(Made {
             target,
+            revision,
             generation: answer.generation,
         })
     }
@@ -597,6 +599,40 @@ impl<S: Syscalls> Lane<'_, S> {
             return Err(self.wrong(linked.target.epoch));
         }
 
+        // The files that are replaced get other bytes first, so the bytes say which file has the
+        // name, to `reread` after the reboot too.
+        self.enter(SlateStep::Replace);
+        self.write(client, data, linked.target, MOVED, SLATE_LINKED_BYTES)?;
+        let saved = self.temporary(client, folder)?;
+        self.write(client, data, saved, LINKED, SLATE_LINKED_BYTES)?;
+        self.replace(client, saved, None, (folder, wanted))?;
+        self.read(
+            client,
+            saved,
+            LINKED,
+            SLATE_LINKED_BYTES,
+            SLATE_LINKED_BYTES,
+        )?;
+        let wanted = (SLATE_MOVED_FILE, FILE, SLATE_EXTENDED_BYTES);
+        self.write(client, data, moved, LINKED, SLATE_EXTENDED_BYTES)?;
+        let incoming = self.create(client, root, b"incoming", FILE)?.target;
+        self.write(client, data, incoming, MOVED, SLATE_CUT_BYTES)?;
+        self.done(|sys| {
+            client
+                .truncate(sys, incoming, SLATE_EXTENDED_BYTES, ANY)
+                .map(Answer::of)
+        })?;
+        let from = Some((root, b"incoming".as_slice()));
+        self.replace(client, incoming, from, (folder, wanted))?;
+        self.absent(client, root, b"incoming")?;
+        self.read(
+            client,
+            incoming,
+            MOVED,
+            SLATE_CUT_BYTES,
+            SLATE_EXTENDED_BYTES,
+        )?;
+
         self.enter(SlateStep::Refusals);
         self.refusals(client, root, folder, large)?;
 
@@ -627,6 +663,36 @@ impl<S: Syscalls> Lane<'_, S> {
         if renamed.target != object || found.target != object {
             return Err(self.wrong(found.target.epoch));
         }
+        Ok(())
+    }
+
+    /// Puts `source` in the place of the file `wanted` in `folder`, as [`replacing`] does: refused
+    /// at another revision than the file's, done at its own, and then the old file is gone.
+    fn replace(
+        &mut self,
+        client: &mut StorageV2<'_>,
+        source: V2Target,
+        from: Option<(V2Target, &[u8])>,
+        (folder, wanted): (V2Target, (&[u8], FolderEntryKind, u64)),
+    ) -> Checked {
+        let to = (folder, wanted.0);
+        let old = self.lookup(client, folder, wanted)?;
+        self.refusal(V2Status::Conflict, |sys| {
+            replacing(client, sys, source, from, to, old.revision - 1).map(Answer::of)
+        })?;
+        let replaced = self.record(wanted, |sys, take| {
+            replacing(client, sys, source, from, to, old.revision).map(take)
+        })?;
+        let found = self.lookup(client, folder, wanted)?;
+        if replaced.target != source
+            || found.target != source
+            || found.revision != replaced.revision
+        {
+            return Err(self.wrong(found.target.epoch));
+        }
+        self.refusal(V2Status::Stale, |sys| {
+            client.read_at(sys, old.target, 0, 1).map(Answer::of)
+        })?;
         Ok(())
     }
 
@@ -1433,6 +1499,24 @@ fn pid_name<'n>(prefix: &[u8], pid: u64, out: &'n mut [u8; 32]) -> &'n [u8] {
         *digit = if value < 10 { b'0' } else { b'a' - 10 } + value;
     }
     &out[..len]
+}
+
+/// The request that replaces the file with `revision` at `name` in `folder`: a link of the
+/// temporary `source`, or a move of it from where it has a name.
+fn replacing<'c, S: Syscalls>(
+    client: &'c mut StorageV2<'_>,
+    sys: &mut S,
+    source: V2Target,
+    from: Option<(V2Target, &[u8])>,
+    (folder, name): (V2Target, &[u8]),
+    revision: u64,
+) -> Result<V2Reply<'c>, Error> {
+    match from {
+        None => client.link(sys, source, folder.id, name, revision),
+        Some((at, old_name)) => {
+            client.rename_replacing(sys, at, old_name, folder, name, revision, ANY)
+        }
+    }
 }
 
 fn target_of(record: &V2Record<'_>) -> V2Target {

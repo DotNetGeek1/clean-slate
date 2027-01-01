@@ -266,6 +266,8 @@ codes! {
         TooSlow = 37, "failures too slow to judge";
         LimitHeld = 38, "report limit";
         Release = 39, "release";
+        /// A link and a move over a file with a named revision (#551): refused at another one.
+        Replace = 40, "replace";
     }
 }
 
@@ -597,10 +599,10 @@ pub const SLATE_ASK_LIMIT_NS: u64 = 120_000_000_000;
 ///
 /// | Name | Contents |
 /// | --- | --- |
-/// | [`SLATE_LINKED_FILE`] | [`SLATE_LINKED_BYTES`] of [`slate_byte`], written while it was a temporary |
+/// | [`SLATE_LINKED_FILE`] | [`SLATE_LINKED_BYTES`] of [`slate_byte`], written while it was a temporary, which then replaced an older file of other bytes |
 /// | [`SLATE_LARGE_FILE`] | [`SLATE_LARGE_BYTES`] |
 /// | [`slate_long_name`] | [`SLATE_LONG_NAME_BYTES`] |
-/// | [`SLATE_MOVED_FILE`] | [`SLATE_CUT_BYTES`], then zeros to [`SLATE_EXTENDED_BYTES`] |
+/// | [`SLATE_MOVED_FILE`] | [`SLATE_CUT_BYTES`], then zeros to [`SLATE_EXTENDED_BYTES`]; moved over an older file of other bytes |
 pub const SLATE_BASIC_FOLDER: &[u8] = b"basic";
 pub const SLATE_LARGE_FILE: &[u8] = b"large.bin";
 pub const SLATE_LARGE_BYTES: u64 = 1024 * 1024;

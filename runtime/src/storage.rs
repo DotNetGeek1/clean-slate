@@ -43,8 +43,9 @@ use clean_slate_native_abi::object::{
 };
 
 use clean_slate_native_abi::storage_v2::{
-    check_slice, encode_v2_rename, validate_v2_name, V2Completion, V2Header, V2NameError, V2Op,
-    V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_COMPLETION_BYTES, V2_HEADER_BYTES, V2_RENAME_MAX_BYTES,
+    check_slice, encode_v2_rename, encode_v2_replacing_rename, validate_v2_name, V2Completion,
+    V2Header, V2NameError, V2Op, V2Status, OBJECT_SUBOP_SUBMIT_V2, V2_COMPLETION_BYTES,
+    V2_HEADER_BYTES, V2_RENAME_MAX_BYTES, V2_REPLACING_RENAME_MAX_BYTES,
 };
 #[cfg(doc)]
 use clean_slate_native_abi::storage_v2::{
@@ -1201,6 +1202,39 @@ impl<'b> StorageV2<'b> {
         self.call(sys, header, &payload[..len])
     }
 
+    /// Renames the child `name` of `folder` to `new_name` in folder `to`, where it replaces the
+    /// file that has revision `replaced_revision` (#551): a name that is free, or that another
+    /// revision or a folder has, is `Conflict`, and nothing changed. `expected_revision` is
+    /// [`Self::rename`]'s, the revision of `folder`; both must hold. A file moved onto itself stays
+    /// as it was. [`V2_NO_REVISION_CHECK`] is no `replaced_revision`: `EINVAL`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rename_replacing<S: Syscalls>(
+        &mut self,
+        sys: &mut S,
+        folder: V2Target,
+        name: &[u8],
+        to: V2Target,
+        new_name: &[u8],
+        replaced_revision: u64,
+        expected_revision: u64,
+    ) -> Result<V2Reply<'_>, Error> {
+        let mut payload = [0u8; V2_REPLACING_RENAME_MAX_BYTES];
+        let len = encode_v2_replacing_rename(
+            normalise_name(name)?,
+            normalise_name(new_name)?,
+            replaced_revision,
+            &mut payload,
+        )
+        .map_err(v2_name_error)?;
+        let header = V2Header {
+            arg: to.id,
+            destination_epoch: to.epoch,
+            expected_revision,
+            ..child(V2Op::Rename, folder)
+        };
+        self.call(sys, header, &payload[..len])
+    }
+
     /// Flushes pending work through `object`.
     pub fn commit<S: Syscalls>(
         &mut self,
@@ -1233,7 +1267,10 @@ impl<'b> StorageV2<'b> {
         self.call(sys, child(V2Op::CreateTemporary, folder), &[])
     }
 
-    /// Links the temporary file `temporary` into folder `folder` as `name`.
+    /// Links the temporary file `temporary` into folder `folder` as `name`, which must be free; or,
+    /// with an `expected_revision` other than [`V2_NO_REVISION_CHECK`], must be the file with that
+    /// revision, which it replaces (#551; else `Conflict`, and nothing changed). Only a temporary
+    /// of this process can replace a file: for anything else that is `Unsupported`.
     pub fn link<S: Syscalls>(
         &mut self,
         sys: &mut S,
@@ -2202,6 +2239,51 @@ mod tests {
             (link.object_id, link.arg, &name[..]),
             (file.id, FOLDER.id, &b"saved"[..])
         );
+    }
+
+    /// #551: the two calls that replace a file carry the revision where the service reads it, and
+    /// take a write number as every other write.
+    #[test]
+    fn the_replacing_calls_carry_the_replaced_files_revision() {
+        use clean_slate_native_abi::storage_v2::{decode_v2_rename_input, V2_NO_REVISION_CHECK};
+        let (mut sys, mut buffer) = v2_kernel(unsupported);
+        let writes = WriteCounter::new();
+        let mut client =
+            StorageV2::with_write_counter(0x48, &mut buffer, 0, 8192, &writes).unwrap();
+        let other = V2Target {
+            id: (1 << 63) + 6,
+            epoch: 6,
+        };
+        for (number, replaced) in [(1, 0), (2, 12)] {
+            let reply = client
+                .rename_replacing(&mut sys, FOLDER, b"f", other, b"g", replaced, 5)
+                .map(|reply| reply.status);
+            assert_eq!(reply, Ok(V2Status::Unsupported));
+            let (header, payload) = sys.seen.last().unwrap();
+            assert_eq!((header.op, header.expected_revision), (V2Op::Rename, 5));
+            assert_eq!((header.arg, header.destination_epoch), (other.id, 6));
+            assert_eq!(
+                decode_v2_rename_input(payload),
+                Ok((&b"f"[..], &b"g"[..], Some(replaced)))
+            );
+            assert_eq!(header.sequence, number, "the fake records each");
+        }
+        // Names of the greatest length fit.
+        let long = [b'n'; 255];
+        client
+            .rename_replacing(&mut sys, FOLDER, &long, other, &long, 1, 5)
+            .unwrap();
+        assert_eq!(sys.seen.last().unwrap().0.input_len, 522);
+        client.link(&mut sys, other, FOLDER.id, b"g", 12).unwrap();
+        assert_eq!(sys.seen.last().unwrap().0.expected_revision, 12);
+        let sent = sys.seen.len();
+        assert_eq!(
+            client
+                .rename_replacing(&mut sys, FOLDER, b"f", other, b"g", V2_NO_REVISION_CHECK, 5)
+                .map(|reply| reply.status),
+            Err(Error::Failed(STATUS_EINVAL))
+        );
+        assert_eq!(sys.seen.len(), sent, "nothing was submitted");
     }
 
     /// #537: a request the protocol refuses is never submitted, and a completion that does not

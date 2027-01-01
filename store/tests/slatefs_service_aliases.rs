@@ -17,8 +17,8 @@ use clean_slate_native_abi::directory::{
     DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID, STORAGE_PROBE_FOLDER_ID,
 };
 use clean_slate_native_abi::storage_v2::{
-    encode_v2_rename, V2Completion, V2Header, V2Op, V2Record, V2Status, V2_COMPLETION_BYTES,
-    V2_MAX_SLICE_BYTES,
+    encode_v2_rename, encode_v2_replacing_rename, V2Completion, V2Header, V2Op, V2Record, V2Status,
+    V2_COMPLETION_BYTES, V2_MAX_SLICE_BYTES,
 };
 use clean_slate_store::slatefs::{
     alias_forward_key, check_outcome_records, check_volume_namespace, commit_objects, format,
@@ -1444,4 +1444,80 @@ fn corruption_met_while_looking_for_the_record_closes_the_volume() {
     refused(&reply, V2Status::Corrupt, "corrupt leaf");
     assert_eq!(service.holder_bindings(), 0);
     assert_closed(&mut service, 0, "corrupt leaf");
+}
+
+/// #551: a disk read that fails at any point of a replacing link or rename is never answered
+/// "changed", "gone" or "not your temporary", with every page read from the disk again. Where the
+/// failure was before the commit nothing is recorded, and the same request then replaces the file.
+#[test]
+fn a_disk_read_that_fails_while_a_file_is_replaced_is_never_a_refusal() {
+    for by_link in [true, false] {
+        let (device, _) = probe_disk();
+        let probe = through(PROBE, 7);
+        let mut service = start(&device, None);
+        let create = on(V2Op::CreateFile, 1, (PROBE, 0));
+        let old = send(&mut service, probe, create, b"m");
+        let revision = old.record().revision;
+        // So many names and temporaries that what the look needs is on pages of its own.
+        for number in 1..=200 {
+            let first = if number % 2 == 0 { "b" } else { "n" };
+            let name = format!("{first}{number:0>200}");
+            let create = on(V2Op::CreateFile, number, (PROBE, 0));
+            send(&mut service, through(PROBE, 8), create, name.as_bytes()).handle();
+        }
+        for session in (1..=6).chain(9..=14) {
+            for sequence in 1..=16 {
+                let temporary = on(V2Op::CreateTemporary, sequence, (PROBE, 0));
+                send(&mut service, through(PROBE, session), temporary, &[]).handle();
+            }
+        }
+        let (source, header, input) = if by_link {
+            let temporary = on(V2Op::CreateTemporary, 2, (PROBE, 0));
+            let source = send(&mut service, probe, temporary, &[]).handle();
+            let (mut header, _) = link(3, source, PROBE);
+            header.expected_revision = revision;
+            (source, header, b"m".to_vec())
+        } else {
+            let create = on(V2Op::CreateFile, 2, (PROBE, 0));
+            let source = send(&mut service, probe, create, b"a").handle();
+            let (header, _) = rename(3, (PROBE, 0), (PROBE, 0));
+            let mut input = vec![0u8; 64];
+            let len = encode_v2_replacing_rename(b"a", b"m", revision, &mut input).unwrap();
+            input.truncate(len);
+            (source, header, input)
+        };
+        let epoch = Some(service.boot_epoch());
+        drop(service);
+        let image = device.inner.durable_image();
+        let (mut before_commit, mut read) = (0, 0);
+        loop {
+            let device = Dev::new(DISK.device_from_image(&image));
+            let mut service = start(&device, epoch);
+            empty_cache(&mut service, &device);
+            device.fail_after.set(Some(read));
+            let reply = send(&mut service, probe, header, &input);
+            let what = format!("link {by_link}, read {read}: {:?}", reply.status());
+            // No read was left to fail.
+            if device.fail_after.take().is_some() {
+                assert_eq!(reply.handle(), source, "{what}");
+                break;
+            }
+            match reply.status() {
+                V2Status::Corrupt if reply.completion.generation == 0 => {
+                    refused(&reply, V2Status::Corrupt, &what);
+                    before_commit += 1;
+                    drop(service);
+                    let mut service = start(&device, epoch);
+                    let replaced = send(&mut service, probe, header, &input);
+                    assert_eq!(replaced.handle(), source, "{what}");
+                }
+                // The commit's own reads.
+                V2Status::Ok | V2Status::Corrupt | V2Status::UnknownOutcome => {}
+                _ => panic!("{what}"),
+            }
+            read += 1;
+        }
+        eprintln!("link {by_link}: {read} reads, {before_commit} of them before the commit");
+        assert!(before_commit > 2, "{before_commit}");
+    }
 }

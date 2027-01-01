@@ -54,6 +54,11 @@
 //! `NotFound` with the same status, generation and length as absence; the time taken can
 //! differ (an out-of-scope object costs an ancestry walk).
 //!
+//! **Replacing a file** (#551). A link with an expected revision, and a rename with one at its
+//! payload's end, replace the file at the new name only if it has that revision. The look at it
+//! (`check_targets`) comes after the record, so that a re-send of one that succeeded is answered
+//! from it, and in the same step as the mutation, so that nothing changes the file in between.
+//!
 //! **v1 requests** ([`SlateService::serve_v1`], `slatefs_v1`): three reads through the folders with
 //! fixed IDs, which bind no session and change nothing; every other one is a store error.
 //!
@@ -178,10 +183,10 @@ use clean_slate_native_abi::storage_report::{
     STORAGE_FEATURE_ENCRYPTED,
 };
 use clean_slate_native_abi::storage_v2::{
-    decode_v2_rename, validate_v2_cursor, validate_v2_name, V2Attestation, V2Completion, V2Header,
-    V2Op, V2Record, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_ATTESTATION_BYTES,
-    V2_COMPLETION_BYTES, V2_FRAME_PAYLOAD_BYTES, V2_HEADER_BYTES, V2_MAX_SLICE_BYTES,
-    V2_NO_REVISION_CHECK,
+    decode_v2_rename_input, validate_v2_cursor, validate_v2_name, V2Attestation, V2Completion,
+    V2Header, V2Op, V2Record, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2,
+    V2_ATTESTATION_BYTES, V2_COMPLETION_BYTES, V2_FRAME_PAYLOAD_BYTES, V2_HEADER_BYTES,
+    V2_MAX_SLICE_BYTES, V2_NO_REVISION_CHECK,
 };
 use clean_slate_service_fixtures::{
     ObjectServiceRequest, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_SERVICE_REQUEST_BYTES,
@@ -2143,7 +2148,7 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         let name = match header.op {
             V2Op::Commit | V2Op::Lookup | V2Op::List | V2Op::ReadAt => return Err(refusal),
             V2Op::CreateFile | V2Op::CreateFolder | V2Op::Link => input,
-            V2Op::Rename => decode_v2_rename(input).map_or(&[][..], |(_, to)| to),
+            V2Op::Rename => decode_v2_rename_input(input).map_or(&[][..], |(_, to, _)| to),
             V2Op::CreateTemporary => TEMPORARY_NAME,
             V2Op::Remove | V2Op::WriteAt | V2Op::Truncate | V2Op::OpenFolder => &[],
         };
@@ -2178,14 +2183,9 @@ impl<D: BlockDevice, R: CapabilityScopes> SlateService<D, R> {
         if header.validate().is_err() || input.len() as u64 != header.copy_in_len() {
             return Err(Answer::status(V2Status::Invalid));
         }
-        match header.op {
-            // The kernel mints no capability from a v2 completion yet.
-            V2Op::OpenFolder => return Err(Answer::status(V2Status::Unsupported)),
-            // The header cannot carry the replaced incarnation a replacing link names.
-            V2Op::Link if header.expected_revision != V2_NO_REVISION_CHECK => {
-                return Err(Answer::status(V2Status::Unsupported))
-            }
-            _ => {}
+        // The kernel mints no capability from a v2 completion yet.
+        if header.op == V2Op::OpenFolder {
+            return Err(Answer::status(V2Status::Unsupported));
         }
         // The session is the kernel's; an ended one is not presented again while its record
         // waits, and a number bound to another holder (its first authorised request's, bound
@@ -2477,19 +2477,21 @@ fn read<D: BlockDevice>(
     Ok((generation, written))
 }
 
-/// The mutation a request asks for, and the name its record carries.
+/// The mutation a request asks for, the name its record carries, and for a request that replaces a
+/// file (#551) the revision that file must have, which [`check_targets`] sees to.
 fn mutation_of<'a>(
     scope: &Scope,
     header: &V2Header,
     input: &'a [u8],
     revision: Option<u64>,
-) -> Result<(Mutation, &'a [u8]), Answer> {
+) -> Result<(Mutation, &'a [u8], Option<u64>), Answer> {
     let invalid = || Answer::status(V2Status::Invalid);
     let name = || -> Result<&'a [u8], Answer> {
         validate_v2_name(input).map_err(|_| invalid())?;
         Ok(input)
     };
-    Ok(match header.op {
+    let mut replaced = None;
+    let (mutation, name): (_, &[u8]) = match header.op {
         V2Op::CreateFile | V2Op::CreateFolder => {
             let name = name()?;
             let kind = if header.op == V2Op::CreateFile {
@@ -2521,7 +2523,8 @@ fn mutation_of<'a>(
             )
         }
         V2Op::Rename => {
-            let (from, to) = decode_v2_rename(input).map_err(|_| invalid())?;
+            let (from, to, target) = decode_v2_rename_input(input).map_err(|_| invalid())?;
+            replaced = target;
             (
                 Mutation::Rename {
                     from: *scope,
@@ -2530,7 +2533,7 @@ fn mutation_of<'a>(
                     to: *scope,
                     to_parent: header.arg,
                     to_name: to.to_vec(),
-                    replace: false,
+                    replace: replaced.is_some(),
                     expected_revision: revision,
                 },
                 to,
@@ -2572,6 +2575,7 @@ fn mutation_of<'a>(
         ),
         V2Op::Link => {
             let name = name()?;
+            replaced = revision;
             (
                 Mutation::Link {
                     scope: *scope,
@@ -2585,19 +2589,39 @@ fn mutation_of<'a>(
             )
         }
         _ => return Err(invalid()),
-    })
+    };
+    Ok((mutation, name, replaced))
 }
 
 /// Opens every object the mutation names through the capability's scope: the folder (and its
 /// epoch) of a child op, both folders of a rename, the file of a write, truncate or link and a
 /// link's folder. `Denied` comes back as `NotFound`.
+///
+/// Then, for a link or rename that replaces the file with revision `replaced` (#551), binds
+/// `mutation` to the file that has `name` now, if its revision is that one. If it is not, or there
+/// is none, or a folder (which the engine would let move onto itself), the mutation becomes one the
+/// engine refuses with `Conflict`, so that the refusal is recorded as the engine's others are and
+/// answers a re-send. Such a link of anything but the session's own temporary is `Unsupported`. This
+/// holds only because the service runs nothing between this look and the mutation
+/// (`docs/SLATEFS-CORE.md` section 7).
 fn check_targets<D: BlockDevice>(
     coordinator: &mut Coordinator<D, ServiceNames>,
     session: SessionId,
     scope: &Scope,
     header: &V2Header,
+    name: &[u8],
+    replaced: Option<u64>,
+    mutation: &mut Mutation,
 ) -> Result<(), ObjectError> {
-    coordinator.read_as(session, |reader| {
+    /// The ID, epoch and revision of no object.
+    const NONE: u64 = u64::MAX;
+    let found = coordinator.read_as(session, |reader| {
+        if header.op == V2Op::Link
+            && replaced.is_some()
+            && !reader.is_own_temporary(scope.dataset, header.object_id)?
+        {
+            return Err(ObjectError::Unsupported);
+        }
         reader.open(scope, header.object_id, header.epoch)?;
         match header.op {
             V2Op::Rename => {
@@ -2608,8 +2632,30 @@ fn check_targets<D: BlockDevice>(
             }
             _ => {}
         }
-        Ok(())
-    })
+        let Some(revision) = replaced else {
+            return Ok(None);
+        };
+        match reader.lookup(scope, header.arg, name) {
+            Ok(found) if found.kind == ObjectKind::File && found.revision == revision => {
+                Ok(Some((found.id, found.epoch)))
+            }
+            // `InvalidName`: the folder or the name is not one, which the engine refuses itself.
+            Ok(_) | Err(ObjectError::NotFound | ObjectError::InvalidName) => Ok(None),
+            Err(error) => Err(error),
+        }
+    })?;
+    if replaced.is_some() {
+        match mutation {
+            Mutation::Link {
+                expected_replaced, ..
+            } => *expected_replaced = Some(found.unwrap_or((NONE, NONE))),
+            Mutation::Rename {
+                expected_revision, ..
+            } if found.is_none() => *expected_revision = Some(NONE),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2624,7 +2670,7 @@ fn mutate<D: BlockDevice>(
     tag: RequestTag,
     out: &mut [u8],
 ) -> Result<(u64, usize), Answer> {
-    let (mutation, name) = mutation_of(scope, header, input, revision)?;
+    let (mut mutation, name, replaced) = mutation_of(scope, header, input, revision)?;
     let resynchronise = |status, generation| Answer {
         status,
         generation,
@@ -2651,7 +2697,15 @@ fn mutate<D: BlockDevice>(
     };
     // Everything before `commit` either succeeds or abandons the operation, so no operation
     // outlives this request.
-    if let Err(error) = check_targets(coordinator, session, scope, header) {
+    if let Err(error) = check_targets(
+        coordinator,
+        session,
+        scope,
+        header,
+        name,
+        replaced,
+        &mut mutation,
+    ) {
         let _ = coordinator.abandon(operation);
         return Err(Answer::error(error));
     }

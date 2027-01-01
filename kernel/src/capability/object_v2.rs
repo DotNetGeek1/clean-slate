@@ -973,6 +973,38 @@ mod tests {
         assert!(is_reclaimed(id));
     }
 
+    /// #551: a rename's longest input, two names of 255 bytes and the replaced file's revision,
+    /// reaches the service whole, and one byte more is refused before anything is queued.
+    #[test]
+    fn a_replacing_renames_longest_input_passes_and_one_byte_more_is_refused() {
+        use clean_slate_native_abi::storage_v2::{
+            encode_v2_replacing_rename, V2_REPLACING_RENAME_MAX_BYTES,
+        };
+        let mut frames = test_frames(64);
+        let (id, root) = allocate_for_test(CLIENT, PAGE, &mut frames);
+        let home = grant(CLIENT, ResourceRef::object(HOME), ALL);
+        let mut input = [0u8; V2_REPLACING_RENAME_MAX_BYTES];
+        let len = encode_v2_replacing_rename(&[b'a'; 255], &[b'b'; 255], 7, &mut input).unwrap();
+        assert_eq!(len, input.len());
+        write_buffer(id, 0, &input);
+        let rename = |len: usize| V2Header {
+            input_len: len as u64,
+            ..header_for(V2Op::Rename)
+        };
+        assert_eq!(
+            submit_through(home, root.encode(), 1024, &rename(len + 1)),
+            SYSCALL_EINVAL
+        );
+        assert_eq!(occupied(), 0);
+        let request_id = submit_through(home, root.encode(), 1024, &rename(len));
+        assert!(!clean_slate_native_abi::status::is_status(request_id));
+        let (request, taken) = service_takes();
+        assert_eq!((request.request_id, &taken[..]), (request_id, &input[..]));
+        drop_requests();
+        release(id, &mut frames);
+        assert!(is_reclaimed(id));
+    }
+
     /// Each opcode is authorised as the v1 op of the same rights and reach: through a
     /// read-only folder capability the reads pass and every change is refused; a rename's or a
     /// link's destination must be the capability's own folder or a store id; a folder op needs

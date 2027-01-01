@@ -1037,3 +1037,62 @@ fn a_resend_with_too_many_sessions_gets_its_record_or_stays_unsettled() {
         assert_eq!(sys.generation(), before + 1, "it ran once");
     }
 }
+
+/// #551: a save and a move over a file whose answers are lost, through the client. Made again, each
+/// gets its recorded outcome, a success or a refusal, which settles it, also from a restarted
+/// service; and the revision of each answer is the one the next replace names.
+#[test]
+fn a_replace_whose_answer_is_lost_is_settled_by_its_resend() {
+    let (mut sys, home, _) = start();
+    let mut slice = buffer(&mut sys);
+    let writes = WriteCounter::new();
+    let mut client = StorageV2::with_write_counter(HOME, &mut slice, 0, SLICE, &writes).unwrap();
+    let revision = |reply: Result<V2Reply<'_>, Error>| {
+        let reply = reply.unwrap();
+        assert_eq!(reply.status, V2Status::Ok);
+        V2Record::decode(reply.output).unwrap().0.revision
+    };
+    let doc = revision(client.create_file(&mut sys, home, b"doc", ANY));
+    let temporary = made(client.create_temporary(&mut sys, home));
+    assert_eq!(
+        status(client.write_at(&mut sys, temporary, 0, b"saved", ANY)),
+        OK
+    );
+    for (replaced, wanted) in [(doc - 1, V2Status::Conflict), (doc, V2Status::Ok)] {
+        sys.fate = Some(Fate::AnswerLost);
+        assert!(client
+            .link(&mut sys, temporary, home.id, b"doc", replaced)
+            .is_err());
+        assert!(writes.is_unsettled());
+        sys.restart();
+        let before = sys.generation();
+        assert_eq!(
+            status(client.link(&mut sys, temporary, home.id, b"doc", replaced)),
+            Ok(wanted)
+        );
+        assert!(!writes.is_unsettled());
+        assert_eq!(sys.generation(), before, "nothing ran again");
+    }
+    let doc = revision(client.lookup(&mut sys, home, b"doc"));
+
+    let other = made(client.create_file(&mut sys, home, b"other", ANY));
+    for (replaced, wanted) in [(doc - 1, V2Status::Conflict), (doc, V2Status::Ok)] {
+        sys.fate = Some(Fate::AnswerLost);
+        assert!(client
+            .rename_replacing(&mut sys, home, b"other", home, b"doc", replaced, ANY)
+            .is_err());
+        assert!(writes.is_unsettled());
+        let before = sys.generation();
+        assert_eq!(
+            status(client.rename_replacing(&mut sys, home, b"other", home, b"doc", replaced, ANY)),
+            Ok(wanted)
+        );
+        assert!(!writes.is_unsettled());
+        assert_eq!(sys.generation(), before, "nothing ran again");
+    }
+    assert_eq!(made(client.lookup(&mut sys, home, b"doc")), other);
+    assert_eq!(
+        status(client.lookup(&mut sys, home, b"other")),
+        Ok(V2Status::NotFound)
+    );
+}
