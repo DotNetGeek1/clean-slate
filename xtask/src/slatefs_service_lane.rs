@@ -1345,8 +1345,9 @@ fn many_ends(line: &str) -> Option<ManyEnds> {
     })
 }
 
-/// Q7: each end was finished in time, and by commits of its own. That none was acknowledged twice,
-/// and none unknown, is in the line of the boot's session ends.
+/// Q7: each end was finished in time, and not before two commits outside a request. Which commits they
+/// were is not known here. That no end was acknowledged twice, and none unknown, is in the line of the
+/// boot's session ends.
 fn check_many_ends(ends: &ManyEnds, found: &mut Findings) {
     for (what, count) in [
         ("programs passed", ends.programs),

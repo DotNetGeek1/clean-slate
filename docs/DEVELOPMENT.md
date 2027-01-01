@@ -1390,7 +1390,7 @@ Q3, Q7 and Q6 are the **load cases**. They name no roles: the `fw_cfg` file `opt
 - how fast anything is. No time is judged in Q3, only printed, so a system that is slower throughout passes;
 - the timer's tick under load, or clean-up under a queue that is guaranteed never to be empty. Those are the host tests `the_timer_ticks_under_load_too` and `a_flood_of_refused_frames_does_not_hold_clean_up_back` (`store/tests/slatefs_service_loop.rs`).
 
-The lane takes 210 to 232 s once built, of which Q3 with Q7 take 44 to 48 s and Q6 8 to 9 s (six runs, Windows development host, 2027-01-01; not measured on CI yet). With all 32 logical processors kept busy it took 457 s, and Q3 with Q7 87 s. A boot is stopped after 180 s, which is "no verdict".
+The lane takes 210 to 238 s, of which Q3 with Q7 take 44 to 49 s and Q6 8 to 9 s (eight runs, Windows development host, 2027-01-01; not measured on CI yet). With all 32 logical processors kept busy it took 457 s, and Q3 with Q7 87 s. A boot is stopped after 180 s, which is "no verdict".
 
 It is an entry of both suite scripts, so CI runs it in one of the acceptance shards. `test_weight` in `scripts/run-tests.sh` holds its weight, one number. The shard uploads the transcripts, without the disk, as `slatefs-service-<shard>`.
 
