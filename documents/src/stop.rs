@@ -21,8 +21,9 @@
 //! stop: a save whose rename was given up on, or failed, commits it, and the next start keeps it
 //! under a name the person sees (`store::SAVE_KEPT`). That is one request, sent first, and each
 //! request waited 57 ms (median) for a place: 150 ms are mostly enough. Without a place the text
-//! is durable at the next commit, anyone's. For a file from elsewhere two more requests remove the
-//! empty file made for it, which often do not fit in.
+//! is durable at the next commit, anyone's. All this holds unless the storage service restarts
+//! during the save, which drops what was staged (#826). For a file from elsewhere two more
+//! requests remove the empty file made for it, which often do not fit in.
 //!
 //! A save given up on during its writes removes the temporary file, which holds part of the text:
 //! 350 ms for two requests, or four for a file from elsewhere, mostly enough. Both removals are

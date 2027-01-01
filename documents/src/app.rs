@@ -807,7 +807,8 @@ impl App {
 
     /// The line for a stop's save that failed. When the whole text was kept all the same
     /// ([`SAVE_KEPT`]), it says under which name the next start puts it (the first free one:
-    /// `recovered-save`, `recovered-save-2`, ...).
+    /// `recovered-save`, `recovered-save-2`, ...). When all nine are taken the file stays as it is,
+    /// not listed, until one is deleted; and the list shows only the folder's first 15 files.
     fn log_not_rescued(&mut self, op: &str, error: Error) {
         self.log(if error == SAVE_KEPT {
             let bytes = self.editor.len();

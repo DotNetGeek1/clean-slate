@@ -103,6 +103,9 @@ pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 /// A rescue save at a stop that could not give the text its name (#823): the whole text is
 /// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
 /// saved is as it was. 0 is no status, so nothing else fails so.
+///
+/// Not so when the storage service restarted during the save (#826): what was staged is gone
+/// then, the commit can answer OK all the same, and the file can hold zeros or nothing.
 pub const SAVE_KEPT: Error = Error::Failed(0);
 
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell

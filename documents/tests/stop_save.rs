@@ -579,8 +579,9 @@ fn a_text_whose_last_commit_fails_is_left_in_place() {
     }
 }
 
-/// A stop noticed too late to send requests again keeps the whole text as well, and does not
-/// begin another try that would write it a second time.
+/// A stop noticed too late to send requests again keeps the whole text as well, when the commit
+/// finds a place, and does not begin another try then. (When the commit is refused as well, the
+/// whole save is tried again, and the text may end up there twice.)
 #[test]
 fn a_late_stop_keeps_a_whole_text_too() {
     for rescue in RESCUES {
