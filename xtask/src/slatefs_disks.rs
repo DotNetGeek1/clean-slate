@@ -64,10 +64,6 @@ pub(crate) enum LaneDisk {
     NewestSelectorLost,
     /// Q6: [`LaneDisk::Clean`] with [`SPARE_FILES`] files and a filler in the probe's folder, just
     /// below the space the service keeps for session ends.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no boot of the lane uses it yet")
-    )]
     NearlyFull,
 }
 
