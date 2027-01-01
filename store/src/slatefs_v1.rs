@@ -38,9 +38,10 @@ use crate::slatefs::{
 };
 use crate::slatefs_service::{kind_of, status_of, CapabilityScopes, SlateService};
 
-/// The places kept: one for each slot of the kernel's queue, where a client has one request at a
-/// time. A client holds no slot between two pages, so more listings than this can be under way;
-/// then one that lost its place walks again.
+/// The places kept: as many as the kernel's queue has slots, which bounds nothing, as a client holds
+/// no slot between two pages. A listing loses its place once four others were made since its last
+/// page, whether they are finished or go on; each new request for a first page counts as one. Its
+/// next page then walks.
 const LIST_PLACES: usize = 4;
 
 /// The places of the last listings, the one used last first. They hold nothing of who listed.
