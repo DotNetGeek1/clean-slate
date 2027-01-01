@@ -204,7 +204,7 @@ const CASES: [Case; 14] = [
         id: "Q2 Q1 Q11",
         what:
             "nothing outside the folder is reached or told apart; every operation once; then six \
-               v1 requests that are refused and change nothing",
+               v1 requests: three reads that say what v2 says, three changes that are refused",
         disk: Disk::Fresh(LaneDisk::Clean),
         // Q2 first: it needs a disk on which the probe has removed nothing.
         roles: &[SlateRole::Scope, SlateRole::Basic, SlateRole::V1],

@@ -2,10 +2,13 @@
 //! ([`choose_engine`]) and the loop that runs [`SlateService`] against the kernel ([`run`]), which
 //! the service binary implements as [`ServiceKernel`].
 //!
-//! The loop decides nothing about a request: [`SlateService::serve`] does. Its own rules are what
-//! may be formatted, the start order, when the service wakes by itself, which session ends a closed
-//! volume lets go of, and that no request, whatever is in it, stops the instance. If one did, the
-//! kernel would hand the same request to every instance after it.
+//! The loop decides nothing about a request: [`SlateService::serve`] does for a v2 one, and
+//! [`SlateService::serve_v1`] for a v1 one, of which only the reads through a fixed folder are
+//! served. It reports the file accesses of those to the kernel, by the rules of the v4 service
+//! ([`AccessLedger`]); a v2 request's wait for #552. Its own rules are what may be formatted, the
+//! start order, when the service wakes by itself, which session ends a closed volume lets go of,
+//! and that no request, whatever is in it, stops the instance. If one did, the kernel would hand
+//! the same request to every instance after it.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -13,8 +16,9 @@ use alloc::vec::Vec;
 
 use clean_slate_block::{BlockDevice, BlockIoError};
 use clean_slate_native_abi::clock::{CLOCK_SUBOP_MONOTONIC, SYSCALL_NR_CLOCK};
+use clean_slate_native_abi::directory::is_ledgered;
 use clean_slate_native_abi::object::{
-    OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_STATUS_OK, OBJECT_STATUS_STORE_ERROR,
+    FileAccess, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_STATUS_OK, OBJECT_STATUS_STORE_ERROR,
     SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::service_ready::SYSCALL_NR_SERVICE_READY;
@@ -30,6 +34,7 @@ use clean_slate_service_fixtures::{
     decode_session_end, ObjectServiceRequest, OBJECT_SERVICE_REQUEST_BYTES,
 };
 
+use crate::access::AccessLedger;
 use crate::slatefs::PAGE_SIZE;
 use crate::slatefs_service::{
     decode_v2_frame, detect, send_reports, AliasScopes, DiskKind, HeapFigures, SlateService,
@@ -153,7 +158,8 @@ pub struct ServiceLoop<D> {
     /// The mode of every `SERVICE_NEXT` of the instance: the kernel fixes it at the first.
     takes_session_ends: bool,
     frame: Vec<u8>,
-    /// Where the kernel copies a request's input.
+    /// Where the kernel copies a request's input. A v1 read has none, and its output is built here:
+    /// it can be larger than `reply`.
     staging: Vec<u8>,
     /// The completion and its output.
     reply: Vec<u8>,
@@ -161,6 +167,10 @@ pub struct ServiceLoop<D> {
     tick_at_us: Option<u64>,
     /// Whether an idle step is to run as soon as nothing is handed out.
     idle_due: bool,
+    /// The file accesses of v1 requests, at most
+    /// [`ACCESS_LEDGER_CAPACITY`](crate::access::ACCESS_LEDGER_CAPACITY) entries; a restarted
+    /// instance starts empty.
+    accesses: AccessLedger,
 }
 
 impl<D: BlockDevice> ServiceLoop<D> {
@@ -208,6 +218,7 @@ impl<D: BlockDevice> ServiceLoop<D> {
             reply: vec![0; V2_MAX_SLICE_BYTES],
             tick_at_us: None,
             idle_due: false,
+            accesses: AccessLedger::new(),
         })
     }
 
@@ -320,30 +331,66 @@ impl<D: BlockDevice> ServiceLoop<D> {
                     .is_some_and(|coordinator| coordinator.housekeeping_pending()))
     }
 
-    /// Answers the request in the frame. One that is no v2 request, whether it is a v1 request or
-    /// does not decode, is a store error by its number alone and reaches nothing.
+    /// Answers the request in the frame. One that does not decode is a store error by its number
+    /// alone and reaches nothing.
     fn answer<K: ServiceKernel>(&mut self, kernel: &mut K) -> Result<(), u64> {
         let number = self.frame[..8].try_into().map_or(0, u64::from_le_bytes);
-        let request = ObjectServiceRequest::decode(&self.frame)
-            .ok()
-            .and_then(|frame| {
-                let input = self.staging.get(..usize::try_from(frame.len).ok()?)?;
-                Some((decode_v2_frame(&frame)?, input))
-            });
-        let (status, len) = match request {
-            Some((request, input)) => (
-                OBJECT_STATUS_OK,
-                self.service.serve(&request, input, &mut self.reply),
-            ),
-            None => (OBJECT_STATUS_STORE_ERROR, 0),
+        let frame = ObjectServiceRequest::decode(&self.frame).ok();
+        let request = frame.as_ref().and_then(|frame| {
+            let input = self.staging.get(..usize::try_from(frame.len).ok()?)?;
+            Some((decode_v2_frame(frame)?, input))
+        });
+        let done = if let Some((request, input)) = request {
+            let len = self.service.serve(&request, input, &mut self.reply);
+            kernel.service_complete(self.role, number, OBJECT_STATUS_OK, &self.reply[..len])
+        } else {
+            // A v2 frame that is no request is refused there too.
+            let (status, len) = frame
+                .as_ref()
+                .map_or((OBJECT_STATUS_STORE_ERROR, 0), |frame| {
+                    self.service.serve_v1(frame, &mut self.staging)
+                });
+            if let (OBJECT_STATUS_OK, Some(frame)) = (status, &frame) {
+                self.report_access(frame, kernel);
+            }
+            let done = kernel.service_complete(self.role, number, status, &self.staging[..len]);
+            // The kernel leaves a v1 request whose answer it refuses in service, and its client
+            // waiting: it is failed instead.
+            if done == STATUS_EINVAL && status != OBJECT_STATUS_STORE_ERROR {
+                kernel.service_complete(self.role, number, OBJECT_STATUS_STORE_ERROR, &[])
+            } else {
+                done
+            }
         };
-        let done = kernel.service_complete(self.role, number, status, &self.reply[..len]);
         // `EINVAL`: the kernel no longer tracks the request, or has failed it over its answer.
         if is_status(done) && done != STATUS_EINVAL {
             return Err(done);
         }
         self.service.after_completion();
         Ok(())
+    }
+
+    /// Reports the access of a v1 read that was served, before it is completed, if it came through
+    /// a folder a user keeps files in.
+    fn report_access<K: ServiceKernel>(&mut self, read: &ObjectServiceRequest, kernel: &mut K) {
+        if !is_ledgered(read.directory) {
+            return;
+        }
+        let now = kernel.call(SYSCALL_NR_CLOCK, [CLOCK_SUBOP_MONOTONIC, 0, 0, 0, 0, 0]);
+        // Without a clock repeats are only held back.
+        let now_ms = if is_status(now) { 0 } else { now / 1_000_000 };
+        let (role, number) = (self.role, read.request_id);
+        self.accesses.record(
+            read.app,
+            read.directory,
+            &[(read.object_id, FileAccess::Read)],
+            now_ms,
+            |kind, object, mode, count| {
+                let mode = u64::from(mode.as_u8());
+                let report = [kind, role, number, object, mode, count];
+                kernel.call(SYSCALL_NR_CAP_OBJECT, report) == 0
+            },
+        );
     }
 
     /// Takes the session end in the frame. A closed volume finishes none, and the kernel keeps each

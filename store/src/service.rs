@@ -21,9 +21,7 @@ use clean_slate_service_fixtures::{
     OBJECT_STATUS_OK, OBJECT_STATUS_STALE, OBJECT_STATUS_STORE_ERROR, OBJECT_STATUS_TOO_LARGE,
 };
 
-use crate::access::{
-    accesses_of, apps_folder_rule, created_access, AccessLedger, AppChange, Noted,
-};
+use crate::access::{accesses_of, apps_folder_rule, created_access, AccessLedger, AppChange};
 use crate::{ObjectKind, ObjectStore, StoreError, ROOT_FOLDER_ID};
 use clean_slate_native_abi::apps::{APPS_DIRECTORY_ID, APPS_MAX_BYTES, APPS_MAX_OBJECTS};
 use clean_slate_native_abi::directory::{
@@ -36,7 +34,7 @@ use clean_slate_native_abi::object::{
     OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER, OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
     OBJECT_STATUS_BAD_NAME, OBJECT_STATUS_IS_A_FOLDER, OBJECT_STATUS_NAME_TAKEN,
     OBJECT_STATUS_NAME_TOO_LONG, OBJECT_STATUS_NOT_A_FOLDER, OBJECT_STATUS_NOT_EMPTY,
-    OBJECT_STATUS_REFUSED,
+    OBJECT_STATUS_REFUSED, OBJECT_SUBOP_REPORT_REPEATS_LOST,
 };
 use clean_slate_native_abi::storage_v2::{
     V2Completion, V2Header, V2Status, OBJECT_OP_V2_REQUEST, OBJECT_REQUEST_V2, V2_COMPLETION_BYTES,
@@ -655,21 +653,19 @@ pub fn serve_recorded<D: BlockDevice>(
     let served = serve(store, request, payload, budget);
     if served.0 == OBJECT_STATUS_OK {
         accesses.extend(created_access(store, request, served.1.as_deref()));
-        for &(object, mode) in &accesses {
-            match ledger.note(request.app, object, request.directory, mode, now_ms) {
-                Noted::First => report(object, mode, 1),
-                Noted::Report(count) => report(object, mode, count),
-                Noted::Repeat(_) => {}
-            }
-        }
-        // #623: repeats a full ledger gave up unreported, with one of this request's accesses,
-        // which the kernel checks as it checks an access report.
-        if let (Some(&(object, mode)), Some(count)) =
-            (accesses.first(), ledger.lost_to_report(now_ms))
-        {
-            let kept = report_lost(object, mode, count);
-            ledger.lost_report_tried(count, now_ms, kept);
-        }
+        ledger.record(
+            request.app,
+            request.directory,
+            &accesses,
+            now_ms,
+            |kind, object, mode, count| {
+                if kind == OBJECT_SUBOP_REPORT_REPEATS_LOST {
+                    return report_lost(object, mode, count);
+                }
+                report(object, mode, count);
+                true
+            },
+        );
         if let Some(change) = app_change {
             report_app(&change);
         }

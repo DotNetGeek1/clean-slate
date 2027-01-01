@@ -97,6 +97,8 @@ pub mod slatefs_migrate;
 pub mod slatefs_probe_disk;
 #[cfg(feature = "slatefs-service")]
 pub mod slatefs_service;
+#[cfg(feature = "slatefs-service")]
+mod slatefs_v1;
 
 /// The temporary limit the storage service's coordinator uses on a SlateFS volume
 /// (`slatefs_service::service_options`), and the one the offline migration sizes its target's

@@ -1,6 +1,7 @@
 //! #550, #719: the private operation of the storage program's labelled build (the store's
 //! `memory-gate` feature), between that program and the memory gate's test kernel. The shipped
-//! program has none of it and answers such a request as every v1 one, with a store error.
+//! program has none of it and answers such a request as every operation it does not serve, with a
+//! store error.
 //!
 //! A request is an [`ObjectServiceRequest`](crate::ObjectServiceRequest) frame with op
 //! [`MEMORY_GATE_OP`], flags 0 and a [`MemoryGateCommand`] as its object ID. Every command is

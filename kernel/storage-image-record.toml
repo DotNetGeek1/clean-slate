@@ -52,3 +52,9 @@ pages = 123
 change = "The storage program serves SlateFS disks: the SlateFS engine with its extent crypto, the coordinator, the name check, the service's sessions and alias scopes, and its loop, beside the v4 engine"
 reason = "One program has to serve both formats: v4 disks stay in use until they are migrated, and only the program can tell which engine a disk needs. 30 pages to 123; the cap goes from 37 to 131 (owner decision, 2026-12-31), the measured size plus 8, which also covers the memory gate's labelled build at 127. The design budget stays 212 and the ceiling 256"
 reference = "#550"
+
+[[entry]]
+pages = 124
+change = "Old-protocol (v1) LOOKUP, LIST and READ_AT served on a SlateFS disk, with their access records"
+reason = "The package loader and picked files keep using v1, and today's programs do until #551 moves them, so without it nothing of today can read a SlateFS disk (owner decision, 2027-01-01: reads only). 123 pages to 124, and the memory gate's labelled build 127 to 128; the cap stays 131"
+reference = "#550"

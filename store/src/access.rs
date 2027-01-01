@@ -54,7 +54,8 @@ use clean_slate_native_abi::directory::{
 use clean_slate_native_abi::object::{
     decode_rename, FileAccess, FolderRecord, FOLDER_RECORD_BYTES, OBJECT_OP_CREATE_FILE,
     OBJECT_OP_CREATE_FOLDER, OBJECT_OP_LIST, OBJECT_OP_LOOKUP, OBJECT_OP_OPEN_FOLDER,
-    OBJECT_OP_REMOVE, OBJECT_OP_RENAME,
+    OBJECT_OP_REMOVE, OBJECT_OP_RENAME, OBJECT_SUBOP_RECORD_ACCESS,
+    OBJECT_SUBOP_REPORT_REPEATS_LOST,
 };
 use clean_slate_service_fixtures::{
     ObjectServiceRequest, DOCUMENTS_SERVICE_ID, OBJECT_NO_DIRECTORY, OBJECT_OP_DELETE,
@@ -196,6 +197,35 @@ impl AccessLedger {
             self.entries[index] = entry;
         }
         Noted::First
+    }
+
+    /// Notes the accesses of one request served `OBJECT_STATUS_OK`, and reports what is due to the
+    /// kernel through `report`: the report's sub-operation, the object, the mode and the count.
+    /// It says whether the kernel kept the record, which matters for lost repeats only: those a
+    /// full ledger gave up unreported (#623) go last, with the request's first access, which the
+    /// kernel checks as it checks an access report.
+    pub fn record(
+        &mut self,
+        app: u64,
+        directory: u64,
+        accesses: &[(u64, FileAccess)],
+        now_ms: u64,
+        mut report: impl FnMut(u64, u64, FileAccess, u64) -> bool,
+    ) {
+        for &(object, mode) in accesses {
+            let count = match self.note(app, object, directory, mode, now_ms) {
+                Noted::First => 1,
+                Noted::Report(count) => count,
+                Noted::Repeat(_) => continue,
+            };
+            report(OBJECT_SUBOP_RECORD_ACCESS, object, mode, count);
+        }
+        if let (Some(&(object, mode)), Some(count)) =
+            (accesses.first(), self.lost_to_report(now_ms))
+        {
+            let kept = report(OBJECT_SUBOP_REPORT_REPEATS_LOST, object, mode, count);
+            self.lost_report_tried(count, now_ms, kept);
+        }
     }
 
     pub fn entries(&self) -> &[AccessEntry] {
