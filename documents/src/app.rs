@@ -770,7 +770,8 @@ impl App {
     /// [`Self::stop`], with a busy storage queue (#665: `Error::WouldBlock`, the kernel's
     /// request queue had no slot and nothing was changed) given [`STOP_BUSY_TRIES`] tries in
     /// all, `wait` called between them. Any other error is not retried. At most
-    /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period.
+    /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period. A store that
+    /// waits out a busy queue by itself (`DocStore::stop_by`, #823) needs no `wait`.
     pub fn stop_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
         let mut saved = 0;
         if let Some(open) = self.open.filter(|open| open.elsewhere) {

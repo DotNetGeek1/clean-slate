@@ -4,7 +4,8 @@
 //! connects to the compositor port named there and maps its window, then waits on the
 //! connection and the stop notice through one work set. It never wakes on its own. Closing
 //! the window asks about unsaved changes first; the stop notice (#374) saves a dirty buffer to
-//! `<name>.unsaved` and ends it.
+//! `<name>.unsaved` and ends it. It keeps trying until shortly before the kernel ends the app
+//! (#823, `clean_slate_documents::stop`).
 //!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
 //! its lines go to, `READ | WRITE | DIRECTORY` on the Documents folder alone, and the same on
@@ -49,7 +50,8 @@ const COMPOSITOR_BIT: u32 = 0;
 const STOP_BIT: u32 = 1;
 /// A bit nothing is bound to: a stop's wait for a busy storage queue sleeps on it.
 const IDLE_BIT: u32 = 2;
-/// #665: how long a stop waits between tries of a save the busy storage queue refused.
+/// #665: how long a stop waits between tries of a save the busy storage queue refused, when the
+/// stop's deadline is not known or too near for `DocStore::stop_by`.
 const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
 // The waits take at most a tenth of the stop grace period init gives the app.
 const _: () = assert!(
@@ -139,6 +141,8 @@ fn attached(
     if allocate_buffers(client).is_err() {
         return End::Session(Outcome::Exit(ExitReason::NoPixels));
     }
+    // #823: after the window's own buffers, which the app cannot do without.
+    store.use_large_writes();
     let Ok(work) = WorkSet::create(&mut Kernel) else {
         return End::WaitFailed;
     };
@@ -159,9 +163,19 @@ fn attached(
             Wait::FOREVER,
         ) {
             Ok(ready) if stop.asked(ready) => {
-                // #665: a busy storage queue gets a few short waits before the text is given
-                // up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at most).
+                // #823: the store sends a refused request again until shortly before the
+                // deadline, and then lets no further try of the save begin.
+                let keeps_trying = process::stop_requested(&mut Kernel)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|deadline| store.stop_by(deadline, work, IDLE_BIT));
+                // #665: without that, a busy storage queue gets a few short waits before the
+                // text is given up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at
+                // most).
                 let mut wait = || {
+                    if keeps_trying {
+                        return;
+                    }
                     if let Ok(now) = clean_slate_runtime::clock::monotonic(&mut Kernel) {
                         let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
                         let _ = work.sleep_until(&mut Kernel, 1 << IDLE_BIT, deadline);
