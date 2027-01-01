@@ -17,6 +17,9 @@
 //! the service after one, make the start of the disk read as zeros, and damage the page that holds
 //! the probe folder's alias.
 //!
+//! The load scripts (`slatefs_load`), if QEMU names one, take the place of the roles in
+//! [`Phase::Roles`]. Most of the hooks here tell them what the service does.
+//!
 //! The memory gate's kernels (`slatefs-memory-self-test`) share this module: one of the gate's scripts
 //! (`slatefs_feeder`, `slatefs_programs`), if QEMU names one, takes the place of the roles in
 //! [`Phase::Roles`]. A case that needs more than one role after another extends [`next_role`], as
@@ -40,6 +43,7 @@ use crate::process::id_allocator::{id_allocator_mut, IdAllocator};
 use crate::process::process_registry_mut;
 use crate::sched::dispatch::start_current_scheduler_thread;
 use crate::sched::{scheduler_mut, Scheduler};
+use crate::selftest::slatefs_load;
 use crate::service::block_bridge::BlockRequestStep;
 use crate::service::control::ServiceLifecycleController;
 use crate::service::service_lifecycle_controller_mut;
@@ -305,9 +309,9 @@ pub(crate) fn on_service_next(pid: u64, rax: u64) {
         OBJECT_SERVICE_NEXT_TIMED_OUT => {
             counts.timed_out += 1;
             // Blocked since its last answer, and now told that its time is over.
-            if matches!(waited, Some((waiter, Some(_))) if waiter == pid) {
-                counts.real_waits += 1;
-            }
+            let real = matches!(waited, Some((waiter, Some(_))) if waiter == pid);
+            counts.real_waits += u64::from(real);
+            slatefs_load::on_timed_out(real);
         }
         _ => counts.refused += 1,
     }
@@ -333,6 +337,7 @@ pub(crate) fn on_service_complete() {
 }
 
 pub(crate) fn on_session_end_handed(session: u64) {
+    slatefs_load::on_session_end_handed(session);
     let lane = lane();
     lane.session_ends.handed(session);
     lane.clean_up_begins(session);
@@ -340,12 +345,14 @@ pub(crate) fn on_session_end_handed(session: u64) {
 
 /// The service acknowledged the end of `session`; `done`: the kernel had handed it that end.
 pub(crate) fn on_session_end_done(session: u64, done: bool) {
+    slatefs_load::on_session_end_done(session, done);
     lane().session_ends.acknowledged(session, done);
 }
 
 /// The service reported `code`. `printed`: the count of dropped reports that was printed before it,
 /// or `None` if it was dropped itself.
 pub(crate) fn on_service_report(code: Option<StorageReportCode>, printed: Option<u64>) {
+    slatefs_load::on_service_report(code);
     lane()
         .reports
         .sent(code == Some(StorageReportCode::Reopened), printed);
@@ -500,6 +507,9 @@ pub(crate) fn before_block_request(
     request: &BlockTransportRequest,
     resuming: bool,
 ) -> BlockFault {
+    if slatefs_load::on_block_request(request.operation, resuming) {
+        return BlockFault::Fail;
+    }
     // Says in the image that this kernel can fail the service's writes.
     core::hint::black_box(SLATE_BLOCK_HOOK_MARKER);
     let lane = lane();
@@ -599,6 +609,9 @@ pub(crate) fn handle_harness_subop(frame: &mut SyscallContext) -> bool {
     }
     #[cfg(feature = "slatefs-memory-self-test")]
     if crate::selftest::slatefs_programs::handle_call(frame) {
+        return true;
+    }
+    if slatefs_load::handle_call(frame) {
         return true;
     }
     frame.rax = lane_check(frame.rsi, frame.rdx);
@@ -729,7 +742,7 @@ fn answer(ask: SlateAsk, argument: u64) -> u64 {
         }
         // One role runs at a time, so no more can be started beside this one.
         SlateAsk::Release => 0,
-        // Only the programs of a load script ask these, and none runs here.
+        // Only the programs of a load script ask these, and `slatefs_load` answers them.
         SlateAsk::StreamNext
         | SlateAsk::StreamRuns
         | SlateAsk::HoldersReady
@@ -746,7 +759,7 @@ const fn status_of(held: bool) -> u64 {
 }
 
 /// Whether the service is blocked in `SERVICE_NEXT` with no deadline: nothing is left for it to do.
-fn is_quiet() -> bool {
+pub(crate) fn is_quiet() -> bool {
     let Some(service) = service_pid() else {
         return false;
     };
@@ -789,7 +802,7 @@ fn last_word_end(bytes: &[u8]) -> Option<u64> {
 // --- The script -------------------------------------------------------------------------------------
 
 /// The live storage service instance.
-fn service_pid() -> Option<u64> {
+pub(crate) fn service_pid() -> Option<u64> {
     unsafe { service_lifecycle_controller_mut() }.live_pid(STORAGE_SERVICE_ID)
 }
 
@@ -846,12 +859,19 @@ pub(crate) fn on_idle() {
                 finish();
             }
         }
-        _ if !service_lives && lane().role_count == 0 && !runs_gate() => finish(),
+        _ if !service_lives && runs_nothing() => finish(),
+        _ if !service_lives && slatefs_load::has_script() => slatefs_load::on_service_gone(),
         _ if !service_lives => fail(format_args!("the storage service is gone")),
         #[cfg(feature = "slatefs-memory-self-test")]
         Phase::Roles if runs_gate() => {
             let blocked = service_pid().is_some_and(service_waits_for_work);
             if crate::selftest::slatefs_feeder::on_idle(blocked, is_quiet()) {
+                lane().phase = Phase::Settling;
+            }
+        }
+        // Before the roles, as there are none and that would end the boot's script.
+        Phase::Roles if slatefs_load::has_script() => {
+            if slatefs_load::on_idle(is_quiet()) {
                 lane().phase = Phase::Settling;
             }
         }
@@ -863,6 +883,11 @@ pub(crate) fn on_idle() {
             }
         }
     }
+}
+
+/// Whether this boot has no role and no script, so that a service that ends is the end of it.
+fn runs_nothing() -> bool {
+    lane().role_count == 0 && !runs_gate() && !slatefs_load::has_script()
 }
 
 /// Whether a script of the memory gate runs in place of the roles.
@@ -906,23 +931,25 @@ fn next_role() {
     if role == SlateRole::LeaveTemporary {
         lane.round.get_or_insert(Round::FIRST);
     }
+    lane.running = Some(Running {
+        role,
+        pid: launch(role),
+        passed: false,
+    });
+}
+
+/// Starts the probe as `role`; its pid.
+pub(crate) fn launch(role: SlateRole) -> u64 {
     let slot = unsafe { service_lifecycle_controller_mut() }
         .allocate_scheduler_slot()
         .unwrap_or_else(|message| fatal_kernel_error(message));
     let stack_top = ServiceLifecycleController::resolve_kernel_stack_top(slot)
         .unwrap_or_else(|_| fatal_kernel_error("[SLATE] no stack for the probe"));
-    let probe = launch_slatefs_probe(allocator(), stack_top, slot, role)
-        .unwrap_or_else(|message| fatal_kernel_error(message));
-    lane.running = Some(Running {
-        role,
-        pid: probe.pid,
-        passed: false,
-    });
-    kernel_log_fmt(format_args!(
-        "[SLATE] {} pid={} started\n",
-        role.name(),
-        probe.pid
-    ));
+    let pid = launch_slatefs_probe(allocator(), stack_top, slot, role)
+        .unwrap_or_else(|message| fatal_kernel_error(message))
+        .pid;
+    kernel_log_fmt(format_args!("[SLATE] {} pid={pid} started\n", role.name()));
+    pid
 }
 
 /// Whether the clean-up of `round`, whose program is gone, is done: its session's end acknowledged and
@@ -1029,6 +1056,7 @@ pub(crate) fn start_slatefs_service_self_test(page_allocator: PageAllocator) -> 
     if &lane.roles[..count] != SLATE_NO_ROLES.as_bytes() {
         lane.role_count = count;
     }
+    slatefs_load::read_scripts();
     #[cfg(feature = "slatefs-memory-self-test")]
     crate::selftest::slatefs_feeder::read_script();
     let kernel_root = current_root_frame_address();
@@ -1313,6 +1341,15 @@ mod tests {
         // A token came back between the drops.
         assert!(send(&[Some(0), None, Some(1), None, Some(1)]).add_up(5));
         assert_eq!(answer(SlateAsk::ReportsDropped, 0), 2);
+    }
+
+    /// A service that is gone then fails the boot, and is not the end of the script.
+    #[test]
+    fn a_boot_with_a_load_script_has_something_to_run() {
+        assert!(runs_nothing(), "no role and no script");
+        slatefs_load::name_scripts_for_test("progress,many-ends");
+        assert!(!runs_nothing());
+        assert!(!runs_gate(), "the memory gate's pass line is not for it");
     }
 
     #[test]
