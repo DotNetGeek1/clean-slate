@@ -8,8 +8,8 @@ use clean_slate_documents::App;
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::directory::DOCUMENTS_DIRECTORY_ID;
 use clean_slate_native_abi::object::{
-    ObjectSubmitAt, OBJECT_OP_COMMIT, OBJECT_OP_RENAME, OBJECT_OP_WRITE_AT, OBJECT_SUBMIT_AT_BYTES,
-    OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+    ObjectSubmitAt, OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_OP_COMMIT, OBJECT_OP_RENAME,
+    OBJECT_OP_WRITE_AT, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
 use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_ETIMEDOUT};
@@ -32,7 +32,9 @@ struct Sim {
     now_ns: u64,
     /// The ops storage took.
     taken: Vec<u64>,
-    /// A crash before this request, counted from 0.
+    /// Another program commits before this request, counted from 0.
+    commit_at: Option<usize>,
+    /// A crash before this request, after the commit.
     crash_at: Option<usize>,
     /// How many requests the queue has no place for.
     busy: usize,
@@ -50,6 +52,9 @@ impl Syscalls for Sim {
                 if self.busy > 0 {
                     self.busy -= 1;
                     return STATUS_EAGAIN;
+                }
+                if self.commit_at == Some(self.taken.len()) {
+                    FOLDER.commit(&mut self.kernel).unwrap();
                 }
                 if self.crash_at == Some(self.taken.len()) {
                     self.kernel.crash_storage();
@@ -84,6 +89,7 @@ fn setup() -> Setup {
         kernel,
         now_ns,
         taken: Vec::new(),
+        commit_at: None,
         crash_at: None,
         busy: 0,
     };
@@ -234,10 +240,54 @@ fn a_rescue_that_storage_crashed_under_is_not_said_to_be_kept() {
         assert_eq!(rescued, saved.then_some(text), "{at}");
         assert_eq!(setup.durable(b"notes").as_deref(), Some(OLD), "{at}");
         if !saved {
-            // What is left of it holds no text, or is not there.
+            // What is left of it holds no text, or is not there: nobody else committed.
             assert!(setup.durable(SAVE_TEMP).unwrap_or_default().is_empty());
         }
     }
+}
+
+/// Another program commits between two requests of a rescue, and storage crashes later. It is
+/// still never said to be kept. What is left of it then can hold more than nothing: zeros, or
+/// part of the text with zeros after it, and the next start shows that as `recovered-save`.
+#[test]
+fn a_rescue_committed_in_part_and_then_lost_leaves_zeros_or_part_of_the_text() {
+    let long = "x".repeat(OBJECT_MAX_BUFFER_PAYLOAD_BYTES);
+    let longer = || {
+        let mut setup = setup();
+        setup.app.editor_mut().type_text(&long).unwrap();
+        setup
+    };
+    let mut clean = longer();
+    assert!(clean.stop());
+    let requests = clean.store.sys().taken.len();
+    let (mut zeros, mut parts) = (0, 0);
+    for commit_at in 1..requests {
+        for crash_at in commit_at..requests {
+            let mut setup = longer();
+            let sim = setup.store.sys_mut();
+            (sim.commit_at, sim.crash_at) = (Some(commit_at), Some(crash_at));
+            let saved = setup.stop();
+            let what = format!("{commit_at} {crash_at}");
+            assert!(!setup.app.take_lines().concat().contains("kept="), "{what}");
+            let text = setup.text();
+            let rescued = setup.durable(b"notes.unsaved");
+            assert_eq!(rescued.is_some(), saved, "{what}");
+            assert!(rescued.is_none_or(|rescued| rescued == text), "{what}");
+            let left = setup.durable(SAVE_TEMP).unwrap_or_default();
+            if left.is_empty() {
+                continue;
+            }
+            assert!(!saved && left.len() == text.len(), "{what}");
+            let whole = left.iter().zip(&text).take_while(|(a, b)| a == b).count();
+            assert!(whole < text.len(), "{what}");
+            assert!(left[whole..].iter().all(|byte| *byte == 0), "{what}");
+            *(if whole == 0 { &mut zeros } else { &mut parts }) += 1;
+            setup.store.sys_mut().kernel.restart_storage();
+            let kept = setup.store.recover_leftover().unwrap();
+            assert_eq!(kept, Some("recovered-save"), "{what}");
+        }
+    }
+    assert!(zeros > 0 && parts > 0, "{zeros} {parts}");
 }
 
 /// Before a stop: the save fails with a storage error, its temporary file is removed, and the
