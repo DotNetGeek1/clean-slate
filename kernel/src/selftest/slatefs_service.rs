@@ -507,11 +507,11 @@ pub(crate) fn before_block_request(
     request: &BlockTransportRequest,
     resuming: bool,
 ) -> BlockFault {
+    // Says in the image that this kernel can fail the service's requests.
+    core::hint::black_box(SLATE_BLOCK_HOOK_MARKER);
     if slatefs_load::on_block_request(request.operation, resuming) {
         return BlockFault::Fail;
     }
-    // Says in the image that this kernel can fail the service's writes.
-    core::hint::black_box(SLATE_BLOCK_HOOK_MARKER);
     let lane = lane();
     if matches!(lane.hold, Hold::Held { pid: held, .. } if held == pid) {
         return BlockFault::Hold;
