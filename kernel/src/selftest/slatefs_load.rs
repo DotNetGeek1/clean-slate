@@ -5,8 +5,17 @@
 //!
 //! The idle thread starts the programs ([`on_idle`]), which then run beside one another. This module
 //! answers their asks, counts what the service does, as the service's own calls show it, and prints
-//! the figures. **The host judges them.** The kernel itself fails a boot only for a stall, a service
-//! that is gone, or a program that ends without a verdict.
+//! the figures. **The host judges them.** The kernel itself fails a boot only for one of
+//! these ([`Failure`]):
+//!
+//! - the service is gone, or what it completed is no answer to the request it has;
+//! - nothing went on for [`SLATE_CLEANUP_LIMIT_NS`], or a wave of Q6 took that long;
+//! - in Q7 an end waited [`OVERDUE`] completions;
+//! - a program failed, ended without a verdict, or reported one that is not its own.
+//!
+//! It also stops at once if QEMU's file names a script that it does not know. In Q3 `compute`'s asks
+//! look for a stall too. In Q7 and Q6 only the idle thread does, and it does not run beside a program
+//! that spins: such a boot ends at the host's limit of 180 s, without figures. It still cannot pass.
 //!
 //! **At most two storage clients make requests at any time**, and the kernel admits two requests of
 //! ordinary clients at once: the writer and the peer, or the writer and one holder that is being
@@ -222,8 +231,11 @@ struct ManyEnds {
     longest_wait: u64,
     fewest_flushes: Option<u64>,
     under_load: u64,
-    /// The peer's writes answered `Ok` between a round's release and its last acknowledgement.
+    /// The peer's writes answered `Ok` between a round's release and its last acknowledgement: in
+    /// this round, in all, and the fewest in a round that is done.
+    round_peer: u64,
     peer: u64,
+    fewest_peer: Option<u64>,
     most_tracked: u64,
 }
 
@@ -440,7 +452,9 @@ impl Load {
                 longest_wait: 0,
                 fewest_flushes: None,
                 under_load: 0,
+                round_peer: 0,
                 peer: 0,
+                fewest_peer: None,
                 most_tracked: 0,
             },
             full_disk: FullDisk {
@@ -603,6 +617,7 @@ impl Load {
             Part::Filling => {
                 ends.part = Part::Ending;
                 (ends.round_acknowledged, ends.round_writes) = (0, 0);
+                ends.round_peer = 0;
                 self.release(ROUND_PROGRAMS);
                 return Next::Wake;
             }
@@ -613,6 +628,8 @@ impl Load {
             {
                 ends.rounds += 1;
                 ends.started = 0;
+                let least = ends.fewest_peer.unwrap_or(u64::MAX);
+                ends.fewest_peer = Some(least.min(ends.round_peer));
                 ends.part = if ends.rounds == SLATE_ENDING_ROUNDS {
                     Part::Closing
                 } else {
@@ -797,6 +814,7 @@ impl Load {
                         ends.round_writes += 1;
                         let waited_for =
                             ends.part == Part::Ending && ends.round_acknowledged < ROUND_PROGRAMS;
+                        ends.round_peer += u64::from(waited_for);
                         ends.peer += u64::from(waited_for);
                     }
                     _ => {}
@@ -967,8 +985,9 @@ impl fmt::Display for Figures<'_> {
                 write!(
                     f,
                     "{SLATE_MANY_ENDS_LINE}programs={} handed={} acknowledged={} longest-wait={} \
-                     fewest-flushes={} under-load={} stream={} peer={} most-tracked={} \
-                     refused-clients={refused_clients} refused-sessions={refused_sessions} us={}",
+                     fewest-flushes={} under-load={} stream={} peer={} fewest-peer={} \
+                     most-tracked={} refused-clients={refused_clients} \
+                     refused-sessions={refused_sessions} us={}",
                     ends.passed,
                     ends.handed,
                     ends.acknowledged,
@@ -977,6 +996,7 @@ impl fmt::Display for Figures<'_> {
                     ends.under_load,
                     load.stream,
                     ends.peer,
+                    ends.fewest_peer.unwrap_or(0),
                     ends.most_tracked,
                     us(load.began_ns, self.now_ns)
                 )
@@ -1203,7 +1223,8 @@ pub(crate) fn on_timed_out(real: bool) {
     load().timed_out(real);
 }
 
-/// `SERVICE_COMPLETE`, before the kernel looks at it.
+/// `SERVICE_COMPLETE`, before the kernel looks at the answer. So this counts what the service answered,
+/// and not what the kernel delivered.
 pub(crate) fn on_service_complete(frame: &SyscallContext) {
     if !has_script() {
         return;
@@ -1512,8 +1533,8 @@ mod tests {
         assert_eq!(
             figures(&load),
             "[SLATE] many-ends programs=60 handed=60 acknowledged=60 longest-wait=1 \
-             fewest-flushes=6 under-load=60 stream=128 peer=4 most-tracked=17 \
-             refused-clients=0 refused-sessions=0 us=1999"
+             fewest-flushes=6 under-load=60 stream=128 peer=4 fewest-peer=1 \
+             most-tracked=17 refused-clients=0 refused-sessions=0 us=1999"
         );
     }
 
@@ -1535,6 +1556,37 @@ mod tests {
         assert_eq!(load.step(false, 1), Ok(Next::Nothing));
         assert_eq!(load.many_ends.rounds, 1);
         assert_eq!(field(&load, "peer"), 0, "no end waited any more");
+    }
+
+    /// Writes in one round do not make up for another's, and a round counts once it is done.
+    #[test]
+    fn a_round_without_a_write_beside_its_ends_gives_0() {
+        let mut load = ending();
+        let counts = |load: &Load| ["peer", "fewest-peer"].map(|key| field(load, key));
+        for round in 0..2 {
+            let first = HOLDERS + round * ROUND_PROGRAMS;
+            if round > 0 {
+                start_holders(&mut load, first, ROUND_PROGRAMS);
+                assert_eq!(load.step(false, 1), Ok(Next::Wake));
+            }
+            for pid in first..first + ROUND_PROGRAMS {
+                exit(&mut load, pid);
+                load.end_handed(pid);
+            }
+            if round == 0 {
+                (0..5).for_each(|_| write(&mut load, PEER));
+                assert_eq!(counts(&load), [5, 0], "not done yet");
+            }
+            (first..first + ROUND_PROGRAMS).for_each(|pid| load.end_done(pid));
+            if round > 0 {
+                write(&mut load, PEER);
+                assert_eq!(counts(&load), [5, 5], "not done yet");
+            }
+            assert_eq!(load.step(false, 1), Ok(Next::Nothing));
+            assert_eq!(load.many_ends.rounds, round + 1);
+            assert_eq!(ask(&mut load, PEER, StreamRuns, 0), STATUS_EAGAIN);
+            assert_eq!(counts(&load), [[5, 5], [5, 0]][round as usize]);
+        }
     }
 
     #[test]

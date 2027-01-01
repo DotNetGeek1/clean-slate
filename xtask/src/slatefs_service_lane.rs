@@ -96,8 +96,11 @@ const LONGEST_WAIT_MAX: u64 = 64;
 const FLUSHES_MIN: u64 = 6;
 /// Q7: 15 programs waiting to end, the writer and the peer.
 const MOST_TRACKED_MIN: u64 = 17;
-/// Q7: the peer's writes, one in each round: with none the clean-up was not under its load.
+/// Q7: the peer's writes while ends were waited for, in all rounds together. That alone does not say
+/// that there was one in each.
 const PEER_WRITES_MIN: u64 = SLATE_ENDING_ROUNDS;
+/// Q7: the same in the round that has the fewest: with none its clean-up was not under the peer's load.
+const FEWEST_PEER_MIN: u64 = 1;
 /// Q6: three housekeeping steps before the suspension and three idle steps after it, each with one
 /// failed read at least. On the host a step had 12.
 const FAILED_READS_MIN: u64 = 6;
@@ -593,8 +596,10 @@ struct ManyEnds {
     /// Ends acknowledged with no wait of the service that timed out in between.
     under_load: u64,
     stream: u64,
-    /// Writes of the peer answered `Ok` while ends were waited for.
+    /// Writes of the peer answered `Ok` while ends were waited for: in all, and in the round that has
+    /// the fewest.
     peer: u64,
+    fewest_peer: u64,
     most_tracked: u64,
     refused_clients: u64,
     refused_sessions: u64,
@@ -1314,6 +1319,7 @@ fn many_ends(line: &str) -> Option<ManyEnds> {
         "under-load",
         "stream",
         "peer",
+        "fewest-peer",
         "most-tracked",
         "refused-clients",
         "refused-sessions",
@@ -1331,6 +1337,7 @@ fn many_ends(line: &str) -> Option<ManyEnds> {
         under_load: next()?,
         stream: next()?,
         peer: next()?,
+        fewest_peer: next()?,
         most_tracked: next()?,
         refused_clients: next()?,
         refused_sessions: next()?,
@@ -1365,6 +1372,10 @@ fn check_many_ends(ends: &ManyEnds, found: &mut Findings) {
     found.require(ends.peer >= PEER_WRITES_MIN, || {
         let peer = ends.peer;
         format!("Q7: {peer} writes of the peer, under {PEER_WRITES_MIN}")
+    });
+    found.require(ends.fewest_peer >= FEWEST_PEER_MIN, || {
+        let fewest = ends.fewest_peer;
+        format!("Q7: {fewest} writes of the peer in a round, under {FEWEST_PEER_MIN}")
     });
     found.require(ends.most_tracked >= MOST_TRACKED_MIN, || {
         let tracked = ends.most_tracked;
@@ -2328,8 +2339,8 @@ mod tests {
          overtaken=1 units=1,1,1,1 refused-clients=0 refused-sessions=0 compute-ticks=700 \
          us=4100200";
     const MANY_ENDS: &str = "[SLATE] many-ends programs=60 handed=60 acknowledged=60 \
-         longest-wait=64 fewest-flushes=6 under-load=0 stream=128 peer=90 most-tracked=17 \
-         refused-clients=0 refused-sessions=0 us=30100200";
+         longest-wait=64 fewest-flushes=6 under-load=0 stream=128 peer=90 fewest-peer=1 \
+         most-tracked=17 refused-clients=0 refused-sessions=0 us=30100200";
     const WAVES: [&str; 2] = [
         "[SLATE] full-disk wave=1 programs=4 refused-writes=2 handed=4 acknowledged=4 requests=0 \
          failed-reads=0 writes-while-failing=0 acknowledged-while-failing=0 suspended=0 \
@@ -2566,13 +2577,15 @@ mod tests {
         }
     }
 
-    /// Q7: the peer wrote once in each of the four rounds at least.
+    /// Q7: the peer wrote while ends were waited for, in all rounds together and in each.
     #[test]
     fn a_peer_that_misses_a_round_fails() {
         let [(case, serial), _] = load_boots();
-        let with = |peer| changed(&serial, MANY_ENDS_LINE, "peer=90", peer);
-        assert!(verdict_of(case, &with("peer=4"), Some(33)).is_ok());
-        breaks_only(case, &with("peer=3"), "Q7: 3 writes of the peer");
+        let with = |peer| changed(&serial, MANY_ENDS_LINE, " peer=90", peer);
+        assert!(verdict_of(case, &with(" peer=4"), Some(33)).is_ok());
+        breaks_only(case, &with(" peer=3"), "Q7: 3 writes of the peer");
+        let none = changed(&serial, MANY_ENDS_LINE, "fewest-peer=1", "fewest-peer=0");
+        breaks_only(case, &none, "Q7: 0 writes of the peer in a round");
     }
 
     /// Q6: each limit, passed by one.
