@@ -294,6 +294,54 @@ fn an_unreadable_store_is_off_and_a_failed_save_stops_saving() {
     assert_eq!(off.take_save(), None);
 }
 
+/// #826: storage crashed at any step of a save: it failed, the old record is whole, and
+/// Settings says that the choice is not saved and saves nothing more.
+#[test]
+fn a_save_that_a_storage_crash_cut_short_has_failed() {
+    struct Crashing(FakeKernel, Option<usize>);
+    impl clean_slate_runtime::Syscalls for Crashing {
+        fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+            use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT};
+            if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+                if self.1 == Some(0) {
+                    self.0.crash_storage();
+                }
+                self.1 = self.1.and_then(|left| left.checked_sub(1));
+            }
+            self.0.syscall(nr, args)
+        }
+    }
+    let id = app_state_directory_id(SETTINGS_ROW);
+    let dir = Directory::new(STATE_HANDLE, id);
+    // The table's read and the first write; from then on something was staged.
+    for at in 2..6 {
+        let mut state = state_dir();
+        save(&mut state, &german_1024()).unwrap();
+        let mut state = StateDir::new(Crashing(state.into_sys(), Some(at)), dir);
+        let mut app = App::new(german_1024(), true);
+        app.show(Page::Text);
+        app.choose(0);
+        let settings = app.take_save().expect("a save");
+        let saved = save(&mut state, &settings);
+        assert_eq!(
+            saved,
+            Err(Error::Failed(clean_slate_native_abi::status::STATUS_EIO)),
+            "{at}"
+        );
+        app.saved(saved.is_ok());
+        assert_eq!(
+            app.notice().unwrap().text.as_str(),
+            "Not saved: the choice lasts until Settings closes"
+        );
+        app.choose(1);
+        assert_eq!(app.take_save(), None, "nothing more is saved");
+        let mut sys = state.into_sys().0;
+        sys.restart_storage();
+        let mut state = StateDir::new(sys, dir);
+        assert_eq!(load(Some(&mut state)), (german_1024(), Source::Restored));
+    }
+}
+
 /// The issue's acceptance: a choice survives a reboot. The window saves it through the
 /// Settings row's read-write handle; at the next boot the `settings-apply` instance reads the
 /// same directory through a read-only one and sends it to the compositor.
