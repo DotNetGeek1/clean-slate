@@ -211,8 +211,14 @@ x86_64 = { version = "0.15.5", default-features = false, features = ["instructio
 [dev-dependencies]
 clean-slate-graphics = { path = "../graphics", features = ["fake"] }
 # #509: host tests run a folder handle's requests through the storage service's checks.
-clean-slate-block = { path = "../block", features = ["alloc"] }
+clean-slate-block = { path = "../block", features = ["alloc", "test-support"] }
 clean-slate-store = { path = "../store" }
+# #826: host tests run the programs' own saves through the object queue.
+clean-slate-documents = { path = "../documents" }
+clean-slate-nsh = { path = "../nsh" }
+clean-slate-runtime = { path = "../runtime" }
+clean-slate-settings = { path = "../settings" }
+clean-slate-supervisor = { path = "../supervisor" }
 # #446: host tests write packages and reseal them after a fault is injected.
 clean-slate-package = { path = "../package", features = ["alloc"] }
 sha2 = { version = "=0.10.9", default-features = false, features = ["force-soft"] }

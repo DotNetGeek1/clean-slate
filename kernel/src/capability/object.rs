@@ -80,6 +80,11 @@ mod lost;
 #[path = "object_lost_tests.rs"]
 mod lost_tests;
 
+/// #826: the programs' own saves, with the storage service ending at each of their requests.
+#[cfg(test)]
+#[path = "object_lost_saves.rs"]
+mod lost_saves;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotState {
     Free,
