@@ -1979,12 +1979,12 @@ FS3 storage service: progress and session ends under load, and on a full disk (#
 
 1. **What was added.** The cases Q3, Q7 and Q6, in two new boots of `cargo xtask test-slatefs-service`, which has 15 now. A script in the test kernel starts real programs beside one another, counts what the service does by its own calls, and prints the figures. The host judges them.
 2. **Q3, progress beside a large write.** One program writes 8 MiB in 128 requests. Meanwhile a second creates and reads small files, and a third only computes. At least 32 creates and reads are answered `Ok` during the write, none of the second program's requests is overtaken twice, and the third gets on in each quarter of the write.
-3. **Q7, many ends during a large write.** 60 programs, each with four temporaries, end in four rounds of 15, while two others write. Each end must be acknowledged within 64 completions: the bound of item 5 of "ADOPTED: housekeeping frees before it fences more, and takes turns (#747, #742)", with no older record and an end taken on delivery. It must also see at least six flushes that no client request made. That is two commits, the temporaries given up and the record removed, so an acknowledgement before the work is done is caught. Ends released together can count each other's commits; the rule takes the fewest of all 60, and the last end of a round has only its own. The second writer must have a write answered in each round.
-4. **Q6, ends on a full disk,** which is below the session-end reserve at the start. In both waves four programs with temporaries end and no request is made.
+3. **Q7, many ends during a large write.** 60 programs, each with four temporaries, end in four rounds of 15, while two others write. Each end must be acknowledged within 64 completions: the bound of item 5 of "ADOPTED: housekeeping frees before it fences more, and takes turns (#747, #742)", with no older record and an end taken on delivery. It must also see at least six flushes that no client request made: an end takes two commits, the temporaries given up and the record removed. So an end that is acknowledged before two commits outside a request is caught; which commits they were is not checked, and ends released together can count each other's. That it is acknowledged only once its own clean-up is durable is the host test `an_end_is_acknowledged_once_its_clean_up_is_durable` (`store/tests/slatefs_service_loop.rs`). The second writer must have a write answered in each round while an end of that round is not acknowledged yet (`fewest-peer`, at least 1).
+4. **Q6, ends on a full disk.** That means full for client programs: writes are refused. The disk starts below the session-end reserve, but the program that fills it deletes the spare files first, so the reserve of 256 + 64 pages is there when the ends run, in both waves. In each wave four programs with temporaries end and no request is made.
    - **Wave 1 has no fault** and covers the full disk. The ends are finished without a wait for the timer: a healthy full disk does not need it.
    - **Wave 2 covers the timer after read errors.** Every block read fails from right after the first end's own commit, until housekeeping was suspended, the other three ends came, and three timer periods passed. While reads fail nothing is written and nothing acknowledged. Then reads work again, and the timer alone gets all four finished.
    - Reads are failed, and not writes, because a failed write followed by failed reads can end in a volume that is not mounted again. A step that cannot read fails before it writes. A failing step makes about 12 reads, and the first page that fails is the one of the deferred list. The host proof is `ends_held_back_by_failing_reads_are_finished_by_the_timer` (`store/tests/slatefs_service_loop.rs`).
-5. **Measured** (Windows development host, release test kernel; six runs, five of them in a row, and one with all 32 logical processors kept busy; every run passed; CI's times are not in it yet):
+5. **Measured** (Windows development host, release test kernel; six runs, five of them in a row, and one with all 32 logical processors kept busy; every run passed; CI's times are not in it yet). These seven runs were made before `fewest-peer` was added. After that the lane ran twice in a row, 15 of 15 boots each time (224 and 238 s, builds included; an attempt just before them stopped at a compiler error that did not come back, before any boot), besides the two Q3 controls of item 6. The row of `fewest-peer` is from these later runs, where it was 7 each time, and the other figures of those two runs are within the ranges below, apart from wave 1 (0.17 and 0.19 s) and the boot of Q3 and Q7 (48.9 s in one):
 
 | | Six runs | Processors busy | Rule |
 |---|---|---|---|
@@ -1993,9 +1993,10 @@ FS3 storage service: progress and session ends under load, and on a full disk (#
 | Q3: most overtaking of one request | 0 or 1 | 1 | at most 1 |
 | Q3: units of computing in a quarter, fewest | 1,166 | 798 | 1 |
 | Q7: longest wait for an acknowledgement, in completions | 27 or 28 | 27 | at most 64 |
-| Q7: fewest flushes of its own | 6 | 6 | at least 6 |
+| Q7: fewest flushes outside a request before an acknowledgement | 6 | 6 | at least 6 |
 | Q7: ends finished with no idle step in between (`under-load`) | 60 of 60 | 60 of 60 | none |
 | Q7: writes of the stream, and of the second writer during ends | 520 and 35 | 520 and 35 | 128 and 4 |
+| Q7: the same of the second writer in the round with the fewest (`fewest-peer`) | 7, see above | not measured | at least 1 |
 | Q7: most sessions at once | 17 | 17 | at least 17 |
 | Q6: wave 1 | 0.14 to 0.16 s | 0.31 s | 30 s |
 | Q6: wave 2 | 3.1 to 3.2 s | 3.2 s | 30 s |
@@ -2014,12 +2015,17 @@ FS3 storage service: progress and session ends under load, and on a full disk (#
 | No end is acknowledged | Q7 fails: an end waited 128 completions |
 | The loop no longer calls `after_completion` | Q7 fails the same way, with none of the first 15 ends acknowledged |
 | The kernel hands out the newest request first | Q3 and Q7 **pass**. With two programs the order does not show; the rule on overtaking confirms the figure and is no test of the order |
+| The kernel's queue holds each request of Q3's second program back until the writer had 8 handed out | Q3 fails on two figures: 5 creates and 4 reads, under 32, and a request overtaken 8 times. Q7 in the same boot keeps its figures |
+| The scheduler always picks the first thread that can run, and the program that computes is the last | Q3 **passes**, with 1,193 units in the quarter with the fewest. It runs whenever the others wait. No small change was found that holds the computing program up for a quarter and leaves the rest going, so the rule on `units` has failed only in the judge's own test. It would catch a program that does not get on at all, and not an unfair share |
 
 7. **What this shows of #729.** The scheduled step after every 16th completion (`after_completion`) does the clean-up in a real guest: all 60 ends were finished by it alone, in each of the seven runs, and none is without it. The timer's tick is shown for a service without requests, after read errors. The tick under load is **not** shown by Q7.
 8. **Not shown.**
    - The progress of three or more storage programs, or the order among them. At most two make requests at once, for the two places ordinary programs have, so #808 cannot hold these cases up, and they say nothing about it.
    - A full table of 48 sessions in a guest: the host test `a_service_that_never_acknowledges_refuses_new_sessions_only` has that.
    - A healthy full disk that needs the timer: there is none.
+   - Ends while the volume is below the session-end reserve (item 4).
+   - What most files contain afterwards. The bytes of the large write, of the second writer in Q7 and of `fill.bin` are not read back, and the host's scrub checks the structure of the volume and not file contents. Only the second program's small files in Q3 and `own.bin` in Q6 are compared.
+   - How fast anything is: no time is judged in Q3, only printed, so a system that is slower throughout passes.
    - The tick under load, and clean-up under a queue that is guaranteed never to be empty: the host tests `the_timer_ticks_under_load_too` and `a_flood_of_refused_frames_does_not_hold_clean_up_back`, both in `store/tests/slatefs_service_loop.rs`.
 
 ## References
