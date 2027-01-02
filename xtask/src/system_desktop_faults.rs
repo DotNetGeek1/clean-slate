@@ -20,6 +20,7 @@ use crate::serial_input_lane::{
     accept_serial, receive_any, receive_until, spawn_serial_reader, tail, Received, SerialRead,
     MAX_RECEIVE_BYTES,
 };
+use crate::serial_port::note_recovered;
 use crate::system_boot::{
     desktop_qemu_args, desktop_qemu_args_with, start_shell_fixture_peer, system_vm_config,
 };
@@ -156,7 +157,7 @@ impl Session {
             None => None,
         };
         let stream = accept_serial(&listener, &mut child, deadline)?;
-        let writer = stream.try_clone()?;
+        let writer = stream.writer()?;
         let (tx, rx) = mpsc::channel();
         let reader = spawn_serial_reader(stream, tx);
         Ok(Self {
@@ -391,7 +392,13 @@ impl Session {
             self.flush_output(from);
         }
         if let Some(gone) = port_gone(received, &mut self.child)? {
-            return self.fail(gone);
+            let bad = first_bad(
+                &self.transcript,
+                &mut self.reboot.clone(),
+                &mut self.failures.clone(),
+                self.forbidden,
+            );
+            return self.fail(bad.map_or(gone.clone(), |bad| format!("{bad}; {gone}")));
         }
         if usable > checked {
             self.check_new(usable, waiting)?;
@@ -514,8 +521,10 @@ impl Session {
 
     /// Waits for QEMU to exit on its own (#375: the guest powered off) and returns its status,
     /// taking in the serial output until then and checking it as [`Self::wait`] does. QEMU
-    /// closing the serial port is expected here. As in the shared acceptance loop, the exit
-    /// counts only if it is seen before the timeout.
+    /// closing the serial port is expected here, and so is a reset whose output was recovered
+    /// ([`crate::serial_port`]), which ends every other wait; the port failing is not, as output
+    /// was lost then. As in the shared acceptance loop, the exit counts only if it is seen before
+    /// the timeout.
     ///
     /// QEMU's last output can still be on its way through the reader when its exit is seen, so
     /// the output is then taken until the reader reports the port closed, whenever it was read.
@@ -548,20 +557,21 @@ impl Session {
             let now = Instant::now();
             // The port should close with QEMU; do not wait for it forever.
             let last = exited.is_some_and(|(_, seen)| now >= until.max(seen + port_close_wait));
+            let mut received = Received::Open;
             if last {
                 // All the reader had read by now, however much: it ends at the first read after.
-                let received = receive_until(
+                received = receive_until(
                     &self.rx,
                     now,
                     Duration::ZERO,
                     usize::MAX,
                     &mut self.transcript,
                 );
-                if let Received::Deadline(Some(late)) = received {
+                if let Received::Deadline(Some(late)) = &received {
                     self.transcript.extend_from_slice(&late.bytes);
                 }
             } else if serial_open {
-                let mut received = receive_until(
+                received = receive_until(
                     &self.rx,
                     until,
                     POLL,
@@ -579,9 +589,17 @@ impl Session {
             } else {
                 std::thread::sleep(POLL);
             }
+            if let Received::Reset(error) = &received {
+                note_recovered(error);
+            }
             if self.transcript.len() > from {
                 self.flush_output(from);
                 self.check_new(self.transcript.len(), waiting)?;
+            }
+            if matches!(received, Received::Failed(_)) {
+                if let Some(gone) = port_gone(received, &mut self.child)? {
+                    return self.fail(format!("{gone} in {waiting:?}"));
+                }
             }
             if exited.is_none() && Instant::now() < until {
                 exited = self
@@ -711,7 +729,8 @@ mod tests {
     use crate::serial_input_lane::test_support::{
         keep_printing, read_at, running_child, LATE_FAILURES,
     };
-    use crate::serial_input_lane::{SerialRead, MAX_RECEIVE_BYTES};
+    use crate::serial_input_lane::{spawn_serial_reader, SerialRead, MAX_RECEIVE_BYTES};
+    use crate::serial_port::test_support::reset_port;
     use crate::{PreparedVm, ReapOnDrop};
 
     /// A process that exits at once. [`ReapOnDrop`] still owns it, and it does not
@@ -1207,6 +1226,88 @@ mod tests {
             .expect("QEMU exited in time");
         reader.join().expect("reader");
         assert_eq!(session.transcript(), "[PWR ] off slp_typ=0/0\n");
+    }
+
+    /// A session whose QEMU sent `sent`, logged `logged` and then ended, resetting the connection
+    /// before any of it was read. The reader is the real one.
+    fn reset_session(sent: &str, logged: &str, deadline: Instant) -> Session {
+        let mut child = ReapOnDrop(helper_child());
+        child.0.wait().expect("helper exit");
+        let (tx, mut session, _guest) = session(child, deadline);
+        session._reader = spawn_serial_reader(reset_port(sent, Some(logged)), tx);
+        session
+    }
+
+    const OFF: &str = "[PWR ] off slp_typ=0/0\n";
+
+    /// The guest's last lines, lost to a reset, are in the transcript; a line it never printed is
+    /// not, and a failure it printed among them fails the lane.
+    #[test]
+    fn a_wait_for_the_exit_sees_what_a_reset_lost() {
+        for logged in [format!("stopped\n{OFF}"), "stopped\n".to_owned()] {
+            let mut session = reset_session(&logged, &logged, Instant::now() + HOUR);
+            let exit = session.wait_for_exit("power-off", HOUR);
+            assert!(exit.expect("QEMU exited in time").success());
+            assert_eq!(session.transcript(), logged);
+            assert_eq!(session.transcript().contains(OFF), logged.contains(OFF));
+        }
+        let logged = format!("[X] FAIL boom\n{OFF}");
+        let mut session = reset_session(&logged, &logged, Instant::now() + HOUR);
+        let error = session.wait_for_exit("power-off", HOUR).unwrap_err();
+        assert!(error.to_string().contains("[X] FAIL boom"), "{error}");
+    }
+
+    /// A QEMU that ends right behind the line a wait for a running guest needs fails that wait every
+    /// time, though the line is recovered, and says what else the recovered output shows.
+    #[test]
+    fn recovered_output_completes_no_wait_for_a_running_guest() {
+        // In parallel, as each waits for the exit of a QEMU that here runs on.
+        thread::scope(|scope| {
+            for run in 0..40 {
+                scope.spawn(move || {
+                    let more = "[BOOT] more\n".repeat([0, 700][run % 2]);
+                    let failure = ["", "[X] FAIL boom\n"][run / 2 % 2];
+                    let lost = format!("ready\n{more}{failure}");
+                    let (tx, mut session, _guest) = session(running_child(), Instant::now() + HOUR);
+                    session._reader = spawn_serial_reader(reset_port("", Some(&lost)), tx);
+                    let waited = session.wait("ready", HOUR, &mut wants("ready\n"));
+                    let error = waited.expect_err("QEMU is gone").to_string();
+                    assert!(error.contains("connection was reset"), "{error}");
+                    assert!(error.contains("QEMU was still running"), "{error}");
+                    assert_eq!(
+                        error.contains("[X] FAIL boom\" printed"),
+                        !failure.is_empty()
+                    );
+                    assert_eq!(session.transcript(), lost);
+                });
+            }
+        });
+    }
+
+    /// Lost output that the log does not make good is not taken for a clean end, whatever QEMU's
+    /// status.
+    #[test]
+    fn a_wait_for_the_exit_fails_when_output_stays_lost() {
+        let mut child = ReapOnDrop(helper_child());
+        child.0.wait().expect("helper exit");
+        let (tx, mut session, _guest) = session(child, Instant::now() + HOUR);
+        session._reader = spawn_serial_reader(reset_port("", None), tx);
+        let error = session.wait_for_exit("power-off", HOUR).unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("was reset and output was lost"), "{error}");
+        assert!(error.contains("QEMU exited with"), "{error}");
+    }
+
+    /// What is recovered after a deadline completes no wait that had to end by it, and neither
+    /// does an exit seen after it.
+    #[test]
+    fn output_recovered_after_the_deadline_is_late() {
+        let mut late = reset_session(OFF, OFF, Instant::now());
+        let error = late.wait("off", HOUR, &mut wants(OFF)).unwrap_err();
+        assert!(!late.usable().ends_with(OFF.as_bytes()), "{error}");
+        let mut late = reset_session(OFF, OFF, Instant::now());
+        let error = late.wait_for_exit("power-off", HOUR).unwrap_err();
+        assert!(error.to_string().contains("only after it"), "{error}");
     }
 
     /// #421: the lane prints where a hung guest's CPU is, its stack pointer and CR2.

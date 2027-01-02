@@ -118,7 +118,9 @@ pub(crate) struct SweepReport {
     pub(crate) failed: usize,
 }
 
-/// Removes runtime vars copies in `dir` whose owner is gone.
+/// Removes runtime vars copies in `dir` whose owner is gone, and serial logs
+/// ([`crate::serial_port`]) that nothing was written to for as long as an
+/// unlocked copy is kept.
 ///
 /// Copies owned by a concurrent xtask in the same `target/` stay untouched.
 pub(crate) fn sweep_stale(dir: &Path, now: SystemTime) -> io::Result<SweepReport> {
@@ -134,6 +136,11 @@ pub(crate) fn sweep_stale(dir: &Path, now: SystemTime) -> io::Result<SweepReport
         let Some(name) = name.to_str() else {
             continue;
         };
+        if crate::serial_port::is_log(name) {
+            // No lock says whose it is, but the log of a live run keeps growing.
+            sweep_unlocked_copy(&entry.path(), now, &mut report);
+            continue;
+        }
         if !name.starts_with(RUNTIME_VARS_PREFIX) {
             continue;
         }
@@ -362,6 +369,23 @@ mod tests {
         assert_eq!(aged.removed, 1);
         assert!(!legacy.exists());
         assert!(unrelated.is_file(), "non-runtime files are never swept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A serial log outlives a run that was killed; one still written to is kept.
+    #[test]
+    fn sweep_removes_serial_logs_left_alone_for_long() {
+        let dir = scratch_dir("serial-log");
+        let (log, other) = (dir.join("com1.1234.4001.log"), dir.join("serial.log"));
+        for path in [&log, &other] {
+            fs::write(path, b"printed").expect("log");
+        }
+        let fresh = sweep_stale(&dir, SystemTime::now()).expect("sweep fresh");
+        assert_eq!((fresh.kept, log.is_file()), (1, true));
+        let later = SystemTime::now() + UNLOCKED_COPY_MIN_AGE + Duration::from_secs(1);
+        let aged = sweep_stale(&dir, later).expect("sweep aged");
+        assert_eq!((aged.removed, log.exists()), (1, false));
+        assert!(other.is_file(), "other logs are never swept");
         let _ = fs::remove_dir_all(&dir);
     }
 

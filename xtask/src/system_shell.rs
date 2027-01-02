@@ -664,7 +664,7 @@ fn drive(
     let deadline = Instant::now() + LANE_TIMEOUT;
     let mut child = ReapOnDrop(vm.qemu.spawn()?);
     let stream = accept_serial(listener, &mut child, deadline)?;
-    let mut writer = stream.try_clone()?;
+    let mut writer = stream.writer()?;
     let (tx, rx) = mpsc::channel();
     let _reader = spawn_serial_reader(stream, tx);
     converse(&rx, &mut writer, &mut child, &|| peer.counts(), deadline)
@@ -713,7 +713,7 @@ fn converse(
         let (expired, late) = match received {
             Received::Deadline(late) => (true, late),
             received => {
-                if let Some(gone) = port_gone(received, child)? {
+                if let Some(gone) = checks.port_gone(received, child, &transcript)? {
                     return fail(&transcript, gone);
                 }
                 (false, None)
@@ -749,7 +749,7 @@ fn converse(
                     // ([`validate`]) or fail the lane. It is read before the next step is typed,
                     // so it belongs before that one's output.
                     let (received, printed) = after_deadline(rx, late, &mut transcript);
-                    if let Some(gone) = port_gone(received, child)? {
+                    if let Some(gone) = checks.port_gone(received, child, &transcript)? {
                         return fail(&transcript, gone);
                     }
                     if let Some(bad) = checks.next_in(&transcript) {
@@ -828,6 +828,20 @@ impl OutputChecks {
         )
     }
 
+    /// [`port_gone`], after what [`Self::next_in`] finds in the output that came with the end.
+    pub(crate) fn port_gone(
+        &mut self,
+        received: Received,
+        child: &mut ReapOnDrop,
+        transcript: &[u8],
+    ) -> Result<Option<String>, XtaskError> {
+        let gone = port_gone(received, child)?;
+        Ok(gone.map(|gone| match self.next_in(transcript) {
+            Some(bad) => format!("{bad}; {gone}"),
+            None => gone,
+        }))
+    }
+
     pub(crate) fn require_kernel_banner(&self) -> Result<(), String> {
         self.reboot.require_kernel_banner()
     }
@@ -868,7 +882,7 @@ pub(crate) fn port_gone(
             "QEMU closed the serial port; QEMU {}",
             qemu_state(child)?
         )),
-        Received::Failed(error) => Some(format!(
+        Received::Failed(error) | Received::Reset(error) => Some(format!(
             "reading the serial port failed ({error}); QEMU {}",
             qemu_state(child)?
         )),
@@ -895,6 +909,7 @@ mod tests {
     use super::*;
     use crate::serial_input_lane::test_support::{read_at, running_child, LATE_FAILURES};
     use crate::serial_input_lane::SerialEvent;
+    use crate::serial_port::test_support::reset_port;
 
     /// Lines process `pid` wrote, as the console service labels them and the kernel tags them.
     fn con(pid: u64, lines: &[&str]) -> String {
@@ -1073,6 +1088,67 @@ mod tests {
         assert_eq!(typed, STEPS.len());
         assert_eq!(boundaries.len(), STEPS.len() + 1);
         assert!(transcript.ends_with(segments[STEPS.len()].as_bytes()));
+    }
+
+    /// Ends QEMU right behind the answer to the last step, which a reset loses and its log has.
+    struct CrashingGuest(Guest, &'static str);
+
+    impl Write for CrashingGuest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let step = self.0.typed.get();
+            if step + 1 < STEPS.len() {
+                return self.0.write(bytes);
+            }
+            self.0.typed.set(step + 1);
+            let lost = format!("{}{}", self.1, self.0.segments[step + 1]);
+            spawn_serial_reader(reset_port("", Some(&lost)), self.0.tx.clone());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_last_step_whose_answer_was_recovered_fails_every_time() {
+        let more: &str = "[BOOT] more\n".repeat(700).leak();
+        // In parallel, as each waits for the exit of a QEMU that here runs on.
+        std::thread::scope(|scope| {
+            for run in 0..40 {
+                scope.spawn(move || {
+                    let (tx, rx) = mpsc::channel();
+                    tx.send(read_at(&kernel_boot(), Instant::now())).unwrap();
+                    let typed = std::rc::Rc::new(std::cell::Cell::new(0));
+                    let guest = Guest {
+                        tx,
+                        segments: good_segments(),
+                        typed: typed.clone(),
+                    };
+                    let served = good_served();
+                    let counts = || {
+                        let served = &served[..typed.get()];
+                        FixtureCounts {
+                            fixture_a_answers: served.iter().map(|s| s.fixture_a_answers).sum(),
+                            http_responses: served.iter().map(|s| s.http_responses).sum(),
+                            ..FixtureCounts::default()
+                        }
+                    };
+                    let error = converse(
+                        &rx,
+                        &mut CrashingGuest(guest, ["", more][run % 2]),
+                        &mut running_child(),
+                        &counts,
+                        Instant::now() + Duration::from_secs(600),
+                    )
+                    .expect_err("QEMU is gone")
+                    .to_string();
+                    assert_eq!(typed.get(), STEPS.len());
+                    assert!(error.contains("connection was reset"), "{error}");
+                    assert!(error.contains("QEMU was still running"), "{error}");
+                });
+            }
+        });
     }
 
     /// A failure on the guest's unterminated last line, read with the final step's output, is

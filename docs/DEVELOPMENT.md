@@ -452,7 +452,7 @@ cargo test -p clean-slate-kernel serial_console
 cargo xtask test-serial-input
 ```
 
-`test-serial-input` (alias `serial-input`) builds the kernel with `serial-input-self-test`, which emits the `clean_slate_serial_console` cfg, the only build in which the COM1 receiver is compiled. It is the one lane whose COM1 is not `-serial stdio`: QEMU connects out to `tcp:127.0.0.1:<port>` on a listener xtask binds to an ephemeral loopback port, as the QMP driver does. Stdio is unusable for input on Windows: with QEMU 11.1.0, `\r` written to QEMU's piped stdin never reached the guest, and an eight-line 1 KiB burst arrived with five lines truncated and two missing, because the stdio backend drops bytes the guest's receive FIFO cannot take. The socket backend holds bytes back until the FIFO has room. The guest masks the local APIC timer, turns receive on, prints `[TTY ] ready`, and logs every console read as `[TTY ] read len=N hex=…`. The host types the script in `xtask/src/serial_input_lane.rs` (a plain line, backspace and delete, Ctrl-U, a 300-byte line, a burst of six lines in one write, a committed buffer filled while the reader is held, Ctrl-D on a non-empty and then an empty line), sending each step only after the previous step's records arrived. It then requires the echo and every record to match byte for byte, the final `[TTY ] stats` counters exactly (overruns and line errors zero), and in `[TTY ] irq` wakes equal to notifier calls and the most bytes one interrupt drained between 2 and the 16-byte budget. After `[TTY ] done` the host sends one BEL, which the guest waits for before the debug exit, so a socket reset at QEMU exit cannot cut off the transcript. The transcript is kept in `target/xtask-artifacts/serial-input/serial.log`. Discipline rules: [LINUX_PERSONALITY.md](LINUX_PERSONALITY.md#serial-console-input-218-s4).
+`test-serial-input` (alias `serial-input`) builds the kernel with `serial-input-self-test`, which emits the `clean_slate_serial_console` cfg, the only build in which the COM1 receiver is compiled. Like the other lanes that type on COM1, it does not use `-serial stdio`: QEMU connects out (`-chardev socket,id=com1,host=127.0.0.1,port=<port>,logfile=…` with `-serial chardev:com1`) to a listener xtask binds to an ephemeral loopback port, as the QMP driver does. Stdio is unusable for input on Windows: with QEMU 11.1.0, `\r` written to QEMU's piped stdin never reached the guest, and an eight-line 1 KiB burst arrived with five lines truncated and two missing, because the stdio backend drops bytes the guest's receive FIFO cannot take. The socket backend holds bytes back until the FIFO has room. The guest masks the local APIC timer, turns receive on, prints `[TTY ] ready`, and logs every console read as `[TTY ] read len=N hex=…`. The host types the script in `xtask/src/serial_input_lane.rs` (a plain line, backspace and delete, Ctrl-U, a 300-byte line, a burst of six lines in one write, a committed buffer filled while the reader is held, Ctrl-D on a non-empty and then an empty line), sending each step only after the previous step's records arrived. It then requires the echo and every record to match byte for byte, the final `[TTY ] stats` counters exactly (overruns and line errors zero), and in `[TTY ] irq` wakes equal to notifier calls and the most bytes one interrupt drained between 2 and the 16-byte budget. After `[TTY ] done` the host sends one BEL, which the guest waits for before the debug exit, so a socket reset at QEMU exit cannot cut off the transcript. The transcript is kept in `target/xtask-artifacts/serial-input/serial.log`. Discipline rules: [LINUX_PERSONALITY.md](LINUX_PERSONALITY.md#serial-console-input-218-s4).
 
 For #218 S3b, the default image with userspace init:
 
@@ -871,7 +871,7 @@ Two intermittent problems hit local builds and QEMU lanes on the Windows develop
 
 It points at code the change did not touch, often in a dependency, and the same command builds the same tree when run again. Retry the same command; under load it can take several attempts. A different case with a similar effect: when an earlier build ran out of disk space, the build cache can be left damaged so that one crate keeps failing to build; `cargo clean -p <crate>` for that crate has helped.
 
-**QEMU dies during a lane ([#251](https://github.com/DotNetGeek1/clean-slate/issues/251)).** The lane fails with `reading the serial port failed (An existing connection was forcibly closed by the remote host. (os error 10054))`, QEMU's exit code is `0` or `0xc0000005` (an access violation in QEMU), and the transcript tail the lane prints is cut off mid-line with no guest `[FAIL]` line. With exit code `0` it typically happens at guest power-off, while the lane waits for the shutdown lines; `0xc0000005` has also been seen earlier in a boot. It is more frequent when the machine is busy. Re-run the same lane.
+**QEMU dies during a lane ([#251](https://github.com/DotNetGeek1/clean-slate/issues/251)).** The lane fails with `reading the serial port failed (An existing connection was forcibly closed by the remote host. (os error 10054))`, or with `QEMU closed the serial port`, QEMU's exit code is `0xc0000005` (an access violation in QEMU), and the transcript the lane prints ends with no guest `[FAIL]` line. Re-run the same lane. With exit code `0`, at the guest's power-off, this was not QEMU dying but Windows dropping the end of its output; the lanes now recover that (`SerialPort`, under the acceptance loops' deadlines below), so such a failure is not one to re-run but to look into.
 
 A build or lane that passed only on a retry, or a failure you cannot place, is settled by CI on Linux: push the commit and read the job that runs it (for a lane, the acceptance shard that `bash scripts/run-tests.sh --exhaustive --list --shard I/4` lists it in).
 
@@ -1134,6 +1134,23 @@ forbids or a closed serial port fails the lane whenever the loop takes it in, on
 port may close where QEMU's exit is what is awaited: in `Session::wait_for_exit`, and in
 `test-serial-input` once the `done` record has arrived. (`run_session` checks its output once QEMU
 has ended, and expects both readers to end with it.)
+
+QEMU ends without closing its serial socket, and Windows then resets the connection and drops what
+the reader had not read yet: the guest's last lines. QEMU therefore logs COM1 to a file too
+(`-chardev socket,…,logfile=target/com1.<pid>.<port>.log`), and `SerialPort`
+(`xtask/src/serial_port.rs`) takes the rest from there after a reset, once QEMU has closed the log.
+What came over the socket must be exactly how the log begins. The rest reaches the loop together with
+the reset, as one event. It counts only where QEMU's exit is what is awaited; the lane then prints
+`[COM1] the serial connection was reset; N lost bytes recovered from QEMU's log`. Any other wait that
+takes the event saves the rest, checks it for failures, and fails with the reset and QEMU's state,
+even if the line it waits for was recovered: QEMU was to run on. A wait that sees QEMU's exit before
+the reset fails with the exit, and does not take what was lost. A step that has timed out in the two
+`converse` loops or `exchange` fails with the timeout, and what was lost is saved but not checked. If
+the log does not fit, is missing or stays open for 5 s, the
+wait for the exit fails too: `the serial connection was reset and output was lost`. This covers every
+lane with COM1 on a socket. The lanes with COM1 on `-serial stdio` read a pipe, which keeps what was
+written to it. Logs that a killed xtask leaves behind are swept after an hour, with the stale OVMF
+vars copies.
 
 When the pass that decides a step or a wait finds its time up and nothing read in time left, the
 loop also takes what is queued behind that point before it types the next step or passes. None of

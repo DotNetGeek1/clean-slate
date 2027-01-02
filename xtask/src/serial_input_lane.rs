@@ -1,8 +1,8 @@
 //! `test-serial-input` (#218 S4): COM1 receive, the canonical line discipline and its echo,
 //! driven by bytes the host sends to the guest's serial port.
 //!
-//! COM1 is a TCP socket for this lane only (`-serial tcp:127.0.0.1:PORT`, QEMU connecting out
-//! to a loopback listener xtask binds on port 0, as the QMP endpoint does). Piped stdin is not
+//! COM1 is a TCP socket ([`crate::serial_port`], QEMU connecting out to a loopback listener
+//! xtask binds on port 0, as the QMP endpoint does). Piped stdin is not
 //! usable: QEMU's Windows stdio backend drops every `\r` it reads from a pipe, and discards a
 //! byte whenever the guest's receive FIFO is full instead of applying backpressure. The socket
 //! backend only reads the socket while the FIFO has room.
@@ -14,7 +14,7 @@
 
 use std::fmt::Write as _;
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::process::{ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -22,6 +22,8 @@ use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
 use crate::marker_spec::{note_searched, GuestFailureScan};
+use crate::serial_port::{lost_to, note_recovered, SerialPort};
+use crate::system_shell::qemu_state;
 use crate::{
     announce_qemu_version, prepare_vm, xtask_artifact_root, ReapOnDrop, VmLaunchConfig, XtaskError,
     QEMU_DEBUG_EXIT_SUCCESS,
@@ -418,6 +420,9 @@ pub(crate) enum Received {
     Deadline(Option<Late>),
     Closed,
     Failed(std::io::Error),
+    /// A reset ended the port; the output it lost is in the transcript. It counts only for a wait
+    /// for QEMU's own exit: every other wait fails, whatever that output completes.
+    Reset(std::io::Error),
     ReaderStopped,
 }
 
@@ -498,7 +503,13 @@ fn take_queued<R: Into<SerialRead>>(
             }
             SerialEvent::Bytes(bytes) => transcript.extend_from_slice(&bytes),
             SerialEvent::Closed => return Received::Closed,
-            SerialEvent::Failed(error) => return Received::Failed(error),
+            SerialEvent::Failed(error) => {
+                let Some(lost) = lost_to(&error) else {
+                    return Received::Failed(error);
+                };
+                transcript.extend_from_slice(lost);
+                return Received::Reset(error);
+            }
         }
         if transcript.len() - start >= limit {
             return Received::Open;
@@ -545,7 +556,8 @@ pub(crate) fn accept_serial(
     listener: &TcpListener,
     child: &mut ReapOnDrop,
     deadline: Instant,
-) -> Result<TcpStream, XtaskError> {
+) -> Result<SerialPort, XtaskError> {
+    let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
     loop {
         match listener.accept() {
@@ -556,7 +568,7 @@ pub(crate) fn accept_serial(
                     )));
                 }
                 stream.set_nonblocking(false)?;
-                return Ok(stream);
+                return Ok(SerialPort::new(stream, port));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(XtaskError::Io(error)),
@@ -606,14 +618,25 @@ fn save_transcript(transcript: &[u8]) -> Result<(), XtaskError> {
 }
 
 /// Takes the output still queued once QEMU is gone, for the checks of the whole transcript.
-fn drain_queued(rx: &mpsc::Receiver<SerialRead>, transcript: &mut Vec<u8>) {
-    while let Ok(SerialRead {
-        event: SerialEvent::Bytes(bytes),
-        ..
-    }) = rx.try_recv()
-    {
-        transcript.extend_from_slice(&bytes);
+fn drain_queued(
+    rx: &mpsc::Receiver<SerialRead>,
+    transcript: &mut Vec<u8>,
+) -> Result<(), std::io::Error> {
+    while let Ok(SerialRead { event, .. }) = rx.try_recv() {
+        match event {
+            SerialEvent::Bytes(bytes) => transcript.extend_from_slice(&bytes),
+            SerialEvent::Closed => break,
+            SerialEvent::Failed(error) => {
+                let Some(lost) = lost_to(&error) else {
+                    return Err(error);
+                };
+                note_recovered(&error);
+                transcript.extend_from_slice(lost);
+                break;
+            }
+        }
     }
+    Ok(())
 }
 
 /// Echoes `late`, the first output read after a wait's deadline, and what is queued behind it,
@@ -681,7 +704,14 @@ fn exchange(
                     tail(transcript)
                 )))
             }
-            Received::Failed(error) => break Err(XtaskError::Io(error)),
+            Received::Failed(error) | Received::Reset(error) => {
+                let failure = failures.next_in(transcript);
+                let failure = failure.map_or(String::new(), |line| format!("{line:?} printed; "));
+                break Err(XtaskError::Validation(format!(
+                    "serial input: {failure}reading the serial port failed ({error}); tail {:?}",
+                    tail(transcript)
+                )));
+            }
             Received::ReaderStopped => {
                 break Err(XtaskError::Validation(
                     "serial input: serial reader stopped".to_owned(),
@@ -746,7 +776,7 @@ pub(crate) fn run() -> Result<(), XtaskError> {
     let mut child = ReapOnDrop(vm.qemu.spawn()?);
     let stream = accept_serial(&listener, &mut child, deadline)?;
     drop(listener);
-    let mut writer = stream.try_clone()?;
+    let mut writer = stream.writer()?;
     let (tx, rx) = mpsc::channel();
     let reader = spawn_serial_reader(stream, tx);
 
@@ -756,14 +786,16 @@ pub(crate) fn run() -> Result<(), XtaskError> {
         Ok(start) => start,
         Err(error) => {
             let _ = save_transcript(&transcript);
+            println!("\n[TTY ] QEMU {}", qemu_state(&mut child)?);
             return Err(error);
         }
     };
     let status = wait_for_exit(&mut child)?;
     drop(writer);
     let _ = reader.join();
-    drain_queued(&rx, &mut transcript);
+    let drained = drain_queued(&rx, &mut transcript);
     save_transcript(&transcript)?;
+    drained?;
     if status.code() != Some(QEMU_DEBUG_EXIT_SUCCESS) {
         return Err(XtaskError::Validation(format!(
             "serial input: QEMU exited with {status}, expected debug-exit success"
@@ -841,6 +873,7 @@ mod tests {
     use super::*;
     use crate::guest_reboot::KERNEL_BOOT_BANNER;
     use crate::marker_spec::SEARCHED;
+    use crate::serial_port::test_support::reset_port;
 
     const POLL: Duration = Duration::from_millis(50);
 
@@ -937,6 +970,33 @@ mod tests {
             "{error}"
         );
         assert_eq!(sent, [0u8; 0]);
+    }
+
+    /// A QEMU that ended before the host acknowledged `done` is not one that ran to its end, though
+    /// the whole output is recovered. After the acknowledgement it is, and the output counts.
+    #[test]
+    fn recovered_output_counts_after_the_exchange_only() {
+        for more in ["", &"[BOOT] more\n".repeat(700)] {
+            let lost = format!("{BOOTED}{DONE}\n{more}");
+            for _ in 0..20 {
+                let (tx, rx) = mpsc::channel();
+                let reader = spawn_serial_reader(reset_port("", Some(&lost)), tx);
+                let mut transcript = Vec::new();
+                let deadline = Instant::now() + Duration::from_secs(600);
+                let mut sent = Vec::new();
+                let result = exchange(&rx, &mut sent, &script(), deadline, &mut transcript);
+                let error = result.expect_err("QEMU is gone").to_string();
+                assert!(error.contains("connection was reset"), "{error}");
+                assert_eq!((sent, transcript), (Vec::new(), lost.clone().into_bytes()));
+                reader.join().expect("reader");
+            }
+            let (tx, rx) = mpsc::channel();
+            let reader = spawn_serial_reader(reset_port("", Some(&lost)), tx);
+            reader.join().expect("reader");
+            let mut transcript = Vec::new();
+            drain_queued(&rx, &mut transcript).expect("recovered");
+            assert_eq!(transcript, lost.as_bytes());
+        }
     }
 
     /// `ready` and `done` count wherever a read splits them.

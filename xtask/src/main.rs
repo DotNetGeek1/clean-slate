@@ -43,6 +43,7 @@ mod personality_boundary;
 mod qmp;
 mod raster_font;
 mod serial_input_lane;
+mod serial_port;
 mod slatefs_deps;
 // #550, #719: the memory gate's command.
 mod slatefs_memory_gate;
@@ -3714,8 +3715,8 @@ struct VmLaunchConfig {
     /// Arguments after the standard device set (`-fw_cfg`, a VirtIO-GPU). Empty leaves the
     /// command unchanged.
     extra_args: Vec<String>,
-    /// COM1 on a loopback socket QEMU connects out to, instead of stdio; only the serial input
-    /// lane sets it.
+    /// COM1 on a loopback socket QEMU connects out to ([`serial_port`]), instead of stdio; only the
+    /// lanes that type on it set it.
     serial_tcp_port: Option<u16>,
 }
 
@@ -3850,8 +3851,11 @@ fn qemu_command(
         None => "q35".to_owned(),
     };
     let serial = match config.serial_tcp_port {
-        Some(port) => format!("tcp:127.0.0.1:{port}"),
-        None => "stdio".to_owned(),
+        Some(port) => {
+            qemu.arg("-chardev").arg(serial_port::chardev(port));
+            "chardev:com1"
+        }
+        None => "stdio",
     };
     qemu.arg("-machine")
         .arg(machine)
