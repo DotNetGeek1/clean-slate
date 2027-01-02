@@ -25,10 +25,9 @@
 //!
 //! **Storage crash in a save (#826).** Ctrl-E (`0x05`) and Ctrl-F (`0x06`) ask for the live
 //! storage service to fault at a point of the serial shell's next save: Ctrl-E as it answers the
-//! shell's second good `WRITE_AT` since, Ctrl-F as it takes the shell's next `COMMIT`, which is
-//! not carried out. The syscall it is in returns to address 0, as above. The line says how many
-//! good commits, anyone's, there were since the shell's first such write: with none the shell's
-//! file on the disk is as it was. Each client that lost changes, in this crash or any other, has
+//! shell's second good `WRITE_AT` since, Ctrl-F as it takes the shell's next `RENAME`, which is
+//! not carried out (#828: it ends a copy). The syscall it is in returns to address 0, as above. The
+//! line says how many good commits, anyone's, there were since the shell's first such write. Each client that lost changes, in this crash or any other, has
 //! a line of its own (`[HOOK] storage loss client=PID`): it is refused once and may end for it,
 //! as the audit service does.
 //!
@@ -76,7 +75,7 @@
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 use clean_slate_capability::{AuditEvent, AuditKind, HolderId, ResourceClass, ResourceRef, Rights};
-use clean_slate_native_abi::object::{OBJECT_OP_COMMIT, OBJECT_OP_WRITE_AT, OBJECT_STATUS_OK};
+use clean_slate_native_abi::object::{OBJECT_OP_RENAME, OBJECT_OP_WRITE_AT, OBJECT_STATUS_OK};
 use clean_slate_native_abi::service_ready::{ServiceReadyResult, INIT_BOOT_SETTLED_DETAIL};
 use clean_slate_port::PortError;
 use clean_slate_service_fixtures::manifest::Start;
@@ -161,7 +160,7 @@ const DISPLAY_MODE_BYTE: u8 = 0x16;
 
 /// Ctrl-E and Ctrl-F: fault the storage service in the middle of the serial shell's save (#826).
 const STORAGE_FAULT_AT_WRITE_BYTE: u8 = 0x05;
-const STORAGE_FAULT_AT_COMMIT_BYTE: u8 = 0x06;
+const STORAGE_FAULT_AT_RENAME_BYTE: u8 = 0x06;
 /// The byte whose fault is asked for; 0 for none.
 static STORAGE_FAULT_ARMED: AtomicU8 = AtomicU8::new(0);
 /// Since it was asked for: the shell's good `WRITE_AT`s, and the good commits after the first.
@@ -183,7 +182,7 @@ static AUDIT_FLOOD_COMMIT: AtomicBool = AtomicBool::new(false);
 /// Printed once COM1 receive is on, so every transcript says which build produced it.
 pub(crate) fn announce() {
     kernel_log_fmt(format_args!(
-        "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service, Ctrl-] the compositor, Ctrl-^ the desktop shell, Ctrl-_ the app, Ctrl-X the console service, Ctrl-Y the audit service, Ctrl-T the terminal, Ctrl-W the terminal's shell; Ctrl-A queues an audit denial, Ctrl-B commits them; Ctrl-V sets the smallest other display mode; Ctrl-N mutes the console service's health reports; Ctrl-E faults the storage service at the shell's second write, Ctrl-F at its commit\n"
+        "[HOOK] system-test-hooks build: Ctrl-\\ on COM1 faults the network service, Ctrl-] the compositor, Ctrl-^ the desktop shell, Ctrl-_ the app, Ctrl-X the console service, Ctrl-Y the audit service, Ctrl-T the terminal, Ctrl-W the terminal's shell; Ctrl-A queues an audit denial, Ctrl-B commits them; Ctrl-V sets the smallest other display mode; Ctrl-N mutes the console service's health reports; Ctrl-E faults the storage service at the shell's second write, Ctrl-F at its rename\n"
     ));
 }
 
@@ -200,7 +199,7 @@ pub(crate) fn observe_received_byte(byte: u8) {
         AUDIT_FLOOD_COMMIT_BYTE => AUDIT_FLOOD_COMMIT.store(true, Ordering::Relaxed),
         DISPLAY_MODE_BYTE => DISPLAY_MODE_REQUESTED.store(true, Ordering::Relaxed),
         HEALTH_MUTE_BYTE => HEALTH_MUTE_REQUESTED.store(true, Ordering::Relaxed),
-        STORAGE_FAULT_AT_WRITE_BYTE | STORAGE_FAULT_AT_COMMIT_BYTE => {
+        STORAGE_FAULT_AT_WRITE_BYTE | STORAGE_FAULT_AT_RENAME_BYTE => {
             STORAGE_SHELL_WRITES.store(0, Ordering::Relaxed);
             STORAGE_COMMITS.store(0, Ordering::Relaxed);
             STORAGE_FAULT_ARMED.store(byte, Ordering::Relaxed);
@@ -237,11 +236,11 @@ fn is_serial_shell(client: u64) -> bool {
 
 /// The storage service `server` takes `client`'s request `op` (#826).
 pub(crate) fn on_storage_request(server: u64, client: u64, op: u64) {
-    if STORAGE_FAULT_ARMED.load(Ordering::Relaxed) == STORAGE_FAULT_AT_COMMIT_BYTE
-        && op == OBJECT_OP_COMMIT
+    if STORAGE_FAULT_ARMED.load(Ordering::Relaxed) == STORAGE_FAULT_AT_RENAME_BYTE
+        && op == OBJECT_OP_RENAME
         && is_serial_shell(client)
     {
-        fault_storage(server, "commit");
+        fault_storage(server, "rename");
     }
 }
 
