@@ -68,9 +68,9 @@ use clean_slate_runtime::buffer::SharedBuffer;
 use clean_slate_runtime::picker::{verified_file, PickedFile};
 use clean_slate_runtime::port::WorkSet;
 use clean_slate_runtime::storage::{Directory, Folder, Object, Replaced};
-use clean_slate_runtime::{Error, Syscalls};
+use clean_slate_runtime::{clock, Error, Syscalls};
 
-use crate::stop::{Step, StopCalls};
+use crate::stop::{Step, StopCalls, REFUSAL_MARGIN_NS};
 
 /// The file a save writes before it replaces the one it saves (#573), beside it in the
 /// Documents folder. Documents never lists it, and never makes or renames a file of its own to
@@ -102,10 +102,9 @@ pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
 /// A rescue save at a stop that could not give the text its name (#823): the whole text is
 /// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
-/// saved is as it was. 0 is no status, so nothing else fails so.
-///
-/// Not so when the storage service restarted during the save (#826): what was staged is gone
-/// then, the commit can answer OK all the same, and the file can hold zeros or nothing.
+/// saved is as it was. 0 is no status, so nothing else fails so. When a crash of the storage
+/// service lost staged text of the save, the commit fails (#826): the save then fails with the
+/// rename's error, and is never this.
 pub const SAVE_KEPT: Error = Error::Failed(0);
 
 /// What the app needs from its folder. Every call reads the folder afresh: the native shell
@@ -212,6 +211,20 @@ impl<S: Syscalls> DocStore<S> {
     /// ([`SAVE_KEPT`]).
     pub fn stop_by(&mut self, deadline_ns: Option<u64>, work: WorkSet, idle_bit: u32) -> bool {
         self.sys.stop_by(deadline_ns, work, idle_bit)
+    }
+
+    /// Takes the error the kernel may still owe the app for an earlier crash of the storage
+    /// service (#826), so that the rescue that follows is not refused for it: one commit, whose
+    /// answer is ignored. Called at a stop with a text to save, before [`Self::stop_by`]; it does
+    /// nothing when too little time is left (`stop::REFUSAL_MARGIN_NS`) or the time is not known.
+    pub fn take_old_refusal(&mut self, deadline_ns: Option<u64>) {
+        let in_time = deadline_ns.is_some_and(|deadline_ns| {
+            clock::monotonic(&mut self.sys)
+                .is_ok_and(|now| now < deadline_ns.saturating_sub(REFUSAL_MARGIN_NS))
+        });
+        if in_time {
+            let _ = self.dir.commit(&mut self.sys);
+        }
     }
 
     /// Stages `data` from the start of `object`.

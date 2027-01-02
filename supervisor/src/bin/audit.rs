@@ -330,7 +330,7 @@ pub extern "C" fn _start() -> ! {
     // #686: a damaged segment is removed only once the console has accepted both of its loss
     // lines; a refused send ends the open with the segment in place, and the restart says it
     // again. The loss is not recorded in the store itself.
-    let opened = AuditStore::open_reporting(&mut Kernel, directory, |name, damage, bytes| {
+    let opened = AuditStore::open_at_start(&mut Kernel, directory, |name, damage, bytes| {
         let mut sent = Ok(());
         loss_lines(name, damage, bytes, &mut |line: &str| {
             if sent.is_ok() {

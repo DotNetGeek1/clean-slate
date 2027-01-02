@@ -253,6 +253,7 @@ version = "0.0.1"
 dependencies = [
  "clean-slate-block",
  "clean-slate-capability",
+ "clean-slate-documents",
  "clean-slate-elf",
  "clean-slate-graphics",
  "clean-slate-linux-abi",
@@ -267,7 +268,9 @@ dependencies = [
  "clean-slate-sdk-build",
  "clean-slate-service-fixtures",
  "clean-slate-service-lifecycle",
+ "clean-slate-settings",
  "clean-slate-store",
+ "clean-slate-supervisor",
  "sha2",
  "uefi",
  "uefi-raw",

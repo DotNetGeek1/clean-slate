@@ -334,13 +334,55 @@ pub struct GuestFailureScan {
     line_start: usize,
     /// How much was searched for line ends.
     scanned: usize,
+    /// The next failure line with this text in it was asked for ([`Self::expect_once`]).
+    expected: Option<String>,
+    /// The lines passed for that.
+    passed: Vec<String>,
 }
 
 impl GuestFailureScan {
     /// The first complete failure line in `transcript[..]` not reported before. `transcript`
     /// must be the same buffer, only grown, on every call.
     pub fn next_in(&mut self, transcript: &[u8]) -> Option<String> {
-        first_guest_failure_in_bytes(&transcript[self.next_lines(transcript)], false)
+        let lines = self.next_lines(transcript);
+        note_searched(lines.len());
+        let text = String::from_utf8_lossy(&transcript[lines]);
+        complete_lines(&text, false).lines().find_map(|line| {
+            let failure = guest_failure(line)?;
+            if self
+                .expected
+                .take_if(|text| line.contains(text.as_str()))
+                .is_some()
+            {
+                self.passed.push(line.to_owned());
+                return None;
+            }
+            Some(failure.to_owned())
+        })
+    }
+
+    /// The first failure line in the whole of `transcript`, its unterminated last line included,
+    /// but for those [`Self::next_in`] passed.
+    pub fn first_in_all(&self, transcript: &[u8]) -> Option<String> {
+        if self.passed.is_empty() {
+            return first_guest_failure_in_bytes(transcript, true);
+        }
+        let mut passed = self.passed.clone();
+        let text = String::from_utf8_lossy(transcript);
+        complete_lines(&text, true).lines().find_map(|line| {
+            let failure = guest_failure(line)?;
+            if let Some(at) = passed.iter().position(|passed| passed == line) {
+                passed.swap_remove(at);
+                return None;
+            }
+            Some(failure.to_owned())
+        })
+    }
+
+    /// From now on one failure line with `text` in it is no failure, the first; with `None`,
+    /// every one is again.
+    pub fn expect_once(&mut self, text: Option<String>) {
+        self.expected = text;
     }
 
     /// [`unexpected_guest_failure`] without the tail, over the complete lines of `output` not
@@ -496,6 +538,33 @@ mod tests {
             unexpected_guest_failure("[BOOT] ok\nx[FAIL] injected\r\n[M1  ] PASS\n", set, false),
             Some("[FAIL] injected".to_owned())
         );
+    }
+
+    #[test]
+    fn a_scan_passes_the_one_failure_line_it_was_told_of_once() {
+        let line = "console pid=8: [ADT ] FAIL store write status=0x5\n";
+        let text = format!("{line}{line}");
+        let failed = Some("[ADT ] FAIL store write status=0x5".to_owned());
+        let expect = |text: &str| {
+            let mut scan = GuestFailureScan::default();
+            scan.expect_once(Some(text.to_owned()));
+            scan
+        };
+        let mut scan = expect("pid=8: [ADT ] FAIL store write");
+        assert_eq!(scan.next_in(line.as_bytes()), None);
+        assert_eq!(scan.first_in_all(line.as_bytes()), None);
+        let cut = format!("{line}[X] FAIL");
+        assert_eq!(
+            scan.first_in_all(cut.as_bytes()).as_deref(),
+            Some("[X] FAIL")
+        );
+        assert_eq!(scan.first_in_all(text.as_bytes()), failed, "the second one");
+        assert_eq!(scan.next_in(text.as_bytes()), failed, "the second one");
+        let mut scan = expect("pid=9: [ADT ] FAIL store write");
+        assert_eq!(scan.next_in(line.as_bytes()), failed, "another process's");
+        let mut scan = expect("pid=8: [ADT ] FAIL store write");
+        scan.expect_once(None);
+        assert_eq!(scan.next_in(line.as_bytes()), failed, "no longer");
     }
 
     #[test]

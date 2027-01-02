@@ -21,9 +21,21 @@
 //! stop: a save whose rename was given up on, or failed, commits it, and the next start keeps it
 //! under a name the person sees (`store::SAVE_KEPT`). That is one request, sent first, and each
 //! request waited 57 ms (median) for a place: 150 ms are mostly enough. Without a place the text
-//! is durable at the next commit, anyone's. All this holds unless the storage service restarts
-//! during the save, which drops what was staged (#826). For a file from elsewhere two more
-//! requests remove the empty file made for it, which often do not fit in.
+//! is durable at the next commit, anyone's. All this holds unless a crash of the storage service
+//! loses staged text: the commit then fails (#826), the save says that the text was not kept, and
+//! the temporary file can be left. It is empty then, or, when another program committed during the
+//! save, it holds what was staged by that commit: zeros, or part of the text with zeros after it.
+//! For a file from elsewhere two more requests remove the empty file made for it, which often do
+//! not fit in.
+//!
+//! **An old refusal is taken first (#826).** After a crash of the storage service the kernel
+//! refuses the next change of a program that was given an answer while something was not durable.
+//! When that crash was before the stop, the refused change would be the rescue's first, and the
+//! text would be lost for a crash it had nothing to do with. So with a text to save, and before
+//! the rescue begins, `DocStore::take_old_refusal` sends one commit and ignores its answer. It is
+//! sent once, a busy queue's refusal included, and not when less than [`REFUSAL_MARGIN_NS`] is
+//! left: where nothing is to be refused it costs what any commit does, the time of one of the
+//! rescue's own two (58 ms median, 163 ms for 9 of 10).
 //!
 //! A save given up on during its writes removes the temporary file, which holds part of the text:
 //! 350 ms for two requests, or four for a file from elsewhere, mostly enough. Both removals are
@@ -41,10 +53,14 @@ pub const RETRY_NS: u64 = 1_000_000;
 pub const RENAME_MARGIN_NS: u64 = 400_000_000;
 pub const CLEANUP_MARGIN_NS: u64 = 200_000_000;
 pub const EXIT_MARGIN_NS: u64 = 50_000_000;
+/// With less time than this left, the commit that takes an old refusal is not sent: the rescue
+/// needs it.
+pub const REFUSAL_MARGIN_NS: u64 = SERVICE_STOP_GRACE_NS * 3 / 4;
 const _: () = assert!(
     EXIT_MARGIN_NS < CLEANUP_MARGIN_NS
         && CLEANUP_MARGIN_NS < RENAME_MARGIN_NS
         && RENAME_MARGIN_NS < SERVICE_STOP_GRACE_NS / 2
+        && RENAME_MARGIN_NS < REFUSAL_MARGIN_NS
 );
 
 /// What a save is doing, which decides how long a refused request is sent again.

@@ -166,6 +166,10 @@ fn attached(
                 // #823: the store sends a refused request again until shortly before the
                 // deadline, and then lets no further try of the save begin.
                 let deadline = process::stop_requested(&mut Kernel).ok().flatten();
+                // #826: an error owed for an earlier crash of storage is not the rescue's.
+                if session.app().is_dirty() {
+                    store.take_old_refusal(deadline);
+                }
                 let keeps_trying = store.stop_by(deadline, work, IDLE_BIT);
                 // #665: without that, a busy storage queue gets a few short waits before the
                 // text is given up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at

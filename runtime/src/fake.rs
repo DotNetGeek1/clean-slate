@@ -55,6 +55,14 @@ pub const CLIENT: HolderId = HolderId(2);
 /// The first pid [`FakeKernel::connect_other`] gives other clients.
 pub const OTHER_CLIENTS: u64 = 100;
 
+/// Whether the v1 request `op` changes the store.
+fn changes(op: u64) -> bool {
+    !matches!(
+        op,
+        OBJECT_OP_READ_AT | OBJECT_OP_LIST | OBJECT_OP_LOOKUP | OBJECT_OP_OPEN_FOLDER
+    )
+}
+
 struct Buffer {
     handle: u64,
     bytes: Vec<u8>,
@@ -79,6 +87,15 @@ struct TreeEntry {
     epoch: u64,
 }
 
+/// Whether the caller lost staged changes, and was told by an `EIO` (#826).
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum FakeLost {
+    #[default]
+    No,
+    Untold,
+    Told,
+}
+
 /// The fake's object capability (syscall 8): grants, objects and completed requests.
 #[derive(Default)]
 struct FakeObjects {
@@ -99,6 +116,10 @@ struct FakeObjects {
     budget: Option<usize>,
     /// Writes still to fail with `EIO`, from the next one on (#624).
     failing_writes: usize,
+    /// #826: the caller was given an answer since something was staged and not committed.
+    unsaved: bool,
+    /// #826: whether the caller lost changes in a crash ([`FakeKernel::crash_storage`]).
+    lost: FakeLost,
     next_request: u64,
     /// `(request id, poll result, bytes read)`.
     done: Vec<(u64, u64, Vec<u8>)>,
@@ -483,14 +504,59 @@ impl FakeKernel {
         self.objects.gone.push(id);
     }
 
-    /// The storage service restarted, or the machine rebooted: everything staged since the
-    /// last commit is forgotten, and buffers and requests are gone with the old process.
+    /// The machine rebooted, or a program is newly started after the storage service was:
+    /// everything staged since the last commit is forgotten, and buffers and requests are gone with
+    /// the old process, as is an error the kernel owed it for lost changes (#826). A storage crash
+    /// under a program that lives on is [`Self::crash_storage`].
     pub fn restart_storage(&mut self) {
         for object in &mut self.objects.objects {
             object.staged = object.committed.clone();
         }
         self.objects.done.clear();
         self.buffers.clear();
+        self.objects.unsaved = false;
+        self.objects.lost = FakeLost::No;
+    }
+
+    /// The storage service crashed and was started again, and the caller lives on (#826):
+    /// everything staged since the last commit is forgotten. When the caller had been answered
+    /// since, the kernel refuses its next change with `EIO`, and then its commits until a change
+    /// succeeds, as for a real one (`native-abi/src/object.rs`). A request is served when it is
+    /// submitted here, so none is ever in service at the crash.
+    pub fn crash_storage(&mut self) {
+        for object in &mut self.objects.objects {
+            object.staged = object.committed.clone();
+        }
+        if std::mem::take(&mut self.objects.unsaved) {
+            self.objects.lost = FakeLost::Untold;
+        }
+    }
+
+    /// Whether the kernel refuses the caller's request `op`, telling it of a loss (#826).
+    fn refused_after_loss(&mut self, op: u64) -> bool {
+        let refused = match self.objects.lost {
+            FakeLost::No => false,
+            FakeLost::Untold => changes(op),
+            FakeLost::Told => op == OBJECT_OP_COMMIT,
+        };
+        if refused {
+            self.objects.lost = FakeLost::Told;
+        }
+        refused
+    }
+
+    /// What the caller relies on once its request `op` was answered with `result` (#826).
+    fn answered(&mut self, op: u64, result: u64) {
+        let ok = !clean_slate_native_abi::is_status(result);
+        let stages = matches!(op, OBJECT_OP_WRITE_AT | OBJECT_OP_TRUNCATE);
+        if changes(op) && !stages && ok {
+            self.objects.unsaved = false;
+        } else if (stages && ok) || (changes(op) && !stages && result == STATUS_EIO) {
+            self.objects.unsaved = true;
+        }
+        if changes(op) && op != OBJECT_OP_COMMIT && ok && self.objects.lost == FakeLost::Told {
+            self.objects.lost = FakeLost::No;
+        }
     }
 
     /// `(op, object id, offset, len)` of every object request submitted.
@@ -777,13 +843,7 @@ impl FakeKernel {
                         } else {
                             covers(directory, id)
                         };
-                    let writes = !matches!(
-                        submit.op,
-                        OBJECT_OP_READ_AT
-                            | OBJECT_OP_LIST
-                            | OBJECT_OP_LOOKUP
-                            | OBJECT_OP_OPEN_FOLDER
-                    );
+                    let writes = changes(submit.op);
                     if !reaches
                         || (is_folder_op(submit.op) && !folder)
                         || (writes && self.objects.read_only.contains(&args[1]))
@@ -832,9 +892,17 @@ impl FakeKernel {
                 self.objects
                     .requests
                     .push((submit.op, id, submit.offset, submit.len));
-                let (mut result, mut read) = match directory.filter(|d| is_folder_directory(*d)) {
-                    Some(directory) => self.serve_in_folder(args[1], directory, &submit, &payload),
-                    None => self.serve_object(&submit, &payload),
+                let (mut result, mut read) = if self.refused_after_loss(submit.op) {
+                    (STATUS_EIO, Vec::new())
+                } else {
+                    let served = match directory.filter(|d| is_folder_directory(*d)) {
+                        Some(directory) => {
+                            self.serve_in_folder(args[1], directory, &submit, &payload)
+                        }
+                        None => self.serve_object(&submit, &payload),
+                    };
+                    self.answered(submit.op, served.0);
+                    served
                 };
                 if let Some((index, start, _)) = staged {
                     // The bytes moved through the buffer: the poll returns their count.
@@ -1545,5 +1613,106 @@ mod v2_tests {
             lookup(&mut sys, &mut buffer, FOLDER_HANDLE, FOLDER),
             Ok((V2Status::NotFound, 3, 4))
         );
+    }
+}
+
+#[cfg(test)]
+mod crash_tests {
+    use super::*;
+    use crate::storage::{Directory, Folder};
+    use crate::Error;
+
+    const HOME: Folder = Folder::new(0x48, 0x004D_0000);
+    const STATE: Directory = Directory::new(0x4A, 0x0052_0000);
+    const EIO: Result<(), Error> = Err(Error::Failed(STATUS_EIO));
+
+    fn kernel() -> FakeKernel {
+        let mut sys = FakeKernel::new();
+        sys.grant_directory(HOME.handle(), HOME.id());
+        sys.grant_directory(STATE.handle(), STATE.id());
+        sys
+    }
+
+    /// #826: as the kernel does it (`kernel/src/capability/object_lost.rs`): the next change is
+    /// refused, whatever it is, then every commit until a change succeeds; reads pass.
+    #[test]
+    fn a_crash_refuses_the_next_change_and_then_commits() {
+        let mut sys = kernel();
+        let file = HOME.create_file(&mut sys, b"a").unwrap();
+        HOME.file(&file).write_at(&mut sys, 0, b"staged").unwrap();
+        sys.crash_storage();
+        assert_eq!(HOME.lookup(&mut sys, b"a").unwrap().len, 0, "gone");
+        assert_eq!(HOME.remove(&mut sys, b"a"), EIO);
+        assert_eq!(HOME.commit(&mut sys), EIO);
+        // A second crash, with nothing new lost, changes nothing of it.
+        sys.crash_storage();
+        assert_eq!(HOME.commit(&mut sys), EIO);
+        HOME.file(&file).write_at(&mut sys, 0, b"again").unwrap();
+        HOME.commit(&mut sys).unwrap();
+        HOME.commit(&mut sys).unwrap();
+        assert_eq!(sys.object_committed(file.id), Some(&b"again"[..]));
+    }
+
+    #[test]
+    fn a_crash_with_everything_committed_and_a_reboot_refuse_nothing() {
+        let mut sys = kernel();
+        let file = HOME.create_file(&mut sys, b"a").unwrap();
+        HOME.file(&file).write_at(&mut sys, 0, b"kept").unwrap();
+        HOME.commit(&mut sys).unwrap();
+        sys.crash_storage();
+        HOME.commit(&mut sys).unwrap();
+        HOME.file(&file).write_at(&mut sys, 0, b"lost").unwrap();
+        sys.restart_storage();
+        HOME.commit(&mut sys).unwrap();
+        assert_eq!(sys.object_committed(file.id), Some(&b"kept"[..]));
+    }
+
+    /// What the kernel owed the old program, told of its loss or not, is not the new one's; nor
+    /// is what the old one had staged a loss of the new one's at a later crash.
+    #[test]
+    fn a_reboot_forgets_what_was_owed_for_a_crash() {
+        for told in [false, true] {
+            let mut sys = kernel();
+            let file = HOME.create_file(&mut sys, b"a").unwrap();
+            HOME.file(&file).write_at(&mut sys, 0, b"lost").unwrap();
+            sys.crash_storage();
+            if told {
+                assert_eq!(HOME.commit(&mut sys), EIO);
+            }
+            sys.restart_storage();
+            HOME.commit(&mut sys).unwrap();
+            HOME.file(&file).write_at(&mut sys, 0, b"lost").unwrap();
+            sys.restart_storage();
+            sys.crash_storage();
+            HOME.commit(&mut sys).unwrap();
+        }
+    }
+
+    /// `Directory::replace` and `rename` go on after the refusal of their last but one step, and
+    /// must still fail: the commit is refused too.
+    #[test]
+    fn a_step_whose_error_is_ignored_cannot_use_up_the_refusal() {
+        let mut sys = kernel();
+        STATE.ensure(&mut sys).unwrap();
+        for name in [&b"one"[..], b"two"] {
+            STATE.replace(&mut sys, name, name).unwrap();
+        }
+        struct Crashes<'a>(&'a mut FakeKernel, usize);
+        impl Syscalls for Crashes<'_> {
+            fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+                if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+                    if self.1 == 0 {
+                        self.0.crash_storage();
+                    }
+                    self.1 = self.1.wrapping_sub(1);
+                }
+                self.0.syscall(nr, args)
+            }
+        }
+        // The table's read, its write, then the emptying of the slot that was replaced.
+        let renamed = STATE.rename(&mut Crashes(&mut sys, 2), b"one", b"two");
+        assert_eq!(renamed, EIO);
+        let table = STATE.table(&mut sys).unwrap();
+        assert!(table.find(b"one").is_some() && table.find(b"two").is_some());
     }
 }

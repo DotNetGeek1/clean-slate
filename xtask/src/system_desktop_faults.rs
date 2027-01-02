@@ -12,7 +12,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::guest_reboot::GuestRebootDetector;
-use crate::marker_spec::{first_guest_failure_in_bytes, GuestFailureScan};
+use crate::marker_spec::GuestFailureScan;
 use crate::qmp::image::Screenshot;
 use crate::qmp::json::JsonValue;
 use crate::qmp::{InputAction, QmpClient, QmpEndpoint, QmpError, QmpTimeouts};
@@ -501,6 +501,12 @@ impl Session {
         }
     }
 
+    /// The lane is about to do what can make the guest print one failure line with `text` in it,
+    /// which is then no failure; `None` ends that ([`GuestFailureScan::expect_once`]).
+    pub(crate) fn expect_failure(&mut self, text: Option<String>) {
+        self.failures.expect_once(text);
+    }
+
     /// The lane is about to make the guest reset (#375): output from here on is a new boot.
     pub(crate) fn expect_reboot(&mut self) {
         self.reboot.rearm(self.transcript.len());
@@ -610,7 +616,7 @@ impl Session {
         // The waits leave an unterminated line alone, as it may still turn out harmless. At the
         // end it is taken as it is. Only the `m7-tls` self-test prints a harmless line that is a
         // failure when cut short (`FAIL-CLOSED`), and no session boots that.
-        if let Some(failure) = first_guest_failure_in_bytes(&self.transcript, true) {
+        if let Some(failure) = self.failures.first_in_all(&self.transcript) {
             return self.fail(format!("{failure:?} printed last"));
         }
         self.save()?;

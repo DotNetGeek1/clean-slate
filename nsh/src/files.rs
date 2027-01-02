@@ -209,6 +209,7 @@ fn finish_file<S: Syscalls>(
 /// command runs, and written when it is done.
 pub struct RedirectFile {
     folder: Folder,
+    name: String,
     file: FolderRecord,
     append: bool,
 }
@@ -226,6 +227,7 @@ impl RedirectFile {
         let file = create(folder, sys, name)?;
         Ok(Self {
             folder,
+            name: name.to_string(),
             file,
             append,
         })
@@ -237,10 +239,23 @@ impl RedirectFile {
         MAX_FILE_BYTES.saturating_sub(used) as usize
     }
 
-    /// Writes `bytes`: in place of the file's bytes, or after them for `>>`.
+    /// Writes `bytes`: in place of the file's bytes, or after them for `>>`. #826: the file is
+    /// looked up again first. What [`Self::open`] saw may be gone since: changed by the command,
+    /// or by another program and then lost in a storage crash, whose one error the command had.
+    /// When the name has no file or another one now, nothing is written.
     pub fn finish(self, sys: &mut dyn Syscalls, bytes: &[u8]) -> Result<(), String> {
         let sys = &mut Sys(sys);
-        let offset = if self.append { self.file.len } else { 0 };
+        let file = self
+            .folder
+            .lookup(sys, self.name.as_bytes())
+            .map_err(describe)?;
+        if file.id != self.file.id {
+            return Err("another file has this name now".to_string());
+        }
+        let offset = if self.append { file.len } else { 0 };
+        if offset + bytes.len() as u64 > MAX_FILE_BYTES {
+            return Err(TOO_LARGE.to_string());
+        }
         if !bytes.is_empty() {
             self.folder
                 .file(&self.file)
