@@ -786,7 +786,7 @@ fn beside_another_programs_commit_a_failure_is_told_and_only_a_save_in_place_can
         ("cp", true, &|sys| line(sys, "cp source file")),
         (">", true, &|sys| line(sys, &write)),
         (">>", true, &|sys| line(sys, &append)),
-        ("settings", true, &|sys| save_settings(sys, 60)),
+        ("settings", false, &|sys| save_settings(sys, 60)),
         ("save copy", false, &save_copy),
     ];
     for (case, in_place, save) in cases {

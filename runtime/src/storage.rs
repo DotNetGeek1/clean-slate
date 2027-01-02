@@ -429,9 +429,10 @@ impl Directory {
     /// new table is staged, so the next commit (anyone's) makes the change durable, unless the
     /// storage service restarts first; the caller may commit again. `ENOSPC` (unchanged) when
     /// the table has no free slot, as when it already holds every slot it has (15): replacing a
-    /// name needs a second slot, where `set_len` over the entry in place did not. Its one
-    /// caller, Documents' state directory (`documents::store::DocStore`), holds one name
-    /// (`last-open`), so its table is never full; a table that can be should not use this.
+    /// name needs a second slot, where `set_len` over the entry in place did not. Its callers, the
+    /// state directories of Documents (`documents::store::DocStore`) and Settings
+    /// (`settings::store::StateDir`, #828), hold one name each (`last-open`, the record), so
+    /// their tables are never full; a table that can be should not use this.
     pub fn replace<S: Syscalls>(
         self,
         sys: &mut S,
