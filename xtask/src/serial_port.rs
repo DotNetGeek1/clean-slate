@@ -211,10 +211,37 @@ pub(crate) mod test_support {
 
     use super::*;
 
+    /// A port whose listener lives until its log is deleted (fields drop in declaration order), so
+    /// that no test beside it gets the same port number, and with it the same log.
+    pub(crate) struct ResetPort {
+        port: SerialPort,
+        _listener: TcpListener,
+    }
+
+    impl std::ops::Deref for ResetPort {
+        type Target = SerialPort;
+
+        fn deref(&self) -> &SerialPort {
+            &self.port
+        }
+    }
+
+    impl std::ops::DerefMut for ResetPort {
+        fn deref_mut(&mut self) -> &mut SerialPort {
+            &mut self.port
+        }
+    }
+
+    impl Read for ResetPort {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.port.read(buffer)
+        }
+    }
+
     /// The port after QEMU sent `sent` and logged `logged` and was gone before the host read any
     /// of it. What the host typed was never read, so closing the socket resets the connection on
     /// every host; only Windows then drops `sent`.
-    pub(crate) fn reset_port(sent: &str, logged: Option<&str>) -> SerialPort {
+    pub(crate) fn reset_port(sent: &str, logged: Option<&str>) -> ResetPort {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let address = listener.local_addr().expect("address");
         let mut qemu = TcpStream::connect(address).expect("connect");
@@ -234,7 +261,10 @@ pub(crate) mod test_support {
         while cfg!(windows) && port.stream.peek(&mut [0]).is_ok() {
             thread::sleep(Duration::from_millis(1));
         }
-        port
+        ResetPort {
+            port,
+            _listener: listener,
+        }
     }
 
     /// `text` as QEMU logs it.

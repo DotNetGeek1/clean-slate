@@ -223,7 +223,8 @@ fn converse(
     join_output_reader(reader);
     for event in events.try_iter() {
         match event {
-            // The host ended QEMU, and what the reset lost was not read in time.
+            // The host ended QEMU, or it ended by itself once the typing was over: not told apart
+            // here. What the reset lost was not read in time, so it is not added.
             OutputEvent::ReadError(error) => eprintln!("the serial port: {error}"),
             event => drop(take(event, deadline, &mut talk.serial)),
         }

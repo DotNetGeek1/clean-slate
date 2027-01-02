@@ -234,10 +234,18 @@ fn shut_down(disk: &std::path::Path, fixture_port: u16) -> Result<(), XtaskError
     println!("\n[SSD ] step: click Shutdown");
     lane.power_click(RailPower::ShutDown)?;
     // QEMU ends right behind init's last line, and any other wait fails once it has.
-    let status = lane.session.wait_for_exit("power-off", STOP_TIMEOUT)?;
-    let segment = lane.session.segment();
-    if let Err(error) = check_stopped(&segment, RailPower::ShutDown, "power-off") {
-        return lane.session.fail(format!("ordered stop: {error}"));
+    let exit = lane.session.wait_for_exit("power-off", STOP_TIMEOUT);
+    let stopped = check_stopped(&lane.session.segment(), RailPower::ShutDown, "power-off");
+    let status = match (exit, &stopped) {
+        (Err(XtaskError::Validation(message)), Err(reason)) => {
+            return Err(XtaskError::Validation(format!(
+                "{message}; ordered stop: {reason}"
+            )))
+        }
+        (exit, _) => exit?,
+    };
+    if let Err(reason) = stopped {
+        return lane.session.fail(format!("ordered stop: {reason}"));
     }
     let transcript = lane.session.transcript();
     if !transcript.contains(OFF_LINE) {
