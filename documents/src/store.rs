@@ -213,6 +213,13 @@ impl<S: Syscalls> DocStore<S> {
         self.sys.stop_by(deadline_ns, work, idle_bit)
     }
 
+    /// The deadline [`Self::stop_by`] is given next is the app's own, at the loss of its window,
+    /// and no stop's: should a stop be asked for before the save ends, its deadline counts from
+    /// then on when it is the earlier one (#823).
+    pub fn heed_stop(&mut self) {
+        self.sys.heeds_stop = true;
+    }
+
     /// Takes the error the kernel may still owe the app for an earlier crash of the storage
     /// service (#826), so that the rescue that follows is not refused for it: one commit, whose
     /// answer is ignored. Called at a stop with a text to save, before [`Self::stop_by`]; it does

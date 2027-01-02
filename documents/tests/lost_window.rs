@@ -12,9 +12,11 @@ use clean_slate_capability::{ResourceClass, Rights};
 use clean_slate_documents::app::{After, Button, Prompt};
 use clean_slate_documents::host::{exit_reason, Client};
 use clean_slate_documents::render::{button_rect, WINDOW_SIZE};
-use clean_slate_documents::run::{attached, End, COMPOSITOR_BIT, IDLE_BIT, STOP_BIT};
+use clean_slate_documents::run::{
+    attached, End, COMPOSITOR_BIT, IDLE_BIT, LOST_GRACE_NS, STOP_BIT,
+};
 use clean_slate_documents::state::LastOpen;
-use clean_slate_documents::stop::RENAME_MARGIN_NS;
+use clean_slate_documents::stop::{CLEANUP_MARGIN_NS, RENAME_MARGIN_NS};
 use clean_slate_documents::store::{DocStore, Name, SAVE_TEMP};
 use clean_slate_documents::{ExitReason, Outcome, Session};
 use clean_slate_graphics::geometry::{Fixed24_8, Point, Size};
@@ -27,7 +29,8 @@ use clean_slate_graphics::{Scale120, TextRun};
 use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, FOLDER_ID_BASE};
 use clean_slate_native_abi::object::{
-    ObjectSubmitAt, OBJECT_OP_RENAME, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_SUBMIT_AT,
+    ObjectSubmitAt, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP, OBJECT_OP_RENAME,
+    OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_SUBMIT_AT,
     SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
@@ -64,14 +67,13 @@ struct Sim {
     kernel: FakeKernel,
     now_ns: u64,
     steps: VecDeque<Step>,
-    /// The deadline of a stop asked for, as the kernel gives it.
-    stop_ns: Option<u64>,
+    /// When init asks the app to stop, and how often the app has looked.
+    asked_ns: Option<u64>,
+    queries: usize,
     /// Storage has no place for a request until this time.
     busy_until_ns: u64,
     /// When the window was lost: nothing is saved after that before the app lets go of it.
     lost_ns: Option<u64>,
-    /// What happens at the app's next sleep between two tries of a request.
-    at_sleep: Option<fn(&mut Sim)>,
     /// The storage requests tried since the last step began, and the ops of those taken.
     tried: usize,
     taken: Vec<u64>,
@@ -94,13 +96,16 @@ impl Sim {
         self.kernel.syscall(nr, args)
     }
 
+    /// The deadline of the stop, once it is asked for.
+    fn stop_ns(&self) -> Option<u64> {
+        let asked_ns = self.asked_ns.filter(|asked_ns| *asked_ns <= self.now_ns)?;
+        Some(asked_ns + SERVICE_STOP_GRACE_NS)
+    }
+
     fn wait(&mut self, mask: u64, deadline_ns: u64) -> u64 {
         if mask == 1 << IDLE_BIT {
             assert!(deadline_ns > self.now_ns, "a sleep, not a spin");
             self.now_ns = deadline_ns;
-            if let Some(happens) = self.at_sleep.take() {
-                happens(self);
-            }
             return STATUS_ETIMEDOUT;
         }
         assert_eq!(mask, COMPOSITOR | STOP);
@@ -157,7 +162,10 @@ impl Syscalls for Os {
             (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_SUBMIT_AT) => sim.submit(nr, args),
             (SYSCALL_NR_CLOCK, _) => sim.now_ns,
             (SYSCALL_NR_WORK_SET, WORK_SET_OP_WAIT) => sim.wait(args[2], args[3]),
-            (SYSCALL_NR_SERVICE_STOP, SERVICE_STOP_OP_QUERY) => sim.stop_ns.unwrap_or(0),
+            (SYSCALL_NR_SERVICE_STOP, SERVICE_STOP_OP_QUERY) => {
+                sim.queries += 1;
+                sim.stop_ns().unwrap_or(0)
+            }
             (SYSCALL_NR_SERVICE_STOP, _) => 0,
             (SYSCALL_NR_CAP_DELEGATE, CAPABILITY_LIST_OP) => sim.listed(args),
             (SYSCALL_NR_SERVICE_PORT, PORT_OP_SEND) => {
@@ -363,10 +371,10 @@ fn run_over(elsewhere: bool, steps: Vec<Step>) -> Run {
         kernel,
         now_ns: 5_000 * MS,
         steps: script,
-        stop_ns: None,
+        asked_ns: None,
+        queries: 0,
         busy_until_ns: 0,
         lost_ns: None,
-        at_sleep: None,
         tried: 0,
         taken: Vec::new(),
     })));
@@ -492,35 +500,40 @@ fn discarded_text_is_not_saved_when_the_close_fails() {
 
 // ---- how long it tries --------------------------------------------------------------------
 
+/// Longer than a stop would give.
 #[test]
-fn a_storage_queue_busy_for_a_second_is_waited_out() {
+fn a_storage_queue_busy_for_five_seconds_is_waited_out() {
     let run = lose_typed_text(|sim| {
-        sim.busy_until_ns = sim.now_ns + 1_000 * MS;
+        sim.busy_until_ns = sim.now_ns + 5_000 * MS;
         exits(sim)
     });
     run.assert_compositor_gone();
     run.assert_saved_after_loss();
 }
 
-/// The lines of a save that a busy queue refused to the end.
-const BUSY: [&str; 2] = [READY, "[DOC ] error op=recover status=would-block\n"];
+/// The app gave the save up with storage busy to the end, as shortly before `deadline_ns` as at
+/// a stop.
+fn assert_given_up_before(run: &Run, deadline_ns: u64) {
+    run.assert_compositor_gone();
+    let busy = "[DOC ] error op=recover status=would-block\n";
+    assert_eq!(run.lines, [READY, busy]);
+    assert_eq!(run.file("notes.unsaved"), None);
+    run.assert_notes_as_before();
+    let now_ns = run.sim().now_ns;
+    assert!(
+        (deadline_ns - RENAME_MARGIN_NS..deadline_ns - CLEANUP_MARGIN_NS).contains(&now_ns),
+        "{now_ns} of {deadline_ns}"
+    );
+}
 
 #[test]
-fn a_storage_queue_that_stays_busy_ends_the_app_within_a_stops_grace() {
+fn a_storage_queue_that_stays_busy_ends_the_app_in_time() {
     let run = lose_typed_text(|sim| {
         sim.busy_until_ns = u64::MAX;
         exits(sim)
     });
-    run.assert_compositor_gone();
-    assert_eq!(run.lines, BUSY);
-    assert_eq!(run.file("notes.unsaved"), None);
-    run.assert_notes_as_before();
-    let took_ns = run.sim().now_ns - run.sim().lost_ns.unwrap();
-    let gives_up_ns = SERVICE_STOP_GRACE_NS - RENAME_MARGIN_NS;
-    assert!(
-        (gives_up_ns..SERVICE_STOP_GRACE_NS).contains(&took_ns),
-        "{took_ns}"
-    );
+    let lost_ns = run.sim().lost_ns.unwrap();
+    assert_given_up_before(&run, lost_ns + LOST_GRACE_NS);
 }
 
 /// Init asked the app to stop a second ago, and the app finds the window gone before it sees the
@@ -528,38 +541,53 @@ fn a_storage_queue_that_stays_busy_ends_the_app_within_a_stops_grace() {
 #[test]
 fn a_stop_asked_for_before_the_loss_sets_the_deadline() {
     let run = lose_typed_text(|sim| {
-        sim.stop_ns = Some(sim.now_ns + SERVICE_STOP_GRACE_NS - 1_000 * MS);
+        sim.asked_ns = Some(sim.now_ns - 1_000 * MS);
         sim.busy_until_ns = u64::MAX;
         exits(sim)
     });
-    run.assert_compositor_gone();
-    assert_eq!(run.lines, BUSY);
-    let sim = run.sim();
-    let deadline_ns = sim.stop_ns.unwrap();
-    assert!(
-        (deadline_ns - RENAME_MARGIN_NS..deadline_ns).contains(&sim.now_ns),
-        "{} of {deadline_ns}",
-        sim.now_ns
-    );
+    let stop_ns = run.sim().stop_ns().unwrap();
+    assert_given_up_before(&run, stop_ns);
 }
 
 #[test]
-fn a_stop_asked_for_during_the_save_changes_nothing() {
+fn a_stop_asked_for_during_the_save_sets_the_deadline() {
     let run = lose_typed_text(|sim| {
-        sim.busy_until_ns = sim.now_ns + 500 * MS;
-        sim.at_sleep = Some(|sim| sim.stop_ns = Some(sim.now_ns + SERVICE_STOP_GRACE_NS));
+        sim.asked_ns = Some(sim.now_ns + 4_000 * MS);
+        sim.busy_until_ns = u64::MAX;
         exits(sim)
     });
-    assert!(run.sim().stop_ns.is_some(), "the stop came");
+    let stop_ns = run.sim().stop_ns().unwrap();
+    assert_given_up_before(&run, stop_ns);
+}
+
+/// The save goes on, and the app ends as at a loss.
+#[test]
+fn a_stop_asked_for_during_the_writes_lets_the_save_finish() {
+    let run = lose_typed_text(|sim| {
+        sim.asked_ns = Some(sim.now_ns + 6 * COST_NS);
+        exits(sim)
+    });
+    // It comes during the sixth request, the first write.
+    let expected = [
+        OBJECT_OP_COMMIT,
+        OBJECT_OP_LOOKUP,
+        OBJECT_OP_LOOKUP,
+        OBJECT_OP_CREATE_FILE,
+        OBJECT_OP_TRUNCATE,
+        OBJECT_OP_WRITE_AT,
+        OBJECT_OP_WRITE_AT,
+        OBJECT_OP_RENAME,
+    ];
+    assert_eq!(run.sim().taken, expected);
     run.assert_compositor_gone();
     run.assert_saved_after_loss();
 }
 
-/// The app answers the stop, and saves once.
+/// The app answers the stop, and saves once. It knows the deadline then, and looks once.
 #[test]
 fn a_stop_and_a_loss_together_are_a_stop() {
     let run = lose_typed_text(|sim| {
-        sim.stop_ns = Some(sim.now_ns + SERVICE_STOP_GRACE_NS);
+        sim.asked_ns = Some(sim.now_ns);
         sim.kernel.server_exit();
         COMPOSITOR | STOP
     });
@@ -567,4 +595,5 @@ fn a_stop_and_a_loss_together_are_a_stop() {
     run.assert_saved("notes.unsaved");
     let saved = format!("[DOC ] saved name=notes.unsaved bytes={}\n", new().len());
     assert_eq!(run.lines, [READY, &saved, "[DOC ] stop saved=1\n"]);
+    assert_eq!(run.sim().queries, 1);
 }

@@ -7,8 +7,10 @@
 //! that leaves open whether the request was carried out included. Before a stop it changes
 //! nothing.
 //!
-//! A window lost with text not saved (`crate::run`) gets the same rescue, as if a stop had been
-//! asked for at that moment; or by the deadline of a stop that was asked for already.
+//! A window lost with text not saved (`crate::run`) gets the same rescue. Nothing ends the app at
+//! a given time then, so its deadline is one the app sets itself (`run::LOST_GRACE_NS`), until a
+//! stop is asked for: `StopCalls` looks for one whenever it compares the time, and from then on
+//! the earlier of the two deadlines counts, with all the margins below.
 //!
 //! How long before the deadline each part of a save gives up. The times are from 200 measured
 //! saves on a busy PC (#823):
@@ -48,7 +50,7 @@ use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJE
 use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
 use clean_slate_native_abi::status::STATUS_EAGAIN;
 use clean_slate_runtime::port::{Deadline, WorkSet};
-use clean_slate_runtime::{clock, Syscalls};
+use clean_slate_runtime::{clock, process, Syscalls};
 
 /// The sleep before a refused request is sent again. With 10 ms only 3 of 40 saves beside two
 /// programs that never pause were done in time, with 1 ms 24 of 40.
@@ -89,13 +91,30 @@ impl Step {
 
 /// A stop under way.
 struct Stop {
-    /// When the kernel ends the app.
+    /// When the kernel ends the app, or when the app means to end itself.
     deadline_ns: u64,
     work: WorkSet,
     /// A work-set mask nothing sets, to sleep on.
     idle: u32,
     /// A request was given up on: no further save is begun.
     given_up: bool,
+    /// The deadline is the app's own, and a stop may still be asked for.
+    heeds_stop: bool,
+}
+
+impl Stop {
+    /// Whether less than `margin_ns` is left, or the time is not known.
+    fn passed<S: Syscalls>(&mut self, sys: &mut S, margin_ns: u64) -> bool {
+        if self.heeds_stop {
+            if let Ok(Some(asked_ns)) = process::stop_requested(sys) {
+                self.deadline_ns = self.deadline_ns.min(asked_ns);
+                self.heeds_stop = false;
+            }
+        }
+        clock::monotonic(sys).map_or(true, |now| {
+            now >= self.deadline_ns.saturating_sub(margin_ns)
+        })
+    }
 }
 
 /// The system calls of a store, with the retries of a stop.
@@ -104,6 +123,8 @@ pub(crate) struct StopCalls<S> {
     pub(crate) step: Step,
     /// The app is being stopped, whether or not requests are sent again.
     pub(crate) stopping: bool,
+    /// See [`crate::store::DocStore::heed_stop`].
+    pub(crate) heeds_stop: bool,
     stop: Option<Stop>,
 }
 
@@ -113,6 +134,7 @@ impl<S: Syscalls> StopCalls<S> {
             sys,
             step: Step::Write,
             stopping: false,
+            heeds_stop: false,
             stop: None,
         }
     }
@@ -135,6 +157,7 @@ impl<S: Syscalls> StopCalls<S> {
             work,
             idle: 1 << idle_bit,
             given_up: false,
+            heeds_stop: self.heeds_stop,
         });
         in_time
     }
@@ -151,12 +174,7 @@ impl<S: Syscalls> Syscalls for StopCalls<S> {
         else {
             return sys.syscall(nr, args);
         };
-        let passed = |sys: &mut S, margin_ns: u64| {
-            clock::monotonic(sys).map_or(true, |now| {
-                now >= stop.deadline_ns.saturating_sub(margin_ns)
-            })
-        };
-        if *step == Step::Write && (stop.given_up || passed(sys, CLEANUP_MARGIN_NS)) {
+        if *step == Step::Write && (stop.given_up || stop.passed(sys, CLEANUP_MARGIN_NS)) {
             stop.given_up = true;
             return STATUS_EAGAIN;
         }
@@ -165,7 +183,7 @@ impl<S: Syscalls> Syscalls for StopCalls<S> {
             if answer != STATUS_EAGAIN {
                 return answer;
             }
-            let slept = !passed(sys, step.margin_ns())
+            let slept = !stop.passed(sys, step.margin_ns())
                 && clock::monotonic(sys)
                     .and_then(|now| {
                         let until = Deadline::after(now, RETRY_NS);

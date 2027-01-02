@@ -6,7 +6,7 @@
 //! stop, and when the window is lost (#823), because the compositor ended or closed the
 //! connection, or the app could not draw or wait any more.
 
-use clean_slate_native_abi::service_stop::{stop_deadline_after, SERVICE_STOP_GRACE_NS};
+use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
 use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
 use clean_slate_runtime::process::{self, StopNotice};
 use clean_slate_runtime::{clock, Error, Syscalls};
@@ -28,6 +28,12 @@ const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
 // The waits take at most a tenth of the stop grace period init gives the app.
 const _: () =
     assert!((STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS <= SERVICE_STOP_GRACE_NS / 10);
+
+/// How long the rescue at the loss of the window may take (#823). Only a stop sets the app a time
+/// to end by, and a stop's 2 s are too short here: of 10 rescues of nearly 1 MiB beside a desktop
+/// starting again, 9 took 1.6 to 2.7 s, and one was given up for those 2 s. But the rail starts no
+/// new Documents while the old one runs, so it does not try for ever.
+pub const LOST_GRACE_NS: u64 = 10_000_000_000;
 
 /// Why the app ended, beyond the session's own outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,11 +85,13 @@ pub fn attached<S: Syscalls, L: Store>(
         // The compositor has the connection and its buffers back before the save, which can take
         // a while.
         client.shut_down();
-        // Only a stop sets the app a time to end by. Without one it takes as long as a stop would
-        // give it. The clock is read first: the deadline of a stop asked for after that is later.
-        let now = clock::monotonic(client.sys()).ok();
+        // The deadline of a stop asked for already, or the app's own until one is.
         let asked = process::stop_requested(client.sys()).ok().flatten();
-        let deadline = asked.or(now.map(stop_deadline_after));
+        let deadline = asked.or_else(|| {
+            store.heed_stop();
+            let now = clock::monotonic(client.sys()).ok()?;
+            Some(now.saturating_add(LOST_GRACE_NS))
+        });
         let save = App::rescue_waiting;
         rescue(log, client.sys(), store, session, work, deadline, save);
     }
