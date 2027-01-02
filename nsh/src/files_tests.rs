@@ -787,6 +787,50 @@ impl Syscalls for Meanwhile<'_> {
     }
 }
 
+/// #828: nothing proves that a file is not there when it cannot be looked up, so it is named.
+#[test]
+fn a_new_file_that_may_have_been_made_is_named() {
+    let mut home = Home::new();
+    home.out("echo old > f; echo new > g");
+    let sent = ops(&mut home, "cp g f");
+    home.out("rm f; echo old > f");
+    let create = |(op, _): &(u64, u64)| *op == OBJECT_OP_CREATE_FILE;
+    let mut out = Vec::new();
+    let mut meanwhile = Meanwhile {
+        sys: &mut home.sys,
+        nth: sent.iter().position(create).unwrap() + 1,
+        // The file is made, and the answer is an error; then storage is busy for the look-up.
+        act: |sys| {
+            HOME.create_file(sys, b".nsh-saving").unwrap();
+            sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_EIO);
+            sys.answer_next(SYSCALL_NR_CAP_OBJECT, STATUS_EAGAIN);
+        },
+    };
+    let code = home.shell.run_line("cp g f", &mut meanwhile, &mut out);
+    let named = "nsh: cp: g: storage I/O error (.nsh-saving may be left in the home folder; rm \
+                 removes it)\n";
+    assert_eq!(
+        (String::from_utf8(out).unwrap(), code),
+        (named.to_string(), 1)
+    );
+    assert_eq!(home.out("cat f"), "old\n");
+    assert!(home.out("ls").contains(".nsh-saving"));
+}
+
+/// #828: after storage's one refusal, empty output to a file works again.
+#[test]
+fn empty_output_works_after_a_refusal() {
+    for redirect in [">", ">>"] {
+        let mut home = Home::new();
+        home.out("touch empty; echo one > log");
+        let log = HOME.lookup(&mut home.sys, b"log").unwrap();
+        HOME.file(&log).write_at(&mut home.sys, 4, b"lost").unwrap();
+        home.sys.crash_storage();
+        assert_eq!(home.run("touch a").1, 1, "the refusal");
+        assert_eq!(home.run(&format!("echo -n {redirect} empty")), ok(""));
+    }
+}
+
 /// #828: a source that gets shorter while it is copied leaves no copy padded with zeros, and a
 /// new file that is taken away meanwhile is not looked for under another's name.
 #[test]

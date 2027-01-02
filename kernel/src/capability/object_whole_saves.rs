@@ -110,6 +110,9 @@ fn cases() -> Vec<Case> {
             "300xn"
         ),
         case("echo -n > file".into(), HOME, b"file", old, ""),
+        case("echo -n > empty".into(), HOME, b"empty", &[""], ""),
+        case("echo -n >> empty".into(), HOME, b"empty", &[""], ""),
+        case("echo -n >> file".into(), HOME, b"file", old, "700xo"),
         case(
             format!("echo -n {short} > Documents/note"),
             DOCUMENTS_FOLDER,
@@ -435,5 +438,21 @@ fn without_room_for_one_more_file_the_old_one_is_kept() {
         let mut machine = Machine::from(&disk);
         line(&mut machine.client(), "rm fill-0").unwrap();
         assert_eq!(line(&mut machine.client(), command), Ok(()), "{command}");
+    }
+}
+
+/// A command that writes nothing says that the file is as it is: also when another program has
+/// only staged that, and storage crashes right after the command.
+#[test]
+fn empty_output_makes_what_the_file_holds_durable() {
+    let disk = Machine::disk(|machine| seeded(&mut machine.client()));
+    for command in ["echo -n > file", "echo -n >> file"] {
+        let mut machine = Machine::from(&disk);
+        let sys = &mut machine.other();
+        let file = HOME.lookup(sys, b"file").unwrap();
+        HOME.file(&file).truncate(sys, 0).unwrap();
+        assert_eq!(line(&mut machine.client(), command), Ok(()));
+        let file = machine.durable(|sys| held(sys, HOME, b"file"));
+        assert_eq!(file, "", "{command}");
     }
 }

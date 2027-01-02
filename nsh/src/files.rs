@@ -301,11 +301,13 @@ impl Temp {
                 Err(error) => error,
             };
             // The file can be there all the same: its commit failed, or storage crashed before
-            // it answered. Nothing proves that it is this command's, so it stays.
+            // it answered. Nothing proves that it is this command's, so it stays. A look-up that
+            // fails does not say that it is not there.
             let made = error == Error::Failed(STATUS_EIO)
-                && home
-                    .lookup(sys, name.as_bytes())
-                    .is_ok_and(|record| !record.is_folder() && record.len == 0);
+                && match home.lookup(sys, name.as_bytes()) {
+                    Ok(record) => !record.is_folder() && record.len == 0,
+                    Err(error) => error != Error::Failed(STATUS_ENOENT),
+                };
             let message = describe(error);
             return Err(if made { left(&message, name) } else { message });
         }
@@ -482,8 +484,9 @@ impl RedirectFile {
     /// between the look-up and the one request after it, `>>`, and `>` into a file that was empty
     /// at the look-up, write over what it has just put there, from the same offset: its bytes are
     /// lost as far as these reach, though it was told that they are saved, and what it wrote past
-    /// them stays. What the file held at the look-up is never written over. A rename takes the
-    /// place of whatever file has the name by then, with what was added to it since.
+    /// them stays; empty output cuts all of them off. What the file held at the look-up is never
+    /// written over. A rename takes the place of whatever file has the name by then, with what was
+    /// added to it since.
     pub fn finish(self, sys: &mut dyn Syscalls, bytes: &[u8]) -> Result<(), String> {
         let sys = &mut Sys(sys);
         let file = self.current(sys)?;
@@ -494,10 +497,16 @@ impl RedirectFile {
             return Err(TOO_LARGE.to_string());
         }
         if kept == file.len {
-            if bytes.is_empty() {
-                return Ok(());
-            }
-            if write_at_once(sys, object, kept, bytes)? {
+            let written = if bytes.is_empty() {
+                // Nothing to write, but what the file holds may be only staged, by another
+                // program. The commit alone could be refused for ever after a storage crash
+                // (#826): a change that succeeds, here one that changes nothing, ends that.
+                object.truncate(sys, kept).map_err(describe)?;
+                true
+            } else {
+                write_at_once(sys, object, kept, bytes)?
+            };
+            if written {
                 return self.folder.commit(sys).map_err(describe);
             }
         }
