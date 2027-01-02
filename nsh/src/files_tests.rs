@@ -1,15 +1,19 @@
 //! The file commands and `>` / `>>` (#390) against the runtime's fake storage.
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
 use clean_slate_native_abi::object::{
-    OBJECT_SUBOP_POLL, OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
+    OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP, OBJECT_OP_READ_AT, OBJECT_OP_REMOVE,
+    OBJECT_OP_RENAME, OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_SUBOP_POLL,
+    OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::status::{
     STATUS_EAGAIN, STATUS_EIO, STATUS_ENOSPC, STATUS_ESTALE, STATUS_ETIMEDOUT,
 };
+use clean_slate_native_abi::SYSCALL_NR_SHARED_BUFFER;
 use clean_slate_runtime::fake::FakeKernel;
 use clean_slate_runtime::storage::Folder;
 use clean_slate_runtime::{Error, Syscalls};
@@ -580,4 +584,267 @@ fn after_a_storage_crash_nothing_is_said_to_be_written_that_is_not() {
     home.out("cp source log");
     home.reboot();
     assert_eq!(home.out("cat log"), "two\n");
+}
+
+/// The requests `line` sends, which must work.
+fn ops(home: &mut Home, line: &str) -> Vec<(u64, u64)> {
+    let before = home.sys.object_requests().len();
+    home.out(line);
+    home.sys.object_requests()[before..]
+        .iter()
+        .map(|&(op, _, _, len)| (op, len))
+        .collect()
+}
+
+/// #828: the requests of each way to write a file. What replaces an old file goes to a new one,
+/// and one rename puts it in place; what loses no old byte goes in one request.
+#[test]
+fn a_file_is_replaced_by_one_rename_and_added_to_by_one_write() {
+    const CREATE: u64 = OBJECT_OP_CREATE_FILE;
+    const FIND: u64 = OBJECT_OP_LOOKUP;
+    const WRITE: u64 = OBJECT_OP_WRITE_AT;
+    const COMMIT: u64 = OBJECT_OP_COMMIT;
+    let changes = |ops: &[(u64, u64)]| -> Vec<(u64, u64)> {
+        let reads = [FIND, OBJECT_OP_READ_AT];
+        let changing = ops.iter().filter(|(op, _)| !reads.contains(op));
+        // The length of a name says nothing here.
+        let bytes = |(op, len): &(u64, u64)| (*op, if *op == WRITE { *len } else { 0 });
+        changing.map(bytes).collect()
+    };
+    let mut home = Home::new();
+    home.out("echo -n 0123456789 > old; echo -n abc > new");
+    let replaced = |len| {
+        [
+            (CREATE, 0),
+            (OBJECT_OP_TRUNCATE, 0),
+            (WRITE, len),
+            (OBJECT_OP_RENAME, 0),
+        ]
+    };
+    assert_eq!(changes(&ops(&mut home, "cp new old")), replaced(3));
+    assert_eq!(changes(&ops(&mut home, "cp new made")), replaced(3));
+    assert_eq!(changes(&ops(&mut home, "echo -n defg > old")), replaced(4));
+    // The name is looked up right before the rename.
+    let sent = ops(&mut home, "echo -n defg > old");
+    assert_eq!(sent[sent.len() - 2].0, FIND);
+
+    let once = |len| [(WRITE, len), (COMMIT, 0)];
+    assert_eq!(changes(&ops(&mut home, "echo -n hi >> old")), once(2));
+    home.out("touch empty");
+    assert_eq!(changes(&ops(&mut home, "echo -n hi > empty")), once(2));
+    home.out(&format!("set L={}", "x".repeat(4096)));
+    let long = ops(&mut home, "echo -n $L$L >> old");
+    assert_eq!(changes(&long), once(8192));
+    assert_eq!(home.sys.live_buffers(), 0);
+    // At most 128 KiB in one request.
+    let most = "$L".repeat(32);
+    let sent = ops(&mut home, &format!("echo -n {most} >> old"));
+    assert_eq!(changes(&sent), once(131_072));
+    let sent = ops(&mut home, &format!("echo -n x{most} >> old"));
+    assert_eq!(
+        sent.iter()
+            .filter(|(op, _)| *op == OBJECT_OP_RENAME)
+            .count(),
+        1
+    );
+    // Without a buffer to have, more than a request holds by itself goes beside the file.
+    home.sys
+        .answer_next(SYSCALL_NR_SHARED_BUFFER, STATUS_ENOSPC);
+    let sent = ops(&mut home, "echo -n $L >> new");
+    assert!(sent.iter().any(|(op, _)| *op == OBJECT_OP_RENAME));
+    home.reboot();
+    assert_eq!(home.out("ls new"), "    4099  new\n");
+    assert_eq!(
+        home.out("ls old"),
+        format!("{:>8}  old\n", 4 + 2 + 8192 + 2 * 131_072 + 1)
+    );
+    assert_eq!(home.out("ls").matches("saving").count(), 0);
+}
+
+/// #828: the first free name is taken, and a file that has one is the person's: never changed.
+#[test]
+fn a_file_named_like_the_shells_own_is_never_touched() {
+    let mut home = Home::new();
+    home.out("echo mine > .nsh-saving; echo old > f; echo new > g");
+    home.out("cp g f; echo newer > g");
+    assert_eq!(home.out("cat .nsh-saving f g"), "mine\nnew\nnewer\n");
+    // The name can be the target too, there or not.
+    home.out("cp g .nsh-saving; cp g .nsh-saving-2; echo x > .nsh-saving-2");
+    assert_eq!(home.out("cat .nsh-saving .nsh-saving-2"), "newer\nx\n");
+    for n in 3..10 {
+        home.out(&format!("echo {n} > .nsh-saving-{n}"));
+    }
+    let before = home.out("ls");
+    let taken = "the names .nsh-saving to .nsh-saving-9 are all taken in the home folder: \
+                 remove those files with rm";
+    assert_eq!(home.run("cp g f"), (format!("nsh: cp: g: {taken}\n"), 1));
+    assert_eq!(home.run("echo x > f"), (format!("nsh: f: {taken}\n"), 1));
+    assert_eq!(home.out("ls"), before);
+    assert_eq!(home.out("cat f"), "new\n");
+    home.out("rm .nsh-saving-5; cp g f");
+    assert_eq!(home.out("cat f"), "newer\n");
+}
+
+/// #828: no room for the new file while the old one is there. Where the new bytes would not fit in
+/// the old one's place either, the old file is not the reason, and the message does not say so.
+#[test]
+fn without_room_beside_it_the_old_file_is_kept_and_named() {
+    const OLD: usize = 600;
+    let mut home = Home::new();
+    home.out(&format!("echo -n {} > f", "o".repeat(OLD)));
+    let refused = "not enough free space to replace f safely; it is unchanged";
+    for (free, len, message) in [
+        (1000, 1000, None),
+        (999, 1000, Some(refused)),
+        // In place it would grow by 400.
+        (400, 1000, Some(refused)),
+        (399, 1000, Some("no space left in storage")),
+        // Not longer than the old file: it would always fit in its place.
+        (0, OLD, Some(refused)),
+        (99, 100, Some(refused)),
+    ] {
+        let new = "n".repeat(len);
+        home.sys.set_object_budget(OLD + free);
+        let (out, status) = home.run(&format!("echo -n {new} > f"));
+        assert_eq!(home.out("ls").lines().count(), 2, "{free} {len}");
+        home.reboot();
+        let held = home.out("cat f");
+        match message {
+            Some(message) => {
+                assert_eq!((out, status), (format!("nsh: f: {message}\n"), 1));
+                assert_eq!(held, "o".repeat(OLD), "{free} {len}");
+            }
+            None => {
+                assert_eq!((out, status, held), (String::new(), 0, new));
+                home.sys.set_object_budget(usize::MAX);
+                home.out(&format!("echo -n {} > f", "o".repeat(OLD)));
+            }
+        }
+    }
+}
+
+/// #828: one failed request at a time, refused whole or carried out without the commit: the old
+/// file or the new one, and nothing else is left that the message does not name.
+#[test]
+fn a_failed_request_of_a_copy_leaves_the_old_file_or_the_new_one() {
+    let mut home = Home::new();
+    home.out("echo old > f; echo new > g");
+    let sent = ops(&mut home, "cp g f");
+    let rename = sent.len();
+    assert_eq!(sent[rename - 1].0, OBJECT_OP_RENAME);
+    for nth in 1..=rename {
+        for status in [STATUS_EAGAIN, STATUS_EIO, STATUS_ESTALE, STATUS_ENOSPC] {
+            home.out("rm f; echo old > f");
+            let mut out = Vec::new();
+            let mut failing = FailedRequest {
+                sys: &mut home.sys,
+                nth,
+                status,
+                staged: false,
+            };
+            let code = home.shell.run_line("cp g f", &mut failing, &mut out);
+            let out = String::from_utf8(out).unwrap();
+            assert_eq!(code, 1, "{nth} {status:#x}: {out}");
+            assert_eq!(home.out("cat f"), "old\n", "{nth} {status:#x}: {out}");
+            assert!(!home.out("ls").contains("saving"), "{nth} {status:#x}");
+        }
+    }
+    // The rename was done and only its commit failed: one commit more, and the copy is there.
+    home.out("rm f; echo old > f");
+    let mut out = Vec::new();
+    let mut failing = FailedRequest {
+        sys: &mut home.sys,
+        nth: rename,
+        status: STATUS_EIO,
+        staged: true,
+    };
+    let code = home.shell.run_line("cp g f", &mut failing, &mut out);
+    assert_eq!((code, out.len()), (0, 0));
+    assert_eq!(home.out("cat f"), "new\n");
+}
+
+type Act = fn(&mut FakeKernel);
+
+/// The fake kernel, in which another program acts right before the `nth` request (from 1).
+struct Meanwhile<'a> {
+    sys: &'a mut FakeKernel,
+    nth: usize,
+    act: Act,
+}
+
+impl Syscalls for Meanwhile<'_> {
+    fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
+        if nr == SYSCALL_NR_CAP_OBJECT && args[0] == OBJECT_SUBOP_SUBMIT_AT {
+            self.nth = self.nth.wrapping_sub(1);
+            if self.nth == 0 {
+                (self.act)(self.sys);
+            }
+        }
+        self.sys.syscall(nr, args)
+    }
+}
+
+/// #828: a source that gets shorter while it is copied leaves no copy padded with zeros, and a
+/// new file that is taken away meanwhile is not looked for under another's name.
+#[test]
+fn a_copy_disturbed_by_another_program_fails_and_keeps_the_old_file() {
+    let shorten = |sys: &mut FakeKernel| {
+        let source = HOME.lookup(sys, b"g").unwrap();
+        HOME.file(&source).truncate(sys, 1).unwrap();
+        HOME.commit(sys).unwrap();
+    };
+    // And storage crashes with something staged: the first removal of the new file is refused.
+    let shorten_and_crash = |sys: &mut FakeKernel| {
+        let source = HOME.lookup(sys, b"g").unwrap();
+        HOME.file(&source).truncate(sys, 1).unwrap();
+        HOME.commit(sys).unwrap();
+        HOME.file(&source).truncate(sys, 0).unwrap();
+        sys.crash_storage();
+    };
+    let take = |sys: &mut FakeKernel| {
+        HOME.rename(sys, b".nsh-saving", HOME, b"taken").unwrap();
+        HOME.create_file(sys, b".nsh-saving").unwrap();
+    };
+    let cases: [(u64, Act, &str, &str); 3] = [
+        (
+            OBJECT_OP_READ_AT,
+            shorten,
+            "the file got shorter while it was read",
+            "       4  f\n       1  g\n",
+        ),
+        (
+            OBJECT_OP_READ_AT,
+            shorten_and_crash,
+            "the file got shorter while it was read",
+            "       4  f\n       1  g\n",
+        ),
+        (
+            OBJECT_OP_RENAME,
+            take,
+            ".nsh-saving was moved or removed meanwhile",
+            "       0  .nsh-saving\n       4  f\n       4  g\n       4  taken\n",
+        ),
+    ];
+    for (op, act, message, left) in cases {
+        let mut home = Home::new();
+        home.out("echo old > f; echo new > g");
+        let sent = ops(&mut home, "cp g f");
+        home.out("rm f; echo old > f");
+        let at = sent.iter().position(|(sent, _)| *sent == op).unwrap();
+        let mut out = Vec::new();
+        let mut meanwhile = Meanwhile {
+            sys: &mut home.sys,
+            // The look-up before the rename is where the new file is missed.
+            nth: if op == OBJECT_OP_RENAME { at } else { at + 1 },
+            act,
+        };
+        let code = home.shell.run_line("cp g f", &mut meanwhile, &mut out);
+        assert_eq!(
+            (String::from_utf8(out).unwrap(), code),
+            (format!("nsh: cp: g: {message}\n"), 1)
+        );
+        assert_eq!(home.out("cat f"), "old\n");
+        assert_eq!(home.out("ls"), format!("{left}{DOCS}"));
+        assert!(!sent.iter().any(|(op, _)| *op == OBJECT_OP_REMOVE));
+    }
 }

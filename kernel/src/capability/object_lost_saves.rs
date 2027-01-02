@@ -26,6 +26,10 @@ use clean_slate_native_abi::directory::{
 };
 use clean_slate_native_abi::ledger::{ClearNamesRequest, ClearScope};
 use clean_slate_native_abi::status::STATUS_EIO;
+use clean_slate_native_abi::{
+    SharedBufferId, SHARED_BUFFER_SUBOP_ALLOCATE, SHARED_BUFFER_SUBOP_MAP,
+    SHARED_BUFFER_SUBOP_RELEASE, SHARED_BUFFER_SUBOP_UNMAP, SYSCALL_NR_SHARED_BUFFER,
+};
 use clean_slate_nsh::Shell;
 use clean_slate_runtime::picker::PickedFile;
 use clean_slate_runtime::storage::{Directory, Folder, Object};
@@ -41,6 +45,14 @@ use clean_slate_supervisor::ledger::LedgerIndex;
 use clean_slate_supervisor::ledger_store::{serve_clear, LedgerStore};
 
 use crate::capability::revoke_for_resource;
+use crate::mm::shared_buffer::object_io::{
+    allocate_for_test, for_each_chunk, pin_for_holder, test_frames,
+};
+use crate::mm::shared_buffer::{drain_pending, ArenaFrames};
+
+/// #828: `cp`, `>`, `>>` and Settings replace a file whole or keep it.
+#[path = "object_whole_saves.rs"]
+mod whole;
 
 const CLIENT: HolderId = HolderId(8_401);
 const OTHER: HolderId = HolderId(8_402);
@@ -71,6 +83,13 @@ enum When {
 
 const WHENS: [When; 3] = [When::Idle, When::Before, When::After];
 
+/// A program's shared buffer. The bytes it sees are copied into the kernel's at each request.
+struct Buffer {
+    handle: u64,
+    id: SharedBufferId,
+    bytes: Vec<u8>,
+}
+
 /// The storage service that runs, on its disk.
 struct Machine {
     store: Option<ObjectStore<Disk>>,
@@ -80,6 +99,10 @@ struct Machine {
     crashes: Vec<(usize, When)>,
     /// [`OTHER`] commits before this request of [`CLIENT`]'s.
     other_commits: Option<usize>,
+    /// [`OTHER`], another shell, runs a line before this request of [`CLIENT`]'s.
+    other_line: Option<(usize, String)>,
+    buffers: Vec<Buffer>,
+    frames: Option<ArenaFrames>,
 }
 
 fn launch(service: HolderId) {
@@ -101,7 +124,11 @@ fn mounted(disk: &Disk) -> ObjectStore<Disk> {
 
 impl Machine {
     fn empty() -> Self {
-        let geometry = BlockGeometry::new(BlockDeviceId::new(26), 512, 512, 8, false).unwrap();
+        Self::with_blocks(512)
+    }
+
+    fn with_blocks(blocks: u64) -> Self {
+        let geometry = BlockGeometry::new(BlockDeviceId::new(26), 512, blocks, 8, false).unwrap();
         let disk = Disk::new(FakeBlockDevice::new(geometry).unwrap());
         Self::boot(start(ObjectStore::format(disk).unwrap()).unwrap().0)
     }
@@ -117,12 +144,19 @@ impl Machine {
             ops: Vec::new(),
             crashes: Vec::new(),
             other_commits: None,
+            other_line: None,
+            buffers: Vec::new(),
+            frames: None,
         }
     }
 
     /// A machine whose disk is as `setup` left it, for many runs.
     fn disk(setup: impl Fn(&mut Self)) -> Disk {
-        let mut machine = Self::empty();
+        Self::empty().left_by(setup)
+    }
+
+    fn left_by(self, setup: impl Fn(&mut Self)) -> Disk {
+        let mut machine = self;
         setup(&mut machine);
         // What the setup staged is durable: a save starts from a clean store.
         machine.store.as_mut().unwrap().commit().unwrap();
@@ -151,7 +185,7 @@ impl Machine {
     fn serve(&mut self, mut when: Option<When>) {
         loop {
             let next = session::service_next_for(self.service, 0).unwrap();
-            let Some(session::ServiceNext::Request(request, None)) = next else {
+            let Some(session::ServiceNext::Request(request, buffer)) = next else {
                 assert!(next.is_none());
                 return;
             };
@@ -160,8 +194,17 @@ impl Machine {
                 self.crash();
                 continue;
             }
+            let mut moved = Vec::new();
+            if let Some(buffer) = buffer {
+                let add = |_, chunk: &mut [u8]| {
+                    moved.extend_from_slice(chunk);
+                    Ok(())
+                };
+                for_each_chunk(buffer.buffer, buffer.buffer_offset, buffer.len, add).unwrap();
+            }
             let payload: &[u8] = match request.op {
                 OBJECT_OP_READ_AT => &[],
+                _ if buffer.is_some() => &moved,
                 _ => &request.payload[..request.len as usize],
             };
             let (status, read) = serve_recorded(
@@ -177,6 +220,13 @@ impl Machine {
             );
             if when == Some(When::After) {
                 self.crash();
+                continue;
+            }
+            if let Some(buffer) = buffer {
+                assert_eq!(
+                    complete_staged(request.request_id, status, request.op, buffer, 0, 0),
+                    0
+                );
                 continue;
             }
             queue_mut()
@@ -202,26 +252,78 @@ impl Machine {
             if self.other_commits == Some(at) {
                 HOME.commit(&mut self.other()).unwrap();
             }
+            if let Some((_, other)) = self.other_line.take_if(|(before, _)| *before == at) {
+                line(&mut self.other(), &other).unwrap();
+            }
             when = self.crashes.iter().find(|crash| crash.0 == at).map(|c| c.1);
         }
         if when == Some(When::Idle) {
             self.crash();
             when = None;
         }
-        let id = queue_mut()
-            .submit_native_at(
-                client,
-                submit.op,
-                submit.object_id,
-                0,
-                submit.offset,
-                &payload[..queued_len(&submit)],
-            )
-            .unwrap();
+        let id = if submit.buffer == 0 {
+            queue_mut()
+                .submit_native_at(
+                    client,
+                    submit.op,
+                    submit.object_id,
+                    0,
+                    submit.offset,
+                    &payload[..queued_len(&submit)],
+                )
+                .unwrap()
+        } else {
+            self.pinned(client, &submit);
+            super::submit_staged(client, &submit, 0)
+        };
         // Each handle here is its directory's id.
         queue_mut().set_origin(id, APP, handle);
         self.serve(when);
         id
+    }
+
+    /// What the program `client` has in the buffer of `submit` is in the kernel's.
+    fn pinned(&mut self, client: HolderId, submit: &ObjectSubmitAt) {
+        assert_eq!(submit.op, OBJECT_OP_WRITE_AT);
+        let mut buffers = self.buffers.iter();
+        let buffer = buffers.find(|buffer| buffer.handle == submit.buffer);
+        let Buffer { handle, id, bytes } = buffer.unwrap();
+        let (from, len) = (submit.buffer_offset, submit.len);
+        let pinned = pin_for_holder(client, *handle, Rights::READ, from, len);
+        assert_eq!(pinned, Ok(*id));
+        for_each_chunk(*id, from, len, |at, chunk| {
+            let at = (from + at) as usize;
+            chunk.copy_from_slice(&bytes[at..at + chunk.len()]);
+            Ok(())
+        })
+        .unwrap();
+        object_io::unpin(*id);
+    }
+
+    /// `SHARED_BUFFER` of the program `pid`.
+    fn buffer_call(&mut self, pid: HolderId, args: [u64; 6]) -> u64 {
+        let frames = self.frames.get_or_insert_with(|| test_frames(64));
+        let at = |buffers: &[Buffer]| buffers.iter().position(|b| b.handle == args[1]).unwrap();
+        match args[0] {
+            SHARED_BUFFER_SUBOP_ALLOCATE => {
+                let (id, root) = allocate_for_test(pid.0, args[2], frames);
+                let (handle, bytes) = (root.encode(), std::vec![0; args[2] as usize]);
+                self.buffers.push(Buffer { handle, id, bytes });
+                handle
+            }
+            SHARED_BUFFER_SUBOP_MAP => {
+                let at = at(&self.buffers);
+                self.buffers[at].bytes.as_mut_ptr() as u64
+            }
+            SHARED_BUFFER_SUBOP_UNMAP => 0,
+            SHARED_BUFFER_SUBOP_RELEASE => {
+                let buffer = self.buffers.remove(at(&self.buffers));
+                revoke_for_resource(buffer.id.resource_ref());
+                drain_pending(frames);
+                0
+            }
+            other => panic!("{other}"),
+        }
     }
 
     fn client(&mut self) -> Process<'_> {
@@ -262,6 +364,7 @@ impl Syscalls for Process<'_> {
     fn syscall(&mut self, nr: u64, args: [u64; 6]) -> u64 {
         match (nr, args[0]) {
             (SYSCALL_NR_CLOCK, _) => 1,
+            (SYSCALL_NR_SHARED_BUFFER, _) => self.machine.buffer_call(self.pid, args),
             // Its own table, for `verified_file`: the picked file's handle is home's here.
             (SYSCALL_NR_CAP_DELEGATE, _) => {
                 let class = u64::from(ResourceClass::PersistentObject.as_u8());
@@ -770,26 +873,26 @@ fn two_crashes_in_one_save_end_as_one_does() {
 }
 
 /// Another program commits between two requests of a save, and storage crashes later. What was
-/// staged by then is durable, half of a save or not. "Saved" is still never false. What is left
-/// (#826, decision 3): after an error, a file that is written in place can be old in part and new
-/// in part. Documents' own saves are not, and its Save copy empties the file again.
+/// staged by then is durable, half of a save or not. "Saved" is still never false, and after an
+/// error a file is the old one or the new one, never a part of each (#828). Save copy, which writes
+/// to a new file in place, empties it again.
 #[test]
-fn beside_another_programs_commit_a_failure_is_told_and_only_a_save_in_place_can_be_mixed() {
+fn beside_another_programs_commit_a_failure_is_told_and_no_save_is_mixed() {
     let text = "n".repeat(1300);
     let append = format!("echo -n {text} >> file");
     let write = format!("echo -n {text} > file");
-    let cases: [(&str, bool, SaveFn<'_>); 7] = [
-        ("documents", false, &|sys| save_note(sys, 1300)),
-        ("last-open", false, &|sys| {
+    let cases: [(&str, SaveFn<'_>); 7] = [
+        ("documents", &|sys| save_note(sys, 1300)),
+        ("last-open", &|sys| {
             told(DocStore::new(sys, STATE).write(b"last-open", &bytes(b'n', 60)))
         }),
-        ("cp", true, &|sys| line(sys, "cp source file")),
-        (">", true, &|sys| line(sys, &write)),
-        (">>", true, &|sys| line(sys, &append)),
-        ("settings", false, &|sys| save_settings(sys, 60)),
-        ("save copy", false, &save_copy),
+        ("cp", &|sys| line(sys, "cp source file")),
+        (">", &|sys| line(sys, &write)),
+        (">>", &|sys| line(sys, &append)),
+        ("settings", &|sys| save_settings(sys, 60)),
+        ("save copy", &save_copy),
     ];
-    for (case, in_place, save) in cases {
+    for (case, save) in cases {
         let known = Known::of(Save {
             case: case.to_string(),
             setup: &|sys| {
@@ -807,20 +910,18 @@ fn beside_another_programs_commit_a_failure_is_told_and_only_a_save_in_place_can
             },
             again: false,
         });
-        let mut mixed = 0;
         for commit in 1..known.ops.len() {
             for at in commit..known.ops.len() {
                 for when in WHENS {
                     let (told, files) = known.run(&[(at, when)], Some(commit));
-                    if told.is_ok() {
-                        assert_eq!(files, known.new, "{case} {commit} {at} {when:?}");
-                    } else if files != known.old && files != known.new {
-                        mixed += 1;
-                    }
+                    let what = format!("{case} {commit} {at} {when:?}: {told:?} {files}");
+                    assert!(
+                        files == known.new || (told.is_err() && files == known.old),
+                        "{what}"
+                    );
                 }
             }
         }
-        assert_eq!(mixed > 0, in_place, "{case}: {mixed}");
     }
 }
 

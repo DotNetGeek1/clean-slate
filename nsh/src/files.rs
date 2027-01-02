@@ -17,6 +17,15 @@
 //! by the storage service, and a file's bytes by the commit each write ends with. Bytes move in
 //! [`CHUNK`]-byte pieces, so `cp` and `wc` need no buffer the size of the file; `cat` and a
 //! redirection hold the file's bytes in the shell's heap.
+//!
+//! **A file is replaced whole or kept (#828).** A commit makes every staged change durable,
+//! anyone's, so bytes staged into a file piece by piece can become durable in part. `cp` and `>`
+//! therefore never write into a file that holds bytes: the new bytes go to a new file in home
+//! ([`Temp`]), and its rename over the old one is the one change that touches the name. Both
+//! files need room for a moment; without it the command fails and the old file is kept. `>>`, and
+//! `>` into an empty file, lose nothing when they write in place, in one request: the bytes are
+//! all there or none of them. Output too long for one request goes through a [`Temp`] too, with
+//! the old bytes copied first.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -25,12 +34,14 @@ use alloc::vec::Vec;
 use clean_slate_native_abi::directory::DIRECTORY_MAX_ENTRY_BYTES;
 use clean_slate_native_abi::object::{
     validate_folder_name, FolderNameError, FolderRecord, FOLDER_NAME_MAX,
+    OBJECT_MAX_BUFFER_PAYLOAD_BYTES, OBJECT_MAX_PAYLOAD_BYTES,
 };
 use clean_slate_native_abi::status::{
     Status as NativeStatus, STATUS_EACCES, STATUS_EEXIST, STATUS_EFBIG, STATUS_EIO, STATUS_EISDIR,
     STATUS_ENAMETOOLONG, STATUS_ENOENT, STATUS_ENOSPC, STATUS_ENOTDIR,
 };
-use clean_slate_runtime::storage::Folder;
+use clean_slate_runtime::buffer::SharedBuffer;
+use clean_slate_runtime::storage::{Folder, Object};
 use clean_slate_runtime::{Error, Syscalls};
 
 use crate::shell::{Command, Context, Status, Sys, STATUS_USAGE};
@@ -194,20 +205,227 @@ fn create<S: Syscalls>(folder: Folder, sys: &mut S, name: &str) -> Result<Folder
     }
 }
 
-/// Makes `file` exactly `len` bytes long, its bytes up to there already staged, and commits.
-fn finish_file<S: Syscalls>(
-    folder: Folder,
+/// The names a [`Temp`] takes, the first that is free. A command that was ended can leave its
+/// file under one: `ls` shows it, and only the person removes it.
+const TEMP_NAMES: [&str; 9] = [
+    ".nsh-saving",
+    ".nsh-saving-2",
+    ".nsh-saving-3",
+    ".nsh-saving-4",
+    ".nsh-saving-5",
+    ".nsh-saving-6",
+    ".nsh-saving-7",
+    ".nsh-saving-8",
+    ".nsh-saving-9",
+];
+
+/// The new file that takes another one's place (#828). It is always in home, so Documents never
+/// lists one. It is found again by its id: a file that has only its name is not touched.
+struct Temp {
+    home: Folder,
+    name: &'static str,
+    id: u64,
+}
+
+impl Temp {
+    /// A new file that holds the first bytes of an object, as many as `start` says, and then
+    /// `end`. It is to take the place of `to`, whose file holds `old` bytes, if there is one. Room
+    /// for all of it is taken before a byte is written.
+    fn write<S: Syscalls>(
+        home: Folder,
+        sys: &mut S,
+        to: (Folder, &str),
+        old: Option<u64>,
+        start: Option<(Object, u64)>,
+        end: &[u8],
+    ) -> Result<Self, String> {
+        let temp = Self::create(home, sys, to, old)?;
+        let object = Object::new(home.handle(), temp.id);
+        let start_len = start.map_or(0, |(_, len)| len);
+        let len = start_len + end.len() as u64;
+        if let Err(error) = object.truncate(sys, len) {
+            // The old file is the reason when there is room for what the new one is longer by.
+            let beside = error == Error::Failed(STATUS_ENOSPC)
+                && old.is_some_and(|old| len <= old || object.truncate(sys, len - old).is_ok());
+            let message = if beside {
+                no_room_beside(to.1)
+            } else {
+                describe(error)
+            };
+            return Err(temp.discard(sys, message));
+        }
+        let written = match start {
+            Some((from, len)) => copy_bytes(sys, from, len, object),
+            None => Ok(()),
+        }
+        .and_then(|()| object.write_at(sys, start_len, end).map_err(describe))
+        .and_then(|()| match home.lookup(sys, temp.name.as_bytes()) {
+            Ok(record) if record.id == temp.id => Ok(()),
+            Ok(_) | Err(Error::Failed(STATUS_ENOENT)) => {
+                Err(format!("{} was moved or removed meanwhile", temp.name))
+            }
+            Err(error) => Err(describe(error)),
+        });
+        match written {
+            Ok(()) => Ok(temp),
+            Err(message) => Err(temp.discard(sys, message)),
+        }
+    }
+
+    /// The empty file, under the first free name.
+    fn create<S: Syscalls>(
+        home: Folder,
+        sys: &mut S,
+        to: (Folder, &str),
+        old: Option<u64>,
+    ) -> Result<Self, String> {
+        for name in TEMP_NAMES {
+            if to == (home, name) {
+                continue;
+            }
+            let error = match home.create_file(sys, name.as_bytes()) {
+                Ok(record) => {
+                    return Ok(Self {
+                        home,
+                        name,
+                        id: record.id,
+                    })
+                }
+                Err(Error::Failed(STATUS_EEXIST)) => continue,
+                // No room for one file more, which the old one alone would not need.
+                Err(Error::Failed(STATUS_ENOSPC)) if old.is_some() => {
+                    return Err(no_room_beside(to.1))
+                }
+                Err(error) => error,
+            };
+            // The file can be there all the same: its commit failed, or storage crashed before
+            // it answered. Nothing proves that it is this command's, so it stays.
+            let made = error == Error::Failed(STATUS_EIO)
+                && home
+                    .lookup(sys, name.as_bytes())
+                    .is_ok_and(|record| !record.is_folder() && record.len == 0);
+            let message = describe(error);
+            return Err(if made { left(&message, name) } else { message });
+        }
+        Err(format!(
+            "the names {} to {} are all taken in the home folder: remove those files with rm",
+            TEMP_NAMES[0],
+            TEMP_NAMES[TEMP_NAMES.len() - 1]
+        ))
+    }
+
+    /// Gives the file the name `to`, in place of any file that has it, and commits.
+    fn rename_over<S: Syscalls>(
+        self,
+        sys: &mut S,
+        (folder, name): (Folder, &str),
+    ) -> Result<(), String> {
+        let renamed = self
+            .home
+            .rename(sys, self.name.as_bytes(), folder, name.as_bytes());
+        let Err(error) = renamed else {
+            return Ok(());
+        };
+        // The file under its new name: the rename was made and only its commit, or the answer,
+        // failed. A rename the busy queue refused was never queued: no need to ask.
+        let made = match error {
+            Error::WouldBlock => Ok(false),
+            _ => match folder.lookup(sys, name.as_bytes()) {
+                Ok(record) => Ok(record.id == self.id),
+                Err(Error::Failed(STATUS_ENOENT)) => Ok(false),
+                Err(error) => Err(error),
+            },
+        };
+        match made {
+            Ok(false) => Err(self.discard(sys, describe(error))),
+            Ok(true) if folder.commit(sys).is_ok() => Ok(()),
+            _ => {
+                let message = format!(
+                    "{}; {name} now has all of the new bytes or none, it is not known which",
+                    describe(error)
+                );
+                Err(left(&message, self.name))
+            }
+        }
+    }
+
+    /// Removes the file, and returns `message`, which then also names the file if it may still
+    /// be there. A removal is tried twice: the first can be refused only to tell the shell of an
+    /// earlier crash of the storage service (#826).
+    fn discard<S: Syscalls>(self, sys: &mut S, message: String) -> String {
+        for again in [false, true] {
+            let gone = match self.home.lookup(sys, self.name.as_bytes()) {
+                Ok(record) if record.id == self.id => {
+                    self.home.remove(sys, self.name.as_bytes()).is_ok()
+                }
+                Ok(_) => true,
+                // After a removal that failed, it may be gone only until the next crash.
+                Err(Error::Failed(STATUS_ENOENT)) => !again || self.home.commit(sys).is_ok(),
+                Err(_) => false,
+            };
+            if gone {
+                return message;
+            }
+        }
+        left(&message, self.name)
+    }
+}
+
+/// `message`, and that the file `name` of a [`Temp`] may still be there.
+fn left(message: &str, name: &str) -> String {
+    format!("{message} ({name} may be left in the home folder; rm removes it)")
+}
+
+/// What `ENOSPC` means when only the old file `name` is in the way of the new one.
+fn no_room_beside(name: &str) -> String {
+    format!("not enough free space to replace {name} safely; it is unchanged")
+}
+
+/// Writes the first `len` bytes of `from` to the start of `to`, a chunk at a time. An error when
+/// `from` has fewer by now.
+fn copy_bytes<S: Syscalls>(sys: &mut S, from: Object, len: u64, to: Object) -> Result<(), String> {
+    let mut buffer = [0u8; CHUNK];
+    let mut offset = 0;
+    while offset < len {
+        let want = (len - offset).min(CHUNK as u64) as usize;
+        let chunk = &mut buffer[..want];
+        if from.read_at(sys, offset, chunk).map_err(describe)? < want {
+            return Err("the file got shorter while it was read".to_string());
+        }
+        to.write_at(sys, offset, chunk).map_err(describe)?;
+        offset += want as u64;
+    }
+    Ok(())
+}
+
+/// Writes `bytes` at `offset` of `object` in one request, which storage takes whole or not at
+/// all. False, and nothing written, when they are too many for one or there is no buffer to have.
+fn write_at_once<S: Syscalls>(
     sys: &mut S,
-    file: &FolderRecord,
-    len: u64,
-) -> Result<(), String> {
-    folder.file(file).truncate(sys, len).map_err(describe)?;
-    folder.commit(sys).map_err(describe)
+    object: Object,
+    offset: u64,
+    bytes: &[u8],
+) -> Result<bool, String> {
+    if bytes.len() <= OBJECT_MAX_PAYLOAD_BYTES {
+        object.write_at(sys, offset, bytes).map_err(describe)?;
+        return Ok(true);
+    }
+    if bytes.len() > OBJECT_MAX_BUFFER_PAYLOAD_BYTES {
+        return Ok(false);
+    }
+    let Ok(mut buffer) = SharedBuffer::allocate(sys, bytes.len()) else {
+        return Ok(false);
+    };
+    buffer.bytes().copy_from_slice(bytes);
+    let written = object.write_from(sys, offset, buffer.handle(), 0, bytes.len() as u64);
+    let _ = buffer.release(sys);
+    written.map(|()| true).map_err(describe)
 }
 
 /// Where `>` or `>>` puts a command's output: the file is created (or found) before the
 /// command runs, and written when it is done.
 pub struct RedirectFile {
+    home: Folder,
     folder: Folder,
     name: String,
     file: FolderRecord,
@@ -226,6 +444,7 @@ impl RedirectFile {
         let (folder, name) = resolve(home, sys, name)?;
         let file = create(folder, sys, name)?;
         Ok(Self {
+            home,
             folder,
             name: name.to_string(),
             file,
@@ -239,12 +458,10 @@ impl RedirectFile {
         MAX_FILE_BYTES.saturating_sub(used) as usize
     }
 
-    /// Writes `bytes`: in place of the file's bytes, or after them for `>>`. #826: the file is
-    /// looked up again first. What [`Self::open`] saw may be gone since: changed by the command,
-    /// or by another program and then lost in a storage crash, whose one error the command had.
-    /// When the name has no file or another one now, nothing is written.
-    pub fn finish(self, sys: &mut dyn Syscalls, bytes: &[u8]) -> Result<(), String> {
-        let sys = &mut Sys(sys);
+    /// The file as it is now. #826: what [`Self::open`] saw may be gone since: changed by the
+    /// command, or by another program and then lost in a storage crash, whose one error the
+    /// command had. An error when the name has no file or another one now.
+    fn current<S: Syscalls>(&self, sys: &mut S) -> Result<FolderRecord, String> {
         let file = self
             .folder
             .lookup(sys, self.name.as_bytes())
@@ -252,17 +469,49 @@ impl RedirectFile {
         if file.id != self.file.id {
             return Err("another file has this name now".to_string());
         }
-        let offset = if self.append { file.len } else { 0 };
-        if offset + bytes.len() as u64 > MAX_FILE_BYTES {
+        Ok(file)
+    }
+
+    /// Writes `bytes`: in place of the file's bytes, or after them for `>>`, whole or not at all
+    /// (#828). The file is looked up again first, and once more right before a [`Temp`] takes its
+    /// place.
+    ///
+    /// Two shells can still spoil each other's *new* output. When another one writes to the file
+    /// between the look-up and the one request after it, `>>`, and `>` into a file that was empty
+    /// at the look-up, write over what it has just put there, from the same offset: its bytes are
+    /// lost as far as these reach, though it was told that they are saved, and what it wrote past
+    /// them stays. What the file held at the look-up is never written over. A rename takes the
+    /// place of whatever file has the name by then, with what was added to it since.
+    pub fn finish(self, sys: &mut dyn Syscalls, bytes: &[u8]) -> Result<(), String> {
+        let sys = &mut Sys(sys);
+        let file = self.current(sys)?;
+        let object = self.folder.file(&file);
+        // What stays of it: for `>>` all.
+        let kept = if self.append { file.len } else { 0 };
+        if kept + bytes.len() as u64 > MAX_FILE_BYTES {
             return Err(TOO_LARGE.to_string());
         }
-        if !bytes.is_empty() {
-            self.folder
-                .file(&self.file)
-                .write_at(sys, offset, bytes)
-                .map_err(describe)?;
+        if kept == file.len {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            if write_at_once(sys, object, kept, bytes)? {
+                return self.folder.commit(sys).map_err(describe);
+            }
         }
-        finish_file(self.folder, sys, &self.file, offset + bytes.len() as u64)
+        let to = (self.folder, self.name.as_str());
+        let start = (kept > 0).then_some((object, kept));
+        let temp = Temp::write(self.home, sys, to, Some(file.len), start, bytes)?;
+        let unchanged = match self.current(sys) {
+            Ok(now) if self.append && now.len != kept => {
+                Err("the file was changed meanwhile".to_string())
+            }
+            other => other,
+        };
+        match unchanged {
+            Ok(_) => temp.rename_over(sys, to),
+            Err(message) => Err(temp.discard(sys, message)),
+        }
     }
 }
 
@@ -435,6 +684,7 @@ fn rm(cx: &mut Context<'_>, args: &[String]) -> Status {
 
 /// Where `mv` and `cp` read and write: the source's folder and name, the target's.
 struct Move<'a> {
+    home: Folder,
     from: (Folder, &'a str),
     to: (Folder, &'a str),
 }
@@ -465,6 +715,7 @@ fn two_names<'a>(
     };
     Some(match target {
         Ok(target) => Ok(Move {
+            home,
             from: source,
             to: target,
         }),
@@ -476,7 +727,7 @@ fn mv(cx: &mut Context<'_>, args: &[String]) -> Status {
     let Some(names) = two_names(cx, args) else {
         return if args.len() == 3 { 1 } else { STATUS_USAGE };
     };
-    let result = names.and_then(|Move { from, to }| {
+    let result = names.and_then(|Move { from, to, .. }| {
         let fail = |message| (args[1].as_str(), message);
         check_name(from.1)
             .and_then(|()| check_name(to.1))
@@ -499,6 +750,7 @@ fn mv(cx: &mut Context<'_>, args: &[String]) -> Status {
 
 fn copy(
     cx: &mut Context<'_>,
+    home: Folder,
     (from_folder, from): (Folder, &str),
     (to_folder, to): (Folder, &str),
 ) -> Result<(), String> {
@@ -506,31 +758,23 @@ fn copy(
     if from_folder == to_folder && from == to {
         return Err(format!("{to} is the same file"));
     }
-    let target = create(to_folder, &mut cx.sys(), to)?;
-    let mut offset = 0u64;
-    let mut failed = None;
-    let object = to_folder.file(&target);
-    read_chunks(cx, from_folder, &source, |cx, bytes| {
-        if failed.is_some() {
-            return;
-        }
-        match object.write_at(&mut cx.sys(), offset, bytes) {
-            Ok(()) => offset += bytes.len() as u64,
-            Err(error) => failed = Some(describe(error)),
-        }
-    })?;
-    if let Some(message) = failed {
-        return Err(message);
+    check_name(to)?;
+    let sys = &mut cx.sys();
+    let old = find(to_folder, sys, to)?;
+    if old.is_some_and(|record| record.is_folder()) {
+        return Err(format!("{to} is a folder"));
     }
-    finish_file(to_folder, &mut cx.sys(), &target, offset)
+    let old = old.map(|record| record.len);
+    let start = Some((from_folder.file(&source), source.len));
+    Temp::write(home, sys, (to_folder, to), old, start, &[])?.rename_over(sys, (to_folder, to))
 }
 
 fn cp(cx: &mut Context<'_>, args: &[String]) -> Status {
     let Some(names) = two_names(cx, args) else {
         return if args.len() == 3 { 1 } else { STATUS_USAGE };
     };
-    let result = names.and_then(|Move { from, to }| {
-        copy(cx, from, to).map_err(|message| (args[1].as_str(), message))
+    let result = names.and_then(|Move { home, from, to }| {
+        copy(cx, home, from, to).map_err(|message| (args[1].as_str(), message))
     });
     match result {
         Ok(()) => 0,
