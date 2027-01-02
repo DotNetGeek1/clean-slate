@@ -1353,6 +1353,29 @@ fn files_replaced_through_home_do_not_push_a_live_file_off() {
     assert_eq!(&back, shell);
 }
 
+/// #828: the record that the app deleted a file it did not make stays in a full list as long as any
+/// other: until as many newer files as the list holds have pushed it off.
+#[test]
+fn the_deletion_of_a_file_the_app_did_not_make_stays_as_long_as_any_record() {
+    const FILES: u64 = LEDGER_FILES_PER_APP as u64;
+    let mut index = LedgerIndex::new();
+    for n in 0..FILES {
+        index.apply(
+            &file(SHELL, HOME_FILE + n, FileAccess::Read, 1, 10 + n),
+            0,
+            1,
+        );
+    }
+    index.apply(&file(SHELL, HOME_FILE, FileAccess::Delete, 1, 100), 0, 1);
+    for n in 1..=FILES {
+        let made = file(SHELL, HOME_FILE + 100 + n, FileAccess::Create, 1, 100 + n);
+        index.apply(&made, 0, 1);
+        let files = index.app(SHELL).unwrap().files();
+        let kept = files.iter().any(|entry| entry.object == HOME_FILE);
+        assert_eq!(kept, n < FILES, "after {n} new files");
+    }
+}
+
 /// #828: a removal that was recorded and came to nothing is no end: a later access clears the
 /// mark. Through an app's own folder a removal marks nothing: the walk of that folder does.
 #[test]
@@ -1366,7 +1389,7 @@ fn a_file_used_after_its_removal_is_not_gone() {
     ] {
         let mut index = LedgerIndex::new();
         for (mode, gone) in [
-            (FileAccess::Write, false),
+            (FileAccess::Create, false),
             (FileAccess::Delete, marked),
             (FileAccess::Read, false),
         ] {

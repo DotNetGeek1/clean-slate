@@ -95,8 +95,8 @@
 //! known gone in preference to one that is not: when the list is full, the gone file seen
 //! longest ago rolls off first, so ordinary saving (a new object each time) does not push a
 //! live file, such as a picked one, off the list. An own folder's file is known gone when a walk
-//! did not find it; one reached through any other capability, which no walk looks for, when the
-//! app deleted it or replaced it (#828).
+//! did not find it. No walk looks for home's files: there a file the app made and then deleted or
+//! replaced through home is known gone (#828), and any other is not.
 //!
 //! Installed programs (#561, numbers `PROGRAM_INSTALLED_MIN` and above) are in no program
 //! table: the index learns each one's name from the install record the kernel writes when the
@@ -310,8 +310,8 @@ pub enum KnownFolder {
 
 /// The name a file last had in the store and the folder it was in (#573), as the audit service
 /// read them through its own grants; empty until one is found. Also whether the file is known
-/// to be gone: a walk of its folder that listed the whole folder did not find it, or (#828) the
-/// app deleted or replaced it through a folder whose files keep no name.
+/// to be gone: a walk of its folder that listed the whole folder did not find it, or (#828) it
+/// is a file the app made and then deleted or replaced through home.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KnownName {
     name: [u8; LEDGER_FILE_NAME_BYTES],
@@ -1736,10 +1736,10 @@ impl LedgerIndex {
                 summary.touch(at);
                 let object = access.resource_id;
                 // #573: a full list gives up a file known gone first, so saving, which leaves a
-                // gone object each time (#828: `cp` and `>` in home too), keeps live files. Among gone files, one the app created
-                // itself (a save's own objects) goes before one it only read, wrote or deleted,
-                // so the record that it deleted a file it did not make stays longest; then the
-                // one seen longest ago.
+                // gone object each time (#828: `cp` and `>` in home too), keeps live files. Among
+                // gone files, one the app created itself (a save's own objects) goes before one it
+                // only read, wrote or deleted, so the record that it deleted a file it did not make
+                // stays longest; then the one seen longest ago.
                 let known = summary.files().iter().any(|entry| entry.object == object);
                 let full = summary.file_count == LEDGER_FILES_PER_APP;
                 let created = 1 << FileAccess::Create.as_u8();
@@ -1770,8 +1770,12 @@ impl LedgerIndex {
                     },
                 );
                 // New activity: whether it is gone is to be looked at again. No walk looks for a
-                // file reached through home or a folder in it (#828), so its deletion says it.
-                entry.known.gone = mode == FileAccess::Delete && !keeps_its_name(access.detail);
+                // file reached through home or a folder in it, so a file the app made and then
+                // deleted or replaced through home is marked here (#828). One it did not make is
+                // not: the record of that deletion stays as long as a live file's.
+                entry.known.gone = mode == FileAccess::Delete
+                    && entry.modes & created != 0
+                    && !keeps_its_name(access.detail);
                 entry.directory = access.detail;
                 entry.modes |= 1 << mode.as_u8();
                 entry.count = entry.count.saturating_add(count);
