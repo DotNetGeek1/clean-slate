@@ -15,6 +15,7 @@ use crate::app::{App, STOP_BUSY_TRIES};
 use crate::host::{allocate_buffers, Client};
 use crate::report::ready_line;
 use crate::state::LastOpen;
+use crate::store::{SAVE_KEPT, SAVE_UNCONFIRMED};
 use crate::{DocStore, ExitReason, Outcome, Session, Store};
 
 /// Work-set bits: the compositor connection, and the stop notice (#374).
@@ -30,9 +31,9 @@ const _: () =
     assert!((STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS <= SERVICE_STOP_GRACE_NS / 10);
 
 /// How long the rescue at the loss of the window may take (#823). Only a stop sets the app a time
-/// to end by, and a stop's 2 s are too short here: of 10 rescues of nearly 1 MiB beside a desktop
-/// starting again, 9 took 1.6 to 2.7 s, and one was given up for those 2 s. But the rail starts no
-/// new Documents while the old one runs, so it does not try for ever.
+/// to end by, and a stop's 2 s are too short here. Of rescues of nearly 1 MiB beside a desktop
+/// starting again, 1 of 5 was given up with 2 s; with 10 s, 5 of 5 were saved, the slowest in
+/// 2.5 s. But the rail starts no new Documents while the old one runs, so it does not try for ever.
 pub const LOST_GRACE_NS: u64 = 10_000_000_000;
 
 /// Why the app ended, beyond the session's own outcome.
@@ -92,8 +93,7 @@ pub fn attached<S: Syscalls, L: Store>(
             let now = clock::monotonic(client.sys()).ok()?;
             Some(now.saturating_add(LOST_GRACE_NS))
         });
-        let save = App::rescue_waiting;
-        rescue(log, client.sys(), store, session, work, deadline, save);
+        rescue(log, client.sys(), store, session, work, deadline, save_lost);
     }
     end
 }
@@ -119,8 +119,15 @@ fn events<S: Syscalls, L: Store>(
         ) {
             Ok(ready) if stop.asked(ready) => {
                 let deadline = process::stop_requested(client.sys()).ok().flatten();
-                let save = App::stop_waiting;
-                rescue(log, client.sys(), store, session, work, deadline, save);
+                rescue(
+                    log,
+                    client.sys(),
+                    store,
+                    session,
+                    work,
+                    deadline,
+                    save_stopped,
+                );
                 return End::Stopped;
             }
             Ok(ready) => ready,
@@ -155,6 +162,28 @@ fn events<S: Syscalls, L: Store>(
     End::Session(outcome)
 }
 
+/// The save of a stop: one try.
+fn save_stopped<S: Syscalls>(app: &mut App, store: &mut DocStore<S>, wait: &mut dyn FnMut()) {
+    app.stop_waiting(store, wait);
+}
+
+/// The save at the loss of the window. One that failed is made once more when there is time (see
+/// [`crate::stop`]), and only the last failure is logged. A busy queue was waited out already, and
+/// a text that was kept, or may have been saved, is not to be written twice.
+fn save_lost<S: Syscalls>(app: &mut App, store: &mut DocStore<S>, wait: &mut dyn FnMut()) {
+    let mut saved = app.rescue_waiting(store, wait);
+    let again = !matches!(
+        saved,
+        Ok(_) | Err(Error::WouldBlock | SAVE_KEPT | SAVE_UNCONFIRMED)
+    );
+    if again && store.time_for_another_try() {
+        saved = app.rescue_waiting(store, wait);
+    }
+    if let Err(error) = saved {
+        app.log_not_rescued(error);
+    }
+}
+
 /// Saves text not saved yet aside with `save`, by `deadline` (`None` when that is not known),
 /// and logs how it went.
 fn rescue<S: Syscalls>(
@@ -164,7 +193,7 @@ fn rescue<S: Syscalls>(
     session: &mut Session,
     work: WorkSet,
     deadline: Option<u64>,
-    save: fn(&mut App, &mut dyn Store, &mut dyn FnMut()) -> usize,
+    save: fn(&mut App, &mut DocStore<S>, &mut dyn FnMut()),
 ) {
     // #826: an error owed for an earlier crash of storage is not the rescue's.
     if session.app().is_dirty() {

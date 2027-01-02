@@ -30,15 +30,15 @@ use clean_slate_native_abi::clock::SYSCALL_NR_CLOCK;
 use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, FOLDER_ID_BASE};
 use clean_slate_native_abi::object::{
     ObjectSubmitAt, OBJECT_OP_COMMIT, OBJECT_OP_CREATE_FILE, OBJECT_OP_LOOKUP, OBJECT_OP_RENAME,
-    OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_SUBMIT_AT,
-    SYSCALL_NR_CAP_OBJECT,
+    OBJECT_OP_TRUNCATE, OBJECT_OP_WRITE_AT, OBJECT_SUBMIT_AT_BYTES, OBJECT_SUBOP_POLL,
+    OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJECT,
 };
 use clean_slate_native_abi::picker::CAPABILITY_LIST_OP;
 use clean_slate_native_abi::port::PORT_OP_SEND;
 use clean_slate_native_abi::service_stop::{
     SERVICE_STOP_GRACE_NS, SERVICE_STOP_OP_QUERY, SYSCALL_NR_SERVICE_STOP,
 };
-use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EINVAL, STATUS_ETIMEDOUT};
+use clean_slate_native_abi::status::{STATUS_EAGAIN, STATUS_EINVAL, STATUS_EIO, STATUS_ETIMEDOUT};
 use clean_slate_native_abi::work_set::{SYSCALL_NR_WORK_SET, WORK_SET_OP_WAIT};
 use clean_slate_native_abi::SYSCALL_NR_SERVICE_PORT;
 use clean_slate_runtime::fake::FakeKernel;
@@ -77,6 +77,11 @@ struct Sim {
     /// The storage requests tried since the last step began, and the ops of those taken.
     tried: usize,
     taken: Vec<u64>,
+    /// Storage crashes before this request, counted from 0 since the last step began.
+    crash_at: Option<usize>,
+    /// A commit and a rename fail, though they are carried out; and the last one that did.
+    unclear: bool,
+    unclear_id: Option<u64>,
 }
 
 impl Sim {
@@ -91,9 +96,17 @@ impl Sim {
         // SAFETY: the runtime passes a live descriptor of `OBJECT_SUBMIT_AT_BYTES` bytes.
         let bytes: [u8; OBJECT_SUBMIT_AT_BYTES] =
             unsafe { *(args[2] as *const [u8; OBJECT_SUBMIT_AT_BYTES]) };
-        self.taken.push(ObjectSubmitAt::decode(&bytes).unwrap().op);
+        let op = ObjectSubmitAt::decode(&bytes).unwrap().op;
+        if self.crash_at == Some(self.taken.len()) {
+            self.kernel.crash_storage();
+        }
+        self.taken.push(op);
         self.now_ns += COST_NS;
-        self.kernel.syscall(nr, args)
+        let request = self.kernel.syscall(nr, args);
+        if self.unclear && matches!(op, OBJECT_OP_COMMIT | OBJECT_OP_RENAME) {
+            self.unclear_id = Some(request);
+        }
+        request
     }
 
     /// The deadline of the stop, once it is asked for.
@@ -160,6 +173,13 @@ impl Syscalls for Os {
         let mut sim = self.0.borrow_mut();
         match (nr, args[0]) {
             (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_SUBMIT_AT) => sim.submit(nr, args),
+            (SYSCALL_NR_CAP_OBJECT, OBJECT_SUBOP_POLL) => {
+                let answer = sim.kernel.syscall(nr, args);
+                if sim.unclear_id == Some(args[1]) {
+                    return STATUS_EIO;
+                }
+                answer
+            }
             (SYSCALL_NR_CLOCK, _) => sim.now_ns,
             (SYSCALL_NR_WORK_SET, WORK_SET_OP_WAIT) => sim.wait(args[2], args[3]),
             (SYSCALL_NR_SERVICE_STOP, SERVICE_STOP_OP_QUERY) => {
@@ -309,6 +329,11 @@ impl Run {
 
     /// The window was lost with the text in `draft`, and the file it came from as it was.
     fn assert_saved(&self, draft: &str) {
+        self.assert_text_in(draft);
+        assert_eq!(self.count(OBJECT_OP_RENAME), 1);
+    }
+
+    fn assert_text_in(&self, draft: &str) {
         assert!(
             self.file(draft).as_ref() == Some(&new()),
             "{:?}",
@@ -316,13 +341,21 @@ impl Run {
         );
         self.assert_notes_as_before();
         assert_eq!(self.file(std::str::from_utf8(SAVE_TEMP).unwrap()), None);
-        let renames = |op: &&u64| **op == OBJECT_OP_RENAME;
-        assert_eq!(self.sim().taken.iter().filter(renames).count(), 1);
+    }
+
+    /// How many requests of `op` storage took for the rescue.
+    fn count(&self, op: u64) -> usize {
+        let taken = &self.sim().taken;
+        taken.iter().filter(|taken| **taken == op).count()
     }
 
     /// As [`Self::assert_saved`], under the name and with the lines of a Documents file.
     fn assert_saved_after_loss(&self) {
         self.assert_saved("notes.unsaved");
+        self.assert_says_saved();
+    }
+
+    fn assert_says_saved(&self) {
         let saved = format!("[DOC ] saved name=notes.unsaved bytes={}\n", new().len());
         assert_eq!(self.lines, [READY, &saved]);
     }
@@ -377,6 +410,9 @@ fn run_over(elsewhere: bool, steps: Vec<Step>) -> Run {
         lost_ns: None,
         tried: 0,
         taken: Vec::new(),
+        crash_at: None,
+        unclear: false,
+        unclear_id: None,
     })));
     let mut store = DocStore::new(os.clone(), Directory::new(DOCS, DOCUMENTS_DIRECTORY_ID));
     let mut session = Box::new(Session::new(Limits::DOCUMENT));
@@ -596,4 +632,140 @@ fn a_stop_and_a_loss_together_are_a_stop() {
     let saved = format!("[DOC ] saved name=notes.unsaved bytes={}\n", new().len());
     assert_eq!(run.lines, [READY, &saved, "[DOC ] stop saved=1\n"]);
     assert_eq!(run.sim().queries, 1);
+}
+
+/// With a second left, the commit that takes an old refusal is not sent first.
+#[test]
+fn a_stop_asked_for_before_the_loss_leaves_no_time_for_the_commit() {
+    let run = lose_typed_text(|sim| {
+        sim.asked_ns = Some(sim.now_ns - 1_000 * MS);
+        exits(sim)
+    });
+    let expected = [
+        OBJECT_OP_LOOKUP,
+        OBJECT_OP_LOOKUP,
+        OBJECT_OP_CREATE_FILE,
+        OBJECT_OP_TRUNCATE,
+        OBJECT_OP_WRITE_AT,
+        OBJECT_OP_WRITE_AT,
+        OBJECT_OP_RENAME,
+    ];
+    assert_eq!(run.sim().taken, expected);
+    run.assert_saved_after_loss();
+}
+
+// ---- a save that fails is made once more --------------------------------------------------
+
+/// The kernel owes the app an error for a crash of storage before the loss, and the queue has no
+/// place for the commit that was to take it. So the rescue's first change gets it.
+#[test]
+fn an_old_refusal_that_the_rescue_gets_does_not_lose_the_text() {
+    let run = lose_typed_text(|sim| {
+        let docs = Folder::new(DOCS, DOCUMENTS_DIRECTORY_ID);
+        let draft = docs.create_file(&mut sim.kernel, b"draft").unwrap();
+        let draft = docs.file(&draft);
+        draft.write_at(&mut sim.kernel, 0, b"draft").unwrap();
+        sim.kernel.crash_storage();
+        sim.busy_until_ns = sim.now_ns + 1;
+        exits(sim)
+    });
+    run.assert_compositor_gone();
+    assert_eq!(run.count(OBJECT_OP_COMMIT), 0);
+    assert_eq!(run.count(OBJECT_OP_CREATE_FILE), 2);
+    run.assert_saved_after_loss();
+}
+
+/// Loses the window of `notes`, or of a file of its name from elsewhere, with storage crashing
+/// before request `at` of the rescue, which is an `op`.
+fn lose_with_a_crash_at(elsewhere: bool, at: usize, op: u64) -> Run {
+    let crash = move |sim: &mut Sim| {
+        sim.crash_at = Some(at);
+        exits(sim)
+    };
+    let run = run_over(elsewhere, vec![posts(vec![typed()]), Box::new(crash)]);
+    assert_eq!(run.sim().taken[at], op);
+    run.assert_compositor_gone();
+    run
+}
+
+/// What the crash left of the first try: nothing after a write, which removes its temporary file;
+/// after the rename the file stays, and the second try moves it aside. The crash took its text.
+fn assert_left_by_the_first_try(run: &Run, op: u64) {
+    let left = (op == OBJECT_OP_RENAME).then(String::new);
+    assert_eq!(run.file("recovered-save"), left);
+}
+
+const CRASHES: [u64; 3] = [OBJECT_OP_WRITE_AT, OBJECT_OP_WRITE_AT, OBJECT_OP_RENAME];
+
+#[test]
+fn a_crash_of_storage_during_the_rescue_does_not_lose_the_text() {
+    for (at, op) in (5..).zip(CRASHES) {
+        let run = lose_with_a_crash_at(false, at, op);
+        run.assert_text_in("notes.unsaved");
+        run.assert_says_saved();
+        assert_left_by_the_first_try(&run, op);
+    }
+}
+
+#[test]
+fn a_crash_of_storage_does_not_lose_the_text_of_a_file_from_elsewhere() {
+    for (at, op) in (6..).zip(CRASHES) {
+        let run = lose_with_a_crash_at(true, at, op);
+        run.assert_text_in("notes.other.unsaved");
+        assert_eq!(run.file("notes.other2.unsaved"), None);
+        let saved = format!("[DOC ] saved-other bytes={}\n", new().len());
+        assert_eq!(run.lines, [READY, &saved]);
+        assert_left_by_the_first_try(&run, op);
+    }
+}
+
+/// Two tries at a loss, and one line for both. One when a stop leaves no time for another, and
+/// one at a stop.
+#[test]
+fn a_save_that_goes_on_failing_is_made_twice_at_a_loss_and_once_at_a_stop() {
+    let asked_before = |sim: &mut Sim| {
+        sim.asked_ns = Some(sim.now_ns - 1_000 * MS);
+        exits(sim)
+    };
+    let stopped = |sim: &mut Sim| {
+        sim.asked_ns = Some(sim.now_ns);
+        STOP
+    };
+    type Loss = fn(&mut Sim) -> u64;
+    let cases: [(Loss, usize); 3] = [(exits, 2), (asked_before, 1), (stopped, 1)];
+    for (then, tries) in cases {
+        let fails = move |sim: &mut Sim| {
+            sim.kernel.fail_object_writes(usize::MAX);
+            then(sim)
+        };
+        let run = run(vec![posts(vec![typed()]), Box::new(fails)]);
+        assert_eq!(run.count(OBJECT_OP_WRITE_AT), tries);
+        let failed = "[DOC ] error op=recover status=io-failed\n";
+        assert_eq!(run.lines[..2], [READY, failed]);
+        let stop = run.lines[2..].concat();
+        let expected = if run.end == End::Stopped {
+            "[DOC ] stop saved=0\n"
+        } else {
+            ""
+        };
+        assert_eq!(stop, expected);
+        assert_eq!(run.file("notes.unsaved"), None);
+        run.assert_notes_as_before();
+    }
+}
+
+/// The rename may have been made, and its commit failed twice: the text may be saved already.
+#[test]
+fn a_save_that_is_not_confirmed_is_not_made_again() {
+    let run = lose_typed_text(|sim| {
+        sim.unclear = true;
+        exits(sim)
+    });
+    run.assert_compositor_gone();
+    assert_eq!(run.count(OBJECT_OP_CREATE_FILE), 1);
+    run.assert_saved("notes.unsaved");
+    assert_eq!(
+        run.lines,
+        [READY, "[DOC ] error op=recover status=pending\n"]
+    );
 }

@@ -10,7 +10,11 @@
 //! A window lost with text not saved (`crate::run`) gets the same rescue. Nothing ends the app at
 //! a given time then, so its deadline is one the app sets itself (`run::LOST_GRACE_NS`), until a
 //! stop is asked for: `StopCalls` looks for one whenever it compares the time, and from then on
-//! the earlier of the two deadlines counts, with all the margins below.
+//! the earlier of the two deadlines counts, with all the margins below. There is time then for what
+//! a stop has none for: a save that failed for another reason than a busy queue is made once more,
+//! unless the text was kept or may have been saved, or [`REFUSAL_MARGIN_NS`] or less is left. That
+//! helps when storage crashed during the save: requests wait while it starts again (2 s after its
+//! first crash), one change is refused to tell the app of the loss (#826), and the next are done.
 //!
 //! How long before the deadline each part of a save gives up. The times are from 200 measured
 //! saves on a busy PC (#823):
@@ -59,7 +63,7 @@ pub const RENAME_MARGIN_NS: u64 = 400_000_000;
 pub const CLEANUP_MARGIN_NS: u64 = 200_000_000;
 pub const EXIT_MARGIN_NS: u64 = 50_000_000;
 /// With less time than this left, the commit that takes an old refusal is not sent: the rescue
-/// needs it.
+/// needs it. Nor is a failed save made once more at a lost window.
 pub const REFUSAL_MARGIN_NS: u64 = SERVICE_STOP_GRACE_NS * 3 / 4;
 const _: () = assert!(
     EXIT_MARGIN_NS < CLEANUP_MARGIN_NS
@@ -121,7 +125,7 @@ impl Stop {
 pub(crate) struct StopCalls<S> {
     pub(crate) sys: S,
     pub(crate) step: Step,
-    /// The app is being stopped, whether or not requests are sent again.
+    /// The app is ending, at a stop or a lost window, whether or not requests are sent again.
     pub(crate) stopping: bool,
     /// See [`crate::store::DocStore::heed_stop`].
     pub(crate) heeds_stop: bool,
@@ -160,6 +164,13 @@ impl<S: Syscalls> StopCalls<S> {
             heeds_stop: self.heeds_stop,
         });
         in_time
+    }
+
+    /// Whether requests are sent again and more than `margin_ns` is left.
+    pub(crate) fn has_left(&mut self, margin_ns: u64) -> bool {
+        let Self { sys, stop, .. } = self;
+        stop.as_mut()
+            .is_some_and(|stop| !stop.passed(sys, margin_ns))
     }
 }
 
