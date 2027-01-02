@@ -220,7 +220,9 @@ const TEMP_NAMES: [&str; 9] = [
 ];
 
 /// The new file that takes another one's place (#828). It is always in home, so Documents never
-/// lists one. It is found again by its id: a file that has only its name is not touched.
+/// lists one. Shortly before it is removed or renamed its name is looked up and must still have its
+/// id. Both then go by the name: a file that another program puts under the name in between is
+/// removed, or moved to the target, in its place.
 struct Temp {
     home: Folder,
     name: &'static str,

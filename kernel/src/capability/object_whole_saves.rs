@@ -175,14 +175,14 @@ fn check(case: &Case, disk: &Disk, crashes: &[(usize, When)], other_commits: Opt
         );
     }
     assert_eq!(held(sys, HOME, THEIRS), "10xp", "{what}");
-    assert!(short.contains("source") || held(sys, HOME, b"source") == "1300xn");
+    assert_eq!(held(sys, HOME, b"source"), "1300xn", "{what}");
 }
 
 /// The requests of `case`, which works when nothing goes wrong.
-fn requests(case: &Case, disk: &Disk) -> usize {
+fn requests(case: &Case, disk: &Disk) -> Vec<u64> {
     let mut machine = Machine::from(disk);
     line(&mut machine.client(), &case.command).unwrap();
-    let sent = machine.ops.len();
+    let sent = machine.ops.clone();
     assert_eq!(temps(&mut machine.client()), Vec::<String>::new());
     let file = machine.durable(|sys| held(sys, case.folder, case.name));
     assert_eq!(file, case.new);
@@ -193,7 +193,7 @@ fn requests(case: &Case, disk: &Disk) -> usize {
 fn the_shell_replaces_a_file_whole_or_keeps_it() {
     let disk = Machine::disk(|machine| seeded(&mut machine.client()));
     for case in cases() {
-        let sent = requests(&case, &disk);
+        let sent = requests(&case, &disk).len();
         for commit in (0..sent).map(Some).chain([None]) {
             check(&case, &disk, &[], commit);
             for at in 0..sent {
@@ -211,7 +211,7 @@ fn the_shell_replaces_a_file_whole_or_keeps_it() {
 fn two_crashes_leave_no_file_the_shell_does_not_name() {
     let disk = Machine::disk(|machine| seeded(&mut machine.client()));
     for case in cases() {
-        let sent = requests(&case, &disk);
+        let sent = requests(&case, &disk).len();
         for first in 0..sent {
             for second in first + 1..sent + 6 {
                 for (when, then) in [
@@ -227,8 +227,10 @@ fn two_crashes_leave_no_file_the_shell_does_not_name() {
     }
 }
 
-/// Output too long for one request: the old bytes are copied beside the file first. Every request
-/// of it, with another program's commit before it, and with one before the last.
+/// Output too long for one request goes beside the file, for `>>` with the old bytes copied first.
+/// Storage crashes at one request, in each of the three ways, right after another program's commit
+/// before that request: for `>>` at every request; for `>`, whose writes are all alike, at every
+/// request that is no `WRITE_AT` and at the first, the middle and the last `WRITE_AT`.
 #[test]
 fn a_long_append_is_whole_or_says_so() {
     const LONG: usize = 131_072 + 1;
@@ -248,12 +250,15 @@ fn a_long_append_is_whole_or_says_so() {
             new,
         };
         let sent = requests(&case, &disk);
-        assert!(sent > LONG / 512);
-        if sign == ">" {
-            // The same requests, but for the copy of the old bytes.
-            continue;
-        }
-        for at in 0..sent {
+        let writes: Vec<usize> = (0..sent.len())
+            .filter(|at| sent[*at] == OBJECT_OP_WRITE_AT)
+            .collect();
+        assert!(writes.len() > LONG / 512);
+        let some = [0, writes.len() / 2, writes.len() - 1].map(|n| writes[n]);
+        for at in 0..sent.len() {
+            if sign == ">" && writes.contains(&at) && !some.contains(&at) {
+                continue;
+            }
             for when in WHENS {
                 check(&case, &disk, &[(at, when)], Some(at));
             }

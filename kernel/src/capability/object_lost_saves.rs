@@ -874,8 +874,8 @@ fn two_crashes_in_one_save_end_as_one_does() {
 
 /// Another program commits between two requests of a save, and storage crashes later. What was
 /// staged by then is durable, half of a save or not. "Saved" is still never false, and after an
-/// error a file is the old one or the new one, never a part of each (#828). Save copy, which writes
-/// to a new file in place, empties it again.
+/// error a file is the old one or the new one, never a part of each (#828). Save copy writes
+/// into the new, empty file that the picker made, and empties it again after an error.
 #[test]
 fn beside_another_programs_commit_a_failure_is_told_and_no_save_is_mixed() {
     let text = "n".repeat(1300);

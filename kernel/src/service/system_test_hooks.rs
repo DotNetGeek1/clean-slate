@@ -27,9 +27,10 @@
 //! storage service to fault at a point of the serial shell's next save: Ctrl-E as it answers the
 //! shell's second good `WRITE_AT` since, Ctrl-F as it takes the shell's next `RENAME`, which is
 //! not carried out (#828: it ends a copy). The syscall it is in returns to address 0, as above. The
-//! line says how many good commits, anyone's, there were since the shell's first such write. Each client that lost changes, in this crash or any other, has
-//! a line of its own (`[HOOK] storage loss client=PID`): it is refused once and may end for it,
-//! as the audit service does.
+//! line says how many good commits, anyone's, there were since the shell's first such write. Each
+//! client that lost changes, in this crash or any other, has a line of its own
+//! (`[HOOK] storage loss client=PID`): it is refused once and may end for it, as the audit service
+//! does.
 //!
 //! **Display mode (#314).** Ctrl-V (`0x16`) asks the display for its smallest settable mode
 //! other than the current one, through the same `SET_MODE` path the presenter's syscall takes,
