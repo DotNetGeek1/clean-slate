@@ -123,6 +123,30 @@ fn a_rebuild_from_the_chain_gives_the_same_summaries() {
     assert_eq!(again.apps(), &kept[..]);
 }
 
+/// #828: a file removed through home is known gone, in the index that was written and read back and
+/// in one rebuilt from the chain alike.
+#[test]
+fn a_file_removed_through_home_is_gone_in_a_rebuilt_index_too() {
+    let mut sys = store_kernel();
+    let mut boot1 = Service::boot(&mut sys);
+    let mut records = boot_one_records();
+    records.push(file(SHELL, HOME_FILE, FileAccess::Delete, 1, 14));
+    boot1.drain(&mut sys, &records, true);
+    let gone = |index: &LedgerIndex| index.app(SHELL).unwrap().files()[0].known.gone;
+    let boot2 = Service::boot(&mut sys);
+    assert_eq!(
+        (boot2.source, gone(&boot2.index)),
+        (LedgerSource::Index, true)
+    );
+    DIRECTORY
+        .unlink(&mut sys, LEDGER_INDEX_NAME)
+        .expect("unlink");
+    let boot3 = Service::boot(&mut sys);
+    assert_eq!(boot3.source, LedgerSource::Rebuilt(5));
+    assert_eq!(boot3.index.apps(), boot2.index.apps());
+    assert!(gone(&boot3.index));
+}
+
 #[test]
 fn an_index_behind_the_chain_is_caught_up() {
     let mut sys = store_kernel();

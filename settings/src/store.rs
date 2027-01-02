@@ -8,7 +8,7 @@
 //! type does not offer one.
 
 use clean_slate_native_abi::status::STATUS_ENOENT;
-use clean_slate_runtime::storage::Directory;
+use clean_slate_runtime::storage::{Directory, Replaced};
 use clean_slate_runtime::{Error, Syscalls};
 
 use crate::record::{Settings, RECORD_MAX_BYTES, STATE_FILE};
@@ -21,7 +21,8 @@ pub trait StateRead {
 
 /// Reads and replaces the record.
 pub trait StateWrite: StateRead {
-    /// Replaces the record with `data`, truncates it to that length and commits.
+    /// Replaces the record with `data` and commits: whole, or the old record is kept (#828). After
+    /// an error the record is the old one, or exactly `data` when only the commit failed.
     fn write(&mut self, data: &[u8]) -> Result<(), Error>;
 }
 
@@ -68,15 +69,12 @@ impl<S: Syscalls> StateRead for StateDir<S> {
 
 impl<S: Syscalls> StateWrite for StateDir<S> {
     fn write(&mut self, data: &[u8]) -> Result<(), Error> {
-        let entry = match self.dir.open(&mut self.sys, STATE_FILE) {
-            Ok(entry) => entry,
-            Err(Error::Failed(STATUS_ENOENT)) => self.dir.create(&mut self.sys, STATE_FILE)?,
-            Err(error) => return Err(error),
-        };
-        entry.object.write_at(&mut self.sys, 0, data)?;
-        entry.object.truncate(&mut self.sys, data.len() as u64)?;
-        self.dir
-            .set_len(&mut self.sys, entry.slot, data.len() as u64)
+        match self.dir.replace(&mut self.sys, STATE_FILE, data) {
+            Ok(()) => Ok(()),
+            Err(Replaced::Unchanged(error)) => Err(error),
+            // The new table is staged: one more commit can still make it durable.
+            Err(Replaced::Staged(_)) => self.dir.commit(&mut self.sys),
+        }
     }
 }
 
