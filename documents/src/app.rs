@@ -4,7 +4,8 @@
 //!
 //! The buffer is never lost: a failed save leaves the editor dirty with the text in it,
 //! switching away from a dirty file or closing the window asks to save, discard or cancel,
-//! and a stop notice saves a dirty buffer to `<name>.unsaved` instead of blocking the stop.
+//! and a stop notice saves a dirty buffer to `<name>.unsaved` instead of blocking the stop, as
+//! the loss of the window does (#823).
 //!
 //! Files outside Documents come through the system's file picker (#458, #460): "Open other"
 //! (Ctrl+O) opens one the person picks, and "Save copy" (Ctrl+Shift+S) writes the buffer to a
@@ -54,8 +55,8 @@ const ELSEWHERE_SAVE: &str = "Opened from elsewhere: Save copy (Ctrl+Shift+S) ke
 /// The theme every part of the window paints with.
 pub const THEME: &Theme = &CLEAN_SLATE_DARK;
 
-/// #665: tries a stop's save of a dirty buffer makes while storage is busy
-/// ([`App::stop_waiting`]).
+/// #665: tries a rescue save of a dirty buffer makes while storage is busy
+/// ([`App::rescue_waiting`]).
 pub const STOP_BUSY_TRIES: u32 = 5;
 
 /// `attempt`, made again after `wait` while it fails `Error::WouldBlock`, [`STOP_BUSY_TRIES`]
@@ -773,43 +774,52 @@ impl App {
     /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period. A store that
     /// waits out a busy queue by itself (`DocStore::stop_by`, #823) needs no `wait`.
     pub fn stop_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
-        let mut saved = 0;
-        if let Some(open) = self.open.filter(|open| open.elsewhere) {
-            if self.editor.is_dirty() && open.read_only.is_none() {
-                match busy_retried(wait, || self.recover_other(open.name, store)) {
-                    Ok(()) => {
-                        saved += 1;
-                        self.log(format!("[DOC ] saved-other bytes={}\n", self.editor.len()));
-                    }
-                    Err(error) => self.log_not_rescued("recover-other", error),
-                }
-            }
-        } else if let Some(open) = self.open {
-            if self.editor.is_dirty() && open.read_only.is_none() {
-                let recovery = open.name.recovery();
-                let bytes = self.editor.bytes();
-                match busy_retried(wait, || store.write(recovery.as_bytes(), bytes)) {
-                    Ok(()) => {
-                        saved += 1;
-                        self.log(format!(
-                            "[DOC ] saved name={} bytes={}\n",
-                            recovery.display(),
-                            self.editor.len()
-                        ));
-                    }
-                    Err(error) => self.log_not_rescued("recover", error),
-                }
-            }
-        }
+        let saved = self.rescue_waiting(store, wait).unwrap_or_else(|error| {
+            self.log_not_rescued(error);
+            0
+        });
         self.log(format!("[DOC ] stop saved={saved}\n"));
         saved
     }
 
-    /// The line for a stop's save that failed. When the whole text was kept all the same
+    /// The save of [`Self::stop_waiting`] alone: also for a window that was lost (#823), which is
+    /// no stop. An error is the caller's to log ([`Self::log_not_rescued`]).
+    pub fn rescue_waiting(
+        &mut self,
+        store: &mut dyn Store,
+        wait: &mut dyn FnMut(),
+    ) -> Result<usize, Error> {
+        let Some(open) = self
+            .open
+            .filter(|open| self.editor.is_dirty() && open.read_only.is_none())
+        else {
+            return Ok(0);
+        };
+        if open.elsewhere {
+            busy_retried(wait, || self.recover_other(open.name, store))?;
+            self.log(format!("[DOC ] saved-other bytes={}\n", self.editor.len()));
+        } else {
+            let recovery = open.name.recovery();
+            let bytes = self.editor.bytes();
+            busy_retried(wait, || store.write(recovery.as_bytes(), bytes))?;
+            self.log(format!(
+                "[DOC ] saved name={} bytes={}\n",
+                recovery.display(),
+                self.editor.len()
+            ));
+        }
+        Ok(1)
+    }
+
+    /// The line for a rescue save that failed. When the whole text was kept all the same
     /// ([`SAVE_KEPT`]), it says under which name the next start puts it (the first free one:
     /// `recovered-save`, `recovered-save-2`, ...). When all nine are taken the file stays as it is,
     /// not listed, until one is deleted; and the list shows only the folder's first 15 files.
-    fn log_not_rescued(&mut self, op: &str, error: Error) {
+    pub fn log_not_rescued(&mut self, error: Error) {
+        let op = match self.open {
+            Some(open) if open.elsewhere => "recover-other",
+            _ => "recover",
+        };
         self.log(if error == SAVE_KEPT {
             let bytes = self.editor.len();
             format!("[DOC ] error op={op} kept=recovered-save bytes={bytes}\n")
@@ -818,13 +828,13 @@ impl App {
         });
     }
 
-    /// Saves the buffer of a file from elsewhere into Documents at a stop, as the first of
+    /// Saves the buffer of a file from elsewhere into Documents at a rescue, as the first of
     /// `<name>.other.unsaved`, `<name>.other2.unsaved`, ... that Documents does not have
     /// (`create` refuses a taken name, so nothing is overwritten). The store decides whether
     /// there is room, as for a Documents file's recovery: when `create` refuses for space, or
     /// every candidate is taken, nothing is written (`ENOSPC`) and the text is lost, since the
     /// app has no other place to put it. A file made whose write then fails is removed again
-    /// (best effort), so the next stop does not skip its name; but not after
+    /// (best effort), so the next rescue does not skip its name; but not after
     /// [`SAVE_UNCONFIRMED`] (#822): the file may hold the whole text, and be its only copy. After
     /// any other error it is as `create` made it, empty ([`Store::write`]), after [`SAVE_KEPT`]
     /// as well: the store has made the text durable elsewhere by then.

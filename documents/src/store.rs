@@ -35,7 +35,7 @@
 //!   exactly the new bytes or exactly as it was, decided by the next commit or a storage
 //!   restart); the temporary file still under its own name means the rename never happened,
 //!   so it is removed and the error returned; anything else is an error, never a save. Two
-//!   commits: the create and the rename. At a stop it is not removed once it holds the whole
+//!   commits: the create and the rename. In a rescue it is not removed once it holds the whole
 //!   text, which the app is about to lose: it is committed, and the next start shows it to the
 //!   person ([`SAVE_KEPT`], #823).
 //! - In a name table (the app's own state directory), `storage::Directory::replace` writes the
@@ -47,8 +47,9 @@
 //!
 //! **Few, large writes (#823).** With a shared buffer ([`DocStore::use_large_writes`]) a file's
 //! bytes go to storage 128 KiB a request in place of 512 bytes: a save of 1 MiB is 13 requests,
-//! not 2,053. When the app is being stopped ([`DocStore::stop_by`]) a request the busy queue
-//! refuses is sent again until shortly before the kernel ends the app (see [`crate::stop`]).
+//! not 2,053. In a rescue, when the app is being stopped or has lost its window
+//! ([`DocStore::stop_by`]), a request the busy queue refuses is sent again until shortly before
+//! the app's deadline (see [`crate::stop`]).
 
 use alloc::vec::Vec;
 
@@ -100,9 +101,9 @@ const RECOVERED: [&str; 9] = [
 /// them.
 pub const SAVE_UNCONFIRMED: Error = Error::Failed(Status::Pending.raw());
 
-/// A rescue save at a stop that could not give the text its name (#823): the whole text is
-/// durable in [`SAVE_TEMP`], and the next start moves it to a name of [`RECOVERED`]. The name
-/// saved is as it was. 0 is no status, so nothing else fails so. When a crash of the storage
+/// A rescue save, at a stop or a lost window, that could not give the text its name (#823): the
+/// whole text is durable in [`SAVE_TEMP`], and the next start moves it to a name of
+/// [`RECOVERED`]. The name saved is as it was. 0 is no status, so nothing else fails so. When a crash of the storage
 /// service lost staged text of the save, the commit fails (#826): the save then fails with the
 /// rename's error, and is never this.
 pub const SAVE_KEPT: Error = Error::Failed(0);
@@ -117,7 +118,7 @@ pub trait Store {
     /// Replaces `name`'s bytes with `data` (creating it when missing) and commits. An error
     /// leaves `name` exactly as it was, staged and durable, whatever is committed later (#573);
     /// except [`SAVE_UNCONFIRMED`], after which it is either as it was or exactly `data`.
-    /// [`SAVE_KEPT`], at a stop only: `name` is as it was, and `data` is kept elsewhere.
+    /// [`SAVE_KEPT`], in a rescue only: `name` is as it was, and `data` is kept elsewhere.
     fn write(&mut self, name: &[u8], data: &[u8]) -> Result<(), Error>;
     /// Creates an empty `name`; `EEXIST` when there is one.
     fn create(&mut self, name: &[u8]) -> Result<(), Error>;
@@ -189,7 +190,7 @@ impl<S: Syscalls> DocStore<S> {
     }
 
     /// Writes files through a shared buffer of 128 KiB from now on (#823). It is allocated here,
-    /// since there may be none to have at a stop. Without one, files are written 512 bytes at a
+    /// since there may be none to have in a rescue. Without one, files are written 512 bytes at a
     /// time as before, and the next write asks for one again.
     pub fn use_large_writes(&mut self) {
         self.large_writes = true;
@@ -203,19 +204,32 @@ impl<S: Syscalls> DocStore<S> {
         }
     }
 
-    /// The app is being stopped and ends at `deadline_ns` (`process::stop_requested`; `None` when
-    /// that is not known): a request the busy storage queue refuses is sent again from now on,
-    /// asleep on `idle_bit` of `work` in between, a bit nothing sets (#823). False when too
-    /// little time is left for that, or the time is not known; a refusal is then an error at
-    /// once, as before a stop. Either way, a whole text that cannot be given its name is kept
-    /// ([`SAVE_KEPT`]).
+    /// A rescue begins, and the app ends at `deadline_ns`: the time `process::stop_requested`
+    /// gives at a stop, or the app's own at a lost window; `None` when it is not known. A request
+    /// the busy storage queue refuses is sent again from now on, asleep on `idle_bit` of `work` in
+    /// between, a bit nothing sets (#823). False when too little time is left for that, or the
+    /// time is not known; a refusal is then an error at once, as before a rescue. Either way, a
+    /// whole text that cannot be given its name is kept ([`SAVE_KEPT`]).
     pub fn stop_by(&mut self, deadline_ns: Option<u64>, work: WorkSet, idle_bit: u32) -> bool {
         self.sys.stop_by(deadline_ns, work, idle_bit)
     }
 
+    /// The deadline [`Self::stop_by`] is given next is the app's own, at the loss of its window,
+    /// and no stop's: should a stop be asked for before the save ends, its deadline counts from
+    /// then on when it is the earlier one (#823).
+    pub fn heed_stop(&mut self) {
+        self.sys.heeds_stop = true;
+    }
+
+    /// Whether there is time in the rescue under way to make a failed save once more: as much as
+    /// [`Self::take_old_refusal`] asks for, a stop asked for meanwhile counted.
+    pub fn time_for_another_try(&mut self) -> bool {
+        self.sys.has_left(REFUSAL_MARGIN_NS)
+    }
+
     /// Takes the error the kernel may still owe the app for an earlier crash of the storage
     /// service (#826), so that the rescue that follows is not refused for it: one commit, whose
-    /// answer is ignored. Called at a stop with a text to save, before [`Self::stop_by`]; it does
+    /// answer is ignored. Called with a text to rescue, before [`Self::stop_by`]; it does
     /// nothing when too little time is left (`stop::REFUSAL_MARGIN_NS`) or the time is not known.
     pub fn take_old_refusal(&mut self, deadline_ns: Option<u64>) {
         let in_time = deadline_ns.is_some_and(|deadline_ns| {

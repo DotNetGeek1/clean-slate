@@ -1,11 +1,12 @@
 //! CPL3 Documents app (#415).
 //!
 //! Reads the Documents folder through the directory capability on its launch page (#414),
-//! connects to the compositor port named there and maps its window, then waits on the
-//! connection and the stop notice through one work set. It never wakes on its own. Closing
-//! the window asks about unsaved changes first; the stop notice (#374) saves a dirty buffer to
-//! `<name>.unsaved` and ends it. It keeps trying until shortly before the kernel ends the app
-//! (#823, `clean_slate_documents::stop`).
+//! connects to the compositor port named there and hands over to `clean_slate_documents::run`,
+//! which maps its window, then waits on the connection and the stop notice through one work
+//! set. It never wakes on its own. Closing the window asks about unsaved changes first; the
+//! stop notice (#374) saves a dirty buffer to `<name>.unsaved` and ends it. It keeps trying
+//! until shortly before the kernel ends the app (#823, `clean_slate_documents::stop`). A lost
+//! window (the compositor ended, say) saves the buffer aside in the same way.
 //!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
 //! its lines go to, `READ | WRITE | DIRECTORY` on the Documents folder alone, and the same on
@@ -33,31 +34,16 @@ use core::alloc::Layout;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use clean_slate_documents::host::{allocate_buffers, exit_reason, Client};
-use clean_slate_documents::report::ready_line;
+use clean_slate_documents::host::{exit_reason, Client};
+use clean_slate_documents::run::{self, End};
 use clean_slate_documents::state::LastOpen;
-use clean_slate_documents::{DocStore, ExitReason, Outcome, Session};
+use clean_slate_documents::{DocStore, Outcome, Session};
 use clean_slate_native_abi::desktop::{DesktopLaunchPage, DESKTOP_LAUNCH_ADDRESS, NO_CONSOLE};
 use clean_slate_runtime::console::Console;
 use clean_slate_runtime::heap::{exit_out_of_memory, RuntimeHeap};
-use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
 use clean_slate_runtime::storage::{self, Directory};
-use clean_slate_runtime::{process, Error, Kernel};
+use clean_slate_runtime::{process, Kernel};
 use clean_slate_ui::editor::Limits;
-
-/// Work-set bits: the compositor connection, and the stop notice (#374).
-const COMPOSITOR_BIT: u32 = 0;
-const STOP_BIT: u32 = 1;
-/// A bit nothing is bound to: a stop's wait for a busy storage queue sleeps on it.
-const IDLE_BIT: u32 = 2;
-/// #665: how long a stop waits between tries of a save the busy storage queue refused, when the
-/// stop's deadline is not known or too near for `DocStore::stop_by`.
-const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
-// The waits take at most a tenth of the stop grace period init gives the app.
-const _: () = assert!(
-    (clean_slate_documents::app::STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS
-        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 10
-);
 
 #[global_allocator]
 static HEAP: RuntimeHeap = RuntimeHeap::new();
@@ -76,20 +62,8 @@ impl Log {
 
     /// The lines the app logged since the last call.
     fn drain(&self, session: &mut Session) {
-        for line in session.app_mut().take_lines() {
-            self.line(&line);
-        }
+        run::drain(&mut |line| self.line(line), session);
     }
-}
-
-/// Why the loop ended, beyond the session's own outcome.
-#[derive(Clone, Copy)]
-enum End {
-    Session(Outcome),
-    NoFolder,
-    WaitFailed,
-    /// Init asked the app to stop (#374); a dirty buffer was saved aside.
-    Stopped,
 }
 
 fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
@@ -126,97 +100,15 @@ fn run(log: &Log, boot: &DesktopLaunchPage, session: &mut Session) -> End {
         log.line("[DOC ] exit reason=connect\n");
         return End::Session(Outcome::Continue);
     };
-    let end = attached(log, &mut client, &mut store, &mut last, session);
+    let end = run::attached(
+        &mut |line| log.line(line),
+        &mut client,
+        &mut store,
+        &mut last,
+        session,
+    );
     client.shut_down();
     end
-}
-
-fn attached(
-    log: &Log,
-    client: &mut Client<Kernel>,
-    store: &mut DocStore<Kernel>,
-    last: &mut LastOpen<DocStore<Kernel>>,
-    session: &mut Session,
-) -> End {
-    if allocate_buffers(client).is_err() {
-        return End::Session(Outcome::Exit(ExitReason::NoPixels));
-    }
-    // #823: after the window's own buffers, which the app cannot do without.
-    store.use_large_writes();
-    let Ok(work) = WorkSet::create(&mut Kernel) else {
-        return End::WaitFailed;
-    };
-    if client
-        .connection()
-        .bind_events(&mut Kernel, work, COMPOSITOR_BIT)
-        .is_err()
-    {
-        return End::WaitFailed;
-    }
-    let stop = process::StopNotice::bind(&mut Kernel, work, STOP_BIT);
-    let mut outcome = session.start(client);
-    let mut announced = false;
-    while outcome == Outcome::Continue {
-        let ready = match work.wait(
-            &mut Kernel,
-            (1 << COMPOSITOR_BIT) | stop.mask(),
-            Wait::FOREVER,
-        ) {
-            Ok(ready) if stop.asked(ready) => {
-                // #823: the store sends a refused request again until shortly before the
-                // deadline, and then lets no further try of the save begin.
-                let deadline = process::stop_requested(&mut Kernel).ok().flatten();
-                // #826: an error owed for an earlier crash of storage is not the rescue's.
-                if session.app().is_dirty() {
-                    store.take_old_refusal(deadline);
-                }
-                let keeps_trying = store.stop_by(deadline, work, IDLE_BIT);
-                // #665: without that, a busy storage queue gets a few short waits before the
-                // text is given up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at
-                // most).
-                let mut wait = || {
-                    if keeps_trying {
-                        return;
-                    }
-                    if let Ok(now) = clean_slate_runtime::clock::monotonic(&mut Kernel) {
-                        let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
-                        let _ = work.sleep_until(&mut Kernel, 1 << IDLE_BIT, deadline);
-                    }
-                };
-                session.app_mut().stop_waiting(store, &mut wait);
-                log.drain(session);
-                return End::Stopped;
-            }
-            Ok(ready) => ready,
-            Err(_) => return End::WaitFailed,
-        };
-        if ready & (1 << COMPOSITOR_BIT) != 0 {
-            loop {
-                match client.next_event(Wait::No) {
-                    Ok(event) => {
-                        outcome = session.handle(&event, client, store);
-                        log.drain(session);
-                        last.note(session.app());
-                        if outcome != Outcome::Continue {
-                            break;
-                        }
-                    }
-                    Err(Error::WouldBlock) => break,
-                    Err(error) => {
-                        outcome = Outcome::Exit(ExitReason::HostFailed(error));
-                        break;
-                    }
-                }
-            }
-        }
-        // Ready once the window is mapped.
-        if !announced && session.is_running() {
-            announced = true;
-            log.line(ready_line(session.app().files().len()).as_str());
-            let _ = process::report_ready(&mut Kernel, 0);
-        }
-    }
-    End::Session(outcome)
 }
 
 #[no_mangle]

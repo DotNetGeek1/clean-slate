@@ -7,6 +7,15 @@
 //! that leaves open whether the request was carried out included. Before a stop it changes
 //! nothing.
 //!
+//! A window lost with text not saved (`crate::run`) gets the same rescue. Nothing ends the app at
+//! a given time then, so its deadline is one the app sets itself (`run::LOST_GRACE_NS`), until a
+//! stop is asked for: `StopCalls` looks for one whenever it compares the time, and from then on
+//! the earlier of the two deadlines counts, with all the margins below. There is time then for what
+//! a stop has none for: a save that failed for another reason than a busy queue is made once more,
+//! unless the text was kept or may have been saved, or [`REFUSAL_MARGIN_NS`] or less is left. That
+//! helps when storage crashed during the save: requests wait while it starts again (2 s after its
+//! first crash), one change is refused to tell the app of the loss (#826), and the next are done.
+//!
 //! How long before the deadline each part of a save gives up. The times are from 200 measured
 //! saves on a busy PC (#823):
 //!
@@ -45,7 +54,7 @@ use clean_slate_native_abi::object::{OBJECT_SUBOP_SUBMIT_AT, SYSCALL_NR_CAP_OBJE
 use clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS;
 use clean_slate_native_abi::status::STATUS_EAGAIN;
 use clean_slate_runtime::port::{Deadline, WorkSet};
-use clean_slate_runtime::{clock, Syscalls};
+use clean_slate_runtime::{clock, process, Syscalls};
 
 /// The sleep before a refused request is sent again. With 10 ms only 3 of 40 saves beside two
 /// programs that never pause were done in time, with 1 ms 24 of 40.
@@ -54,7 +63,7 @@ pub const RENAME_MARGIN_NS: u64 = 400_000_000;
 pub const CLEANUP_MARGIN_NS: u64 = 200_000_000;
 pub const EXIT_MARGIN_NS: u64 = 50_000_000;
 /// With less time than this left, the commit that takes an old refusal is not sent: the rescue
-/// needs it.
+/// needs it. Nor is a failed save made once more at a lost window.
 pub const REFUSAL_MARGIN_NS: u64 = SERVICE_STOP_GRACE_NS * 3 / 4;
 const _: () = assert!(
     EXIT_MARGIN_NS < CLEANUP_MARGIN_NS
@@ -86,21 +95,40 @@ impl Step {
 
 /// A stop under way.
 struct Stop {
-    /// When the kernel ends the app.
+    /// When the kernel ends the app, or when the app means to end itself.
     deadline_ns: u64,
     work: WorkSet,
     /// A work-set mask nothing sets, to sleep on.
     idle: u32,
     /// A request was given up on: no further save is begun.
     given_up: bool,
+    /// The deadline is the app's own, and a stop may still be asked for.
+    heeds_stop: bool,
+}
+
+impl Stop {
+    /// Whether less than `margin_ns` is left, or the time is not known.
+    fn passed<S: Syscalls>(&mut self, sys: &mut S, margin_ns: u64) -> bool {
+        if self.heeds_stop {
+            if let Ok(Some(asked_ns)) = process::stop_requested(sys) {
+                self.deadline_ns = self.deadline_ns.min(asked_ns);
+                self.heeds_stop = false;
+            }
+        }
+        clock::monotonic(sys).map_or(true, |now| {
+            now >= self.deadline_ns.saturating_sub(margin_ns)
+        })
+    }
 }
 
 /// The system calls of a store, with the retries of a stop.
 pub(crate) struct StopCalls<S> {
     pub(crate) sys: S,
     pub(crate) step: Step,
-    /// The app is being stopped, whether or not requests are sent again.
+    /// The app is ending, at a stop or a lost window, whether or not requests are sent again.
     pub(crate) stopping: bool,
+    /// See [`crate::store::DocStore::heed_stop`].
+    pub(crate) heeds_stop: bool,
     stop: Option<Stop>,
 }
 
@@ -110,6 +138,7 @@ impl<S: Syscalls> StopCalls<S> {
             sys,
             step: Step::Write,
             stopping: false,
+            heeds_stop: false,
             stop: None,
         }
     }
@@ -132,8 +161,16 @@ impl<S: Syscalls> StopCalls<S> {
             work,
             idle: 1 << idle_bit,
             given_up: false,
+            heeds_stop: self.heeds_stop,
         });
         in_time
+    }
+
+    /// Whether requests are sent again and more than `margin_ns` is left.
+    pub(crate) fn has_left(&mut self, margin_ns: u64) -> bool {
+        let Self { sys, stop, .. } = self;
+        stop.as_mut()
+            .is_some_and(|stop| !stop.passed(sys, margin_ns))
     }
 }
 
@@ -148,12 +185,7 @@ impl<S: Syscalls> Syscalls for StopCalls<S> {
         else {
             return sys.syscall(nr, args);
         };
-        let passed = |sys: &mut S, margin_ns: u64| {
-            clock::monotonic(sys).map_or(true, |now| {
-                now >= stop.deadline_ns.saturating_sub(margin_ns)
-            })
-        };
-        if *step == Step::Write && (stop.given_up || passed(sys, CLEANUP_MARGIN_NS)) {
+        if *step == Step::Write && (stop.given_up || stop.passed(sys, CLEANUP_MARGIN_NS)) {
             stop.given_up = true;
             return STATUS_EAGAIN;
         }
@@ -162,7 +194,7 @@ impl<S: Syscalls> Syscalls for StopCalls<S> {
             if answer != STATUS_EAGAIN {
                 return answer;
             }
-            let slept = !passed(sys, step.margin_ns())
+            let slept = !stop.passed(sys, step.margin_ns())
                 && clock::monotonic(sys)
                     .and_then(|now| {
                         let until = Deadline::after(now, RETRY_NS);

@@ -3,7 +3,7 @@
 //! and delete. Its storage authority is the Documents folder (#414), never the rest of home,
 //! and its own state directory (#464), where it keeps the name of the last open document.
 //!
-//! Everything but the syscalls is here and host-testable:
+//! Everything but the launch page is here and host-testable:
 //!
 //! - [`store`]: the folder as a [`Store`], over the directory capability, and its listing.
 //! - [`mem`]: an in-memory [`Store`] for tests and the reference renders.
@@ -13,7 +13,9 @@
 //! - [`session`]: the compositor protocol client, sans IO.
 //! - [`reference`]: the reference states and their probes.
 //! - [`host`]: the runtime compositor client as the session's host.
-//! - [`stop`]: how long a stop's rescue save keeps trying while storage is busy (#823).
+//! - [`run`]: the loop over the window's events and the stop notice, and the rescue save of text
+//!   not saved when a stop or the loss of the window ends it.
+//! - [`stop`]: how long a rescue save keeps trying while storage is busy (#823).
 //! - [`state`]: the last open document, kept in the app's own state directory (#464).
 
 #![cfg_attr(not(test), no_std)]
@@ -28,6 +30,7 @@ pub mod mem;
 pub mod reference;
 pub mod render;
 pub mod report;
+pub mod run;
 pub mod session;
 pub mod state;
 pub mod stop;

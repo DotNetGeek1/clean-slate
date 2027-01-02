@@ -19,10 +19,13 @@
 //!    it aside (`[DOC ] stop saved=1`) before the guest powers off.
 //! 3. **Recovery**: Documents lists `Untitled` and `Untitled.unsaved`, with `Untitled` open
 //!    again, as the host renders them, and the recovery file opens with the unsaved text's
-//!    byte count.
+//!    byte count. A line is typed into it and not saved, and the compositor is faulted (Ctrl-]
+//!    on COM1): the app saves the text aside (#823, `[DOC ] saved name=Untitled.unsaved.unsaved`)
+//!    before it ends with `[DOC ] exit reason=compositor-gone`, and `cat` in the serial shell
+//!    prints it.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clean_slate_documents::app::Button;
 use clean_slate_documents::mem::MemStore;
@@ -74,12 +77,18 @@ const FORBIDDEN: [&str; 11] = [
     "[INIT] system stop refused",
     "[DOC ] error op=",
     "[DOC ] exit reason=closed",
-    "[DOC ] exit reason=compositor-gone",
     "[DOC ] exit reason=failed",
     "[DOC ] exit reason=connect",
     "[DOC ] exit reason=no-folder",
     "[DOC ] exit reason=out-of-memory",
+    COMPOSITOR_GONE,
 ];
+const COMPOSITOR_GONE: &str = "[DOC ] exit reason=compositor-gone";
+/// [`FORBIDDEN`] in the boot whose last step faults the compositor: all but
+/// [`COMPOSITOR_GONE`], which that step itself refuses until the fault is sent.
+const FORBIDDEN_BUT_GONE: &[&str] = FORBIDDEN.split_at(FORBIDDEN.len() - 1).0;
+/// The byte on COM1 that faults the compositor in the hooks build.
+const COMPOSITOR_FAULT: &[u8] = b"\x1d";
 
 /// The serial shell's manifest row.
 pub(crate) const SHELL_ROW: u32 = 0x5400;
@@ -90,6 +99,10 @@ const RECOVERY: &str = "Untitled.unsaved";
 const LINES: [&str; 2] = ["hello from clean-slate", "second line"];
 /// The line typed in the second boot and never saved.
 const DRAFT: &str = "draft";
+/// The line typed in the third boot and not saved when the compositor ends, and where the app
+/// saves it: aside from the recovery file, which is open.
+const LAST: &str = "last words";
+const LAST_RECOVERY: &str = "Untitled.unsaved.unsaved";
 /// A file in home, outside Documents.
 const PRIVATE: &str = "private.txt";
 
@@ -101,6 +114,12 @@ fn saved_text() -> String {
 /// What the recovery file holds: the draft line typed at the start of the reopened file.
 fn recovery_text() -> String {
     format!("{DRAFT}\n{}", saved_text())
+}
+
+/// What the file saved when the window is lost holds: the last line typed at the start of the
+/// recovery file.
+fn last_text() -> String {
+    format!("{LAST}\n{}", recovery_text())
 }
 
 /// One of Documents' `[DOC ]` lines from `pid`, as the text after `[DOC ] {prefix}`.
@@ -202,6 +221,22 @@ fn check_stop(segment: &str, pid: u64, draft: bool) -> Result<(), String> {
         None => Err(format!(
             "no \"[DOC ] stop saved=\" from Documents pid={pid}"
         )),
+    }
+}
+
+/// #823: Documents lost its window with text not saved: it saved the text aside, and only then
+/// ended, as an app whose compositor is gone and not as one that was stopped.
+fn check_loss(segment: &str, pid: u64) -> Result<(), String> {
+    check_named(segment, pid, "saved", LAST_RECOVERY, last_text().len())?;
+    let from = |text: &str| segment.find(&format!("[IPC ] console pid={pid}: {text}"));
+    let gone =
+        from(COMPOSITOR_GONE).ok_or_else(|| format!("no {COMPOSITOR_GONE:?} from pid={pid}"))?;
+    if from("[DOC ] saved ") > Some(gone) {
+        return Err("Documents ended before it saved the text".to_owned());
+    }
+    match doc_line(segment, pid, "stop saved=") {
+        Some(_) => Err("Documents took the loss of its window for a stop".to_owned()),
+        None => Ok(()),
     }
 }
 
@@ -460,12 +495,17 @@ pub(crate) const CTRL_S: [InputAction; 4] = [
     },
 ];
 
-fn boot(disk: &Path, fixture_port: u16, log: &'static str) -> Result<(Lane, u64), XtaskError> {
+fn boot(
+    disk: &Path,
+    fixture_port: u16,
+    forbidden: &'static [&'static str],
+    log: &'static str,
+) -> Result<(Lane, u64), XtaskError> {
     let session = Session::start(
         &[HOOKS_FEATURE],
         config(disk, fixture_port),
         true,
-        &FORBIDDEN,
+        forbidden,
         LANE_TIMEOUT,
         log,
     )?;
@@ -509,7 +549,7 @@ fn shut_down(mut lane: Lane, documents: u64, draft: bool) -> Result<(), XtaskErr
 
 fn write(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("[SDC ] step: first boot");
-    let (mut lane, shell) = boot(disk, fixture_port, LOGS[0])?;
+    let (mut lane, shell) = boot(disk, fixture_port, &FORBIDDEN, LOGS[0])?;
 
     println!("\n[SDC ] step: open Documents from the rail");
     // Each boot is its own QEMU session: the boot windows are the only ones up.
@@ -572,7 +612,7 @@ fn write(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
 
 fn reopen(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SDC ] step: second boot on the same disk");
-    let (mut lane, shell) = boot(disk, fixture_port, LOGS[1])?;
+    let (mut lane, shell) = boot(disk, fixture_port, &FORBIDDEN, LOGS[1])?;
     lane.serial("ls", "ls", &mut |segment| {
         listed_by_shell(segment, shell, PRIVATE)
     })?;
@@ -615,7 +655,7 @@ fn reopen(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
 
 fn recover(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
     println!("\n[SDC ] step: third boot on the same disk");
-    let (mut lane, _) = boot(disk, fixture_port, LOGS[2])?;
+    let (mut lane, shell) = boot(disk, fixture_port, FORBIDDEN_BUT_GONE, LOGS[2])?;
     let (documents, origin) = lane.open_documents(2)?;
     lane.compare("recovered", origin, Shown::Recovered)?;
 
@@ -629,6 +669,39 @@ fn recover(disk: &Path, fixture_port: u16) -> Result<(), XtaskError> {
         check_named(segment, documents, "open", RECOVERY, bytes)
     })?;
     let _ = lane.screendump("recovery-open")?;
+
+    println!("\n[SDC ] step: a line typed and not saved when the compositor ends");
+    lane.type_keys(LAST)?;
+    lane.pace(Duration::from_millis(1000))?;
+    let shot = lane.screendump("last-words")?;
+    if let Err(error) = check_dirty(&shot, origin, RECOVERY) {
+        return lane.session.fail(error);
+    }
+    if lane.session.transcript().contains(COMPOSITOR_GONE) {
+        return lane
+            .session
+            .fail(format!("{COMPOSITOR_GONE:?} before the fault"));
+    }
+    let faulted = Instant::now();
+    lane.session.type_serial(COMPOSITOR_FAULT)?;
+    lane.session.wait("rescue", STEP_TIMEOUT, &mut |segment| {
+        check_loss(segment, documents)
+    })?;
+    println!(
+        "\n[SDC ] Documents saved the text to {LAST_RECOVERY} and ended within {} ms of the fault",
+        faulted.elapsed().as_millis()
+    );
+    let text = last_text();
+    lane.serial(
+        "cat the rescued text",
+        &format!("cat Documents/{LAST_RECOVERY}"),
+        &mut |segment| match text.lines().find(|line| !said(segment, shell, line)) {
+            None => Ok(()),
+            Some(line) => Err(format!(
+                "cat Documents/{LAST_RECOVERY} has not printed {line:?}"
+            )),
+        },
+    )?;
     lane.session.finish()?;
     Ok(())
 }
@@ -755,6 +828,38 @@ mod tests {
         let clean = format!("[IPC ] console pid={DOC}: [DOC ] stop saved=0\n");
         assert_eq!(check_stop(&clean, DOC, false), Ok(()));
         assert!(check_stop(&clean, DOC, true).is_err());
+    }
+
+    #[test]
+    fn a_lost_window_saves_the_text_and_then_ends_without_a_stop() {
+        assert!(!text_keys(LAST).is_empty());
+        let recovery = Name::new(RECOVERY.as_bytes()).recovery();
+        assert_eq!(recovery.display(), LAST_RECOVERY);
+        let bytes = last_text().len();
+        let saved =
+            format!("[IPC ] console pid={DOC}: [DOC ] saved name={LAST_RECOVERY} bytes={bytes}\n");
+        let gone = format!("[IPC ] console pid={DOC}: {COMPOSITOR_GONE}\n");
+        let stop = format!("[IPC ] console pid={DOC}: [DOC ] stop saved=1\n");
+        assert_eq!(check_loss(&format!("{saved}{gone}"), DOC), Ok(()));
+        for bad in [
+            gone.clone(),
+            saved.clone(),
+            format!("{gone}{saved}"),
+            format!("{saved}{stop}{gone}"),
+        ] {
+            assert!(check_loss(&bad, DOC).is_err(), "{bad}");
+        }
+    }
+
+    /// Only the boot that faults the compositor lets Documents lose it, and nothing else.
+    #[test]
+    fn the_boot_with_the_fault_forbids_all_else() {
+        assert!(FORBIDDEN.contains(&COMPOSITOR_GONE));
+        let others: Vec<&str> = FORBIDDEN
+            .into_iter()
+            .filter(|line| *line != COMPOSITOR_GONE)
+            .collect();
+        assert_eq!(FORBIDDEN_BUT_GONE, others);
     }
 
     #[test]
