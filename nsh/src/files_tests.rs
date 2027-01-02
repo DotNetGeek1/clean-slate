@@ -514,8 +514,11 @@ fn rm_refused_for_space_says_the_file_has_been_kept() {
 fn a_redirection_looks_its_file_up_again_after_the_command() {
     let mut home = Home::new();
     home.out("echo one > log; echo a longer one > other");
-    // The command made the file longer: nothing of that is cut off.
-    home.out("cp other log >> log");
+    // The command put a new file there (#828): nothing of it is cut off.
+    assert_eq!(
+        home.run("cp other log >> log"),
+        ("nsh: log: another file has this name now\n".to_string(), 1)
+    );
     assert_eq!(home.out("cat log"), "a longer one\n");
     for redirect in [">", ">>"] {
         home.out("echo one > log; echo a longer one > other");
