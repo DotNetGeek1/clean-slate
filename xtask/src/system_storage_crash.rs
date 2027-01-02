@@ -2,12 +2,13 @@
 //! of `test-system-shutdown`, on the hooks build (`kernel/src/service/system_test_hooks.rs`).
 //!
 //! The shell copies a longer file over an older one. Ctrl-E before it makes the real storage
-//! service fault as it answers the copy's second write; Ctrl-F as it takes the copy's commit, which
-//! is then not carried out. Each time init must start the service again, the kernel must say that
+//! service fault as it answers the copy's second write; Ctrl-F as it takes the copy's rename (#828:
+//! the one request that puts the new bytes in the old file's place), which is then not carried
+//! out. Each time init must start the service again, the kernel must say that
 //! staged changes were lost, and `cp` must say `storage I/O error` and end with status 1, never 0.
-//! Where nothing was committed since the copy's first write (the hook counts the commits: the
-//! audit service makes some) the old file must be whole. The same `cp` again must work, and the
-//! file it leaves must be there after the system was stopped and booted again.
+//! The old file must be whole, also where something was committed since the copy's first write
+//! (the hook counts the commits: the audit service makes some). The same `cp` again must work, and
+//! the file it leaves must be there after the system was stopped and booted again.
 //!
 //! The audit service may have lost something too. Its next write is then refused, once, and it
 //! ends and is started again, which can be after the shell is done. So a fault is over, and the
@@ -51,7 +52,7 @@ const FAULTS: [Fault; 2] = [
     },
     Fault {
         byte: '\x06',
-        at: "commit",
+        at: "rename",
         writes: 3,
     },
 ];
@@ -78,8 +79,8 @@ fn counted(segment: &str, shell: u64) -> Result<[u64; 3], String> {
         .ok_or_else(|| "no count of crash-file yet".to_owned())
 }
 
-/// What `fault` must cause, in `segment` (the output since it was typed). Returns whether the old
-/// file must be whole: nothing was committed since the copy's first write.
+/// What `fault` must cause, in `segment` (the output since it was typed). Returns whether nothing
+/// was committed since the copy's first write.
 fn check_crash(segment: &str, shell: u64, fault: Fault, attempt: u32) -> Result<bool, String> {
     let armed = only_kernel_line(segment, "[HOOK] storage fault armed ")?;
     let pid = number(armed, "pid")?;
@@ -238,10 +239,8 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
         lane.session.expect_failure(Some(audit_refused(audit)));
         let faulted = lane.session.offset();
         let typed = format!("{}{COPY}; echo copied=$?", fault.byte);
-        let whole = lane.session_crash(&typed, shell, fault, attempt)?;
-        if whole {
-            expect(lane, shell, OLD, "after the fault, nothing committed")?;
-        }
+        let alone = lane.session_crash(&typed, shell, fault, attempt)?;
+        expect(lane, shell, OLD, "after the fault")?;
         let again = format!("{COPY}; echo again=$?");
         lane.serial("the same copy", &again, &mut |segment| {
             says(segment, shell, "again=0")
@@ -253,7 +252,7 @@ pub(crate) fn run(lane: &mut Lane, shell: u64) -> Result<(), XtaskError> {
                 check_rows(&before, segment)
             })?;
         lane.session.expect_failure(None);
-        println!("\n[SSD ] cp said so; old file checked={whole}; the second cp is right");
+        println!("\n[SSD ] cp said so; the old file is whole, committed meanwhile={}; the second cp is right", !alone);
     }
     Ok(())
 }
