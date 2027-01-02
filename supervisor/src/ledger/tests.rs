@@ -1313,6 +1313,81 @@ fn a_gone_file_the_app_made_goes_before_one_it_deleted() {
     );
 }
 
+/// #828: each `cp` or `>` over a file in home makes a new object and deletes the old one. The
+/// deleted ones make room, so a file that the shell only read stays in its list; they keep no name.
+#[test]
+fn files_replaced_through_home_do_not_push_a_live_file_off() {
+    const LIVE: u64 = HOME_FILE;
+    let mut index = LedgerIndex::new();
+    index.apply(&file(SHELL, LIVE, FileAccess::Read, 1, 10), 0, 1);
+    let saves = 3 * LEDGER_FILES_PER_APP as u64;
+    for n in 1..=saves {
+        for (object, mode) in [
+            (LIVE + n, FileAccess::Create),
+            (LIVE + n, FileAccess::Write),
+            (LIVE + n, FileAccess::Rename),
+            (LIVE + n - 1, FileAccess::Delete),
+        ] {
+            // The first one replaces nothing.
+            if object != LIVE {
+                index.apply(&file(SHELL, object, mode, 1, 10 + n), 0, 1);
+            }
+        }
+    }
+    let shell = index.app(SHELL).unwrap();
+    let entry = |object| shell.files().iter().find(|entry| entry.object == object);
+    assert!(entry(LIVE).is_some_and(|entry| !entry.known.gone), "live");
+    assert!(entry(LIVE + saves).is_some_and(|entry| !entry.known.gone));
+    let gone = shell.files().iter().filter(|entry| entry.known.gone);
+    assert_eq!(gone.clone().count(), LEDGER_FILES_PER_APP - 2);
+    assert!(gone.clone().all(|entry| entry.known.is_none()), "no name");
+    assert!(shell.files_rolled > 0);
+    // The marks are in the index on disk.
+    let mut block = [0u8; LEDGER_FILE_NAMES_BLOCK_BYTES];
+    shell.encode_file_names(&mut block);
+    let mut back = *shell;
+    back.files
+        .iter_mut()
+        .for_each(|entry| entry.known = KnownName::NONE);
+    assert!(back.decode_file_names(&block));
+    assert_eq!(&back, shell);
+}
+
+/// #828: a removal that was recorded and came to nothing is no end: a later access clears the
+/// mark. Through an app's own folder a removal marks nothing: the walk of that folder does.
+#[test]
+fn a_file_used_after_its_removal_is_not_gone() {
+    use clean_slate_native_abi::apps::APPS_DIRECTORY_ID;
+    use clean_slate_native_abi::directory::{DOCUMENTS_DIRECTORY_ID, HOME_DIRECTORY_ID};
+    for (directory, marked) in [
+        (HOME_DIRECTORY_ID, true),
+        (DOCUMENTS_DIRECTORY_ID, false),
+        (APPS_DIRECTORY_ID, false),
+    ] {
+        let mut index = LedgerIndex::new();
+        for (mode, gone) in [
+            (FileAccess::Write, false),
+            (FileAccess::Delete, marked),
+            (FileAccess::Read, false),
+        ] {
+            let mut event = AccessRecord::new(
+                HolderId(12),
+                SHELL,
+                ResourceClass::PersistentObject,
+                HOME_FILE,
+                Rights::READ,
+                mode.as_u8(),
+            )
+            .with_detail(directory)
+            .into_event();
+            event.timestamp_ns = 10;
+            index.apply(&bytes_of(&event), 0, 1);
+            let entry = index.app(SHELL).unwrap().files()[0];
+            assert_eq!(entry.known.gone, gone, "{directory:#x} {mode:?}");
+        }
+    }
+}
+
 /// #624: clearing one app's kept names clears them in each of its summaries, the closed one
 /// too, and no other app's; a live file's name and a gone file's modes, count and times stay;
 /// only the changed slots are dirty.
