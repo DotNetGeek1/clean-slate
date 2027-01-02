@@ -5,6 +5,8 @@
 
 use super::*;
 
+use clean_slate_block::fault_device::FailedFlush;
+
 /// The person's own file, under the first name the shell would take.
 const THEIRS: &[u8] = b".nsh-saving";
 
@@ -454,5 +456,86 @@ fn empty_output_makes_what_the_file_holds_durable() {
         assert_eq!(line(&mut machine.client(), command), Ok(()));
         let file = machine.durable(|sys| held(sys, HOME, b"file"));
         assert_eq!(file, "", "{command}");
+    }
+}
+
+/// The rename of a `cp` is carried out and its commit fails. One commit more makes it durable, and
+/// the copy is done; when that fails too, the message says that the outcome is not known. Storage
+/// crashes right after the command, so what was only staged is lost.
+#[test]
+fn a_rename_whose_commit_fails_is_committed_again() {
+    /// The flushes of one commit: the data, and then the block that names it.
+    const FLUSHES: u64 = 2;
+    let disk = Machine::disk(|machine| seeded(&mut machine.client()));
+    let run = |failed: &[u64]| {
+        let mut machine = Machine::from(&disk);
+        let store = machine.store.take().unwrap().into_inner();
+        let (device, faults) = (store.fault_device(), store.controller());
+        machine.store = Some(ObjectStore::mount(store).unwrap());
+        // The copy commits twice: the create, and the rename.
+        let rename = faults.flush_count() + FLUSHES;
+        device.configure(|config| {
+            config.failed_flushes = failed
+                .iter()
+                .map(|after| FailedFlush {
+                    flush: usize::try_from(rename + after).unwrap(),
+                    error: BlockIoError::Transport(BlockTransportError::ResetRequired),
+                })
+                .collect();
+        });
+        let told = line(&mut machine.client(), "cp source file");
+        let last = machine.ops[machine.ops.len() - 2..].to_vec();
+        let flushes = faults.flush_count() - rename;
+        machine.crash();
+        let sys = &mut Process::new(&mut machine, READER);
+        (told, last, flushes, held(sys, HOME, b"file"), temps(sys))
+    };
+    let (told, last, flushes, file, _) = run(&[]);
+    assert_eq!((told, flushes, file.as_str()), (Ok(()), FLUSHES, "1300xn"));
+    assert_eq!(last, [OBJECT_OP_LOOKUP, OBJECT_OP_RENAME]);
+
+    let (told, last, _, file, left) = run(&[0]);
+    assert_eq!((told, file.as_str()), (Ok(()), "1300xn"));
+    assert_eq!(last, [OBJECT_OP_LOOKUP, OBJECT_OP_COMMIT]);
+    assert_eq!(left, Vec::<String>::new());
+
+    let (told, _, _, file, left) = run(&[0, 1]);
+    let message = told.unwrap_err();
+    assert!(message.contains("it is not known which"), "{message}");
+    assert_eq!(file, "700xo", "the crash undid the rename");
+    assert_eq!(left, [".nsh-saving-2"]);
+    assert!(
+        message.contains("(.nsh-saving-2 may be left in the home folder"),
+        "{message}"
+    );
+}
+
+/// Another program moves a file of its own over the target while `>` writes the new one: that file
+/// stays. Before each request from the making of the new file to the look-up before the rename.
+#[test]
+fn a_file_moved_over_the_target_meanwhile_is_not_replaced() {
+    let disk = Machine::disk(|machine| {
+        let sys = &mut machine.client();
+        seeded(sys);
+        seed(sys, HOME, b"letter", &bytes(b'l', 50));
+    });
+    let command = format!("echo -n {} > file", "n".repeat(1300));
+    let ops = {
+        let mut machine = Machine::from(&disk);
+        line(&mut machine.client(), &command).unwrap();
+        machine.ops.clone()
+    };
+    let made = ops.iter().position(|op| *op == OBJECT_OP_CREATE_FILE);
+    let looked_up = ops.len() - 2;
+    assert_eq!(ops[looked_up..], [OBJECT_OP_LOOKUP, OBJECT_OP_RENAME]);
+    for at in made.unwrap()..=looked_up {
+        let mut machine = Machine::from(&disk);
+        machine.other_line = Some((at, "mv letter file".to_string()));
+        let told = line(&mut machine.client(), &command);
+        let refused = "nsh: file: another file has this name now".to_string();
+        assert_eq!(told, Err(refused), "{at}");
+        assert_eq!(temps(&mut machine.client()), Vec::<String>::new(), "{at}");
+        let file = machine.durable(|sys| held(sys, HOME, b"file"));
+        assert_eq!(file, "50xl", "{at}");
     }
 }
