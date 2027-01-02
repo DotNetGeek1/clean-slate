@@ -17,10 +17,11 @@ use super::*;
 use crate::m10_spawn::{app_files, asked_memory, bits, hash_of, installed};
 use crate::package::greeter_package_named;
 use crate::serial_input_lane::{accept_serial, MAX_RECEIVE_BYTES};
+use crate::serial_port::lost_to;
 use crate::slatefs_disks::{
     contents, programs_disk, Entry, ProgramsDisk, DOCUMENT, HOME_FILE, HOME_FOLDER,
 };
-use crate::system_shell::{check_native_boot, prompt_after, NATIVE_PROMPT};
+use crate::system_shell::{check_native_boot, prompt_after, qemu_state, NATIVE_PROMPT};
 
 const APP: &str = "greeter";
 /// The first number an installed app gets (`PROGRAM_INSTALLED_MIN`).
@@ -166,11 +167,11 @@ pub(super) fn run(
     let talk = converse(&mut vm.qemu, &listener, &steps);
     let took = started.elapsed();
     peer.shutdown();
-    let talk = talk?;
+    let (talk, port_failed) = talk?;
     let transcript = folder.join(case.log);
     fs::write(&transcript, &talk.serial)?;
     let after = look(fs::read(disk)?, &roots);
-    let figures = judge(case, &steps, &talk, &before, &after)
+    let figures = with_port(judge(case, &steps, &talk, &before, &after), port_failed)
         .map_err(|failure| failed(title, &failure, &transcript))?;
     println!(
         "{title} PASS in {took:?}: {} commands, {figures:?}",
@@ -192,12 +193,13 @@ struct Talk {
     typed: Vec<usize>,
 }
 
-/// Runs QEMU and types the commands ([`type_steps`]), for [`BOOT_TIMEOUT`] at most.
+/// Runs QEMU and types the commands ([`type_until_end`]), for [`BOOT_TIMEOUT`] at most. Also says
+/// how the serial port failed, if it did before the host stopped QEMU.
 fn converse(
     qemu: &mut Command,
     listener: &TcpListener,
     steps: &[Step],
-) -> Result<Talk, XtaskError> {
+) -> Result<(Talk, Option<String>), XtaskError> {
     let deadline = Instant::now() + BOOT_TIMEOUT;
     qemu.stdin(Stdio::null()).stdout(Stdio::null());
     let mut child = ReapOnDrop(qemu.spawn()?);
@@ -205,28 +207,54 @@ fn converse(
     let mut writer = stream.writer()?;
     let (sender, events) = mpsc::channel();
     let reader = spawn_output_reader(stream, false, sender);
-    let mut talk = type_steps(&events, &mut writer, steps, deadline);
-    child.kill()?;
-    child.wait()?;
-    join_output_reader(reader);
-    for event in events.try_iter() {
-        take(event, deadline, &mut talk.serial);
-    }
-    Ok(talk)
-}
-
-/// Types each command once the system, or the command before it, is done. Ends after the last answer,
-/// at `deadline`, or when the serial port fails or gives nothing more; [`judge`] says what is missing.
-fn type_steps(
-    events: &mpsc::Receiver<OutputEvent>,
-    writer: &mut impl Write,
-    steps: &[Step],
-    deadline: Instant,
-) -> Talk {
     let mut talk = Talk {
         serial: String::new(),
         typed: Vec::new(),
     };
+    let failed = match type_until_end(&events, &mut writer, steps, deadline, &mut talk) {
+        Some(error) => Some(format!(
+            "reading the serial port failed ({error}); QEMU {}",
+            qemu_state(&mut child)?
+        )),
+        None => None,
+    };
+    child.kill()?;
+    child.wait()?;
+    join_output_reader(reader);
+    for event in events.try_iter() {
+        match event {
+            // The host ended QEMU, and what the reset lost was not read in time.
+            OutputEvent::ReadError(error) => eprintln!("the serial port: {error}"),
+            event => drop(take(event, deadline, &mut talk.serial)),
+        }
+    }
+    Ok((talk, failed))
+}
+
+/// `judged`, which a serial port that `failed` breaks whatever it is: QEMU was to run on.
+fn with_port<T>(judged: Result<T, GateFailure>, failed: Option<String>) -> Result<T, GateFailure> {
+    let Some(failed) = failed else {
+        return judged;
+    };
+    let (mut broken, missing) = match judged {
+        Ok(_) => (Vec::new(), Vec::new()),
+        Err(GateFailure::NoVerdict { missing }) => (Vec::new(), missing),
+        Err(GateFailure::RuleFailed { broken, missing }) => (broken, missing),
+    };
+    broken.push(failed);
+    Err(GateFailure::RuleFailed { broken, missing })
+}
+
+/// Types each command once the system, or the command before it, is done. Ends after the last answer,
+/// at `deadline`, or when the serial port gives nothing more; [`judge`] says what is missing. Or when
+/// the port fails: the error is returned, and what a reset lost is in `talk` for [`judge`].
+fn type_until_end(
+    events: &mpsc::Receiver<OutputEvent>,
+    writer: &mut impl Write,
+    steps: &[Step],
+    deadline: Instant,
+    talk: &mut Talk,
+) -> Option<std::io::Error> {
     let mut scanned = 0;
     loop {
         // Only an answer whose prompt is in the new output can have become whole.
@@ -244,7 +272,7 @@ fn type_steps(
         let next = steps.get(talk.typed.len());
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() || ready && next.is_none() {
-            return talk;
+            return None;
         }
         if let Some(next) = next.filter(|_| ready) {
             talk.typed.push(talk.serial.len());
@@ -253,31 +281,42 @@ fn type_steps(
                     "the serial port took not all of {:?}: {error}",
                     next.command
                 );
-                return talk;
+                return None;
             }
         }
         let Ok(event) = events.recv_timeout(left) else {
-            return talk;
+            return None;
         };
-        take(event, deadline, &mut talk.serial);
+        if let Some(error) = take(event, deadline, &mut talk.serial) {
+            return Some(error);
+        }
         // And what is queued behind it, as the reader may hand over a byte at a time; but not for
         // ever, if the guest never stops printing.
         while talk.serial.len() - scanned < MAX_RECEIVE_BYTES && Instant::now() < deadline {
             let Ok(event) = events.try_recv() else {
                 break;
             };
-            take(event, deadline, &mut talk.serial);
+            if let Some(error) = take(event, deadline, &mut talk.serial) {
+                return Some(error);
+            }
         }
     }
 }
 
-/// Adds the output that was read before `deadline`.
-fn take(event: OutputEvent, deadline: Instant, serial: &mut String) {
+/// Adds the output that was read before `deadline`. Returns the error the serial port ended with,
+/// with the output added that a reset lost: it can complete nothing, as the boot has failed.
+fn take(event: OutputEvent, deadline: Instant, serial: &mut String) -> Option<std::io::Error> {
     match event {
         OutputEvent::Chunk(chunk) if chunk.received_at < deadline => push_echoed(&chunk, serial),
-        OutputEvent::ReadError(error) => eprintln!("the serial port: {error}"),
+        OutputEvent::ReadError(error) => {
+            serial.push_str(&String::from_utf8_lossy(
+                lost_to(&error).unwrap_or_default(),
+            ));
+            return Some(error);
+        }
         OutputEvent::Chunk(_) | OutputEvent::Finished | OutputEvent::DriverWake => {}
     }
+    None
 }
 
 /// What was printed between the echo of `step`'s command and the next prompt, once that is there.
@@ -423,6 +462,7 @@ fn check_loader(case: &ProgramsCase, shell: u64, boot: &mut Boot<'_>) {
 
 #[cfg(test)]
 mod tests {
+    use crate::serial_port::test_support::reset_port;
     use crate::system_shell::expected_native_authority;
     use crate::OutputChunk;
 
@@ -738,6 +778,78 @@ mod tests {
 
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// [`type_until_end`] on a port that does not fail.
+    fn type_steps(
+        events: &mpsc::Receiver<OutputEvent>,
+        writer: &mut impl Write,
+        steps: &[Step],
+        deadline: Instant,
+    ) -> Talk {
+        let (talk, failed) = type_all(events, writer, steps, deadline);
+        assert!(failed.is_none(), "{failed:?}");
+        talk
+    }
+
+    fn type_all(
+        events: &mpsc::Receiver<OutputEvent>,
+        writer: &mut impl Write,
+        steps: &[Step],
+        deadline: Instant,
+    ) -> (Talk, Option<std::io::Error>) {
+        let mut talk = Talk {
+            serial: String::new(),
+            typed: Vec::new(),
+        };
+        let failed = type_until_end(events, writer, steps, deadline, &mut talk);
+        (talk, failed)
+    }
+
+    /// Ends QEMU right behind the answer to the last command, which a reset loses and its log has.
+    struct CrashingTypist<'a>(Typist<'a>, &'a str);
+
+    impl Write for CrashingTypist<'_> {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let typed = &self.0.typed;
+            let number = typed.iter().filter(|byte| **byte == b'\r').count();
+            let Talk { serial, typed } = self.0.talk;
+            if number + 1 < typed.len() {
+                return self.0.write(bytes);
+            }
+            let lost = format!("{}{}", self.1, &serial[typed[number]..]);
+            spawn_output_reader(reset_port("", Some(&lost)), false, self.0.sender.clone());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_boot_whose_last_answer_was_recovered_fails_every_time() {
+        let noise = "x\n".repeat(4096);
+        for case in &CASES {
+            let (steps, talk) = good(case);
+            for run in 0..40 {
+                let (sender, events) = mpsc::channel();
+                send(&sender, &talk.serial[..talk.typed[0]], Instant::now());
+                let typist = Typist {
+                    sender,
+                    talk: &talk,
+                    typed: Vec::new(),
+                    fails_at: None,
+                };
+                let mut typist = CrashingTypist(typist, ["", &noise][run % 2]);
+                let deadline = Instant::now() + BOOT_TIMEOUT;
+                let (got, failed) = type_all(&events, &mut typist, &steps, deadline);
+                let judged = verdict(case, &steps, &got, disk(1, "text"));
+                // All of it is there to be judged, and nothing but the port is wrong.
+                let failed = failed.map(|error| error.to_string());
+                breaks_only(with_port(judged, failed), "connection was reset");
+            }
         }
     }
 

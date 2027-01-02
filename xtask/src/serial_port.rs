@@ -5,8 +5,9 @@
 //! read yet: the guest's last lines, if the reader is a moment late. QEMU also writes what it
 //! sends to the chardev's `logfile`, so [`SerialPort`] reads the rest from there.
 
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -32,15 +33,51 @@ pub(crate) fn chardev(port: u16) -> String {
     )
 }
 
-/// Reads the guest's output. After a reset it gives the rest of it from QEMU's log and then the
-/// end, or fails if it cannot. That output counts as read when it is given, so a deadline treats
-/// it like any other.
+/// Whether `name` is that of a [`SerialPort`]'s log.
+pub(crate) fn is_log(name: &str) -> bool {
+    name.starts_with("com1.") && name.ends_with(".log")
+}
+
+/// The error a [`SerialPort`] ends with after a reset: what the reset lost, from QEMU's log. That
+/// output and the end are one event of every reader, so no loop can act on the one before it has
+/// the other. Only a wait for QEMU's own exit may go on with it ([`lost_to`]).
+#[derive(Debug)]
+struct Reset {
+    lost: Vec<u8>,
+    error: io::Error,
+}
+
+impl fmt::Display for Reset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (lost, error) = (self.lost.len(), &self.error);
+        write!(
+            f,
+            "the serial connection was reset; {lost} lost bytes recovered from QEMU's log ({error})"
+        )
+    }
+}
+
+impl std::error::Error for Reset {}
+
+/// What a reset lost, if `error` is one whose output was recovered.
+pub(crate) fn lost_to(error: &io::Error) -> Option<&[u8]> {
+    let reset = error.get_ref()?.downcast_ref::<Reset>()?;
+    Some(&reset.lost)
+}
+
+/// Says that a wait for QEMU's exit goes on with what the reset `error` lost, if it lost any.
+pub(crate) fn note_recovered(error: &io::Error) {
+    if lost_to(error).is_some_and(|lost| !lost.is_empty()) {
+        println!("\n[COM1] {error}");
+    }
+}
+
+/// Reads the guest's output. A reset ends it with a [`Reset`], or if what was lost cannot be
+/// recovered, with an error that says so.
 pub(crate) struct SerialPort {
     stream: TcpStream,
     log: PathBuf,
     received: Vec<u8>,
-    /// What a reset lost.
-    recovered: Option<Cursor<Vec<u8>>>,
 }
 
 impl SerialPort {
@@ -50,7 +87,6 @@ impl SerialPort {
             stream,
             log: log_path(port),
             received: Vec::new(),
-            recovered: None,
         }
     }
 
@@ -62,17 +98,6 @@ impl SerialPort {
 
 impl Read for SerialPort {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        if let Some(recovered) = &mut self.recovered {
-            let read = recovered.read(buffer)?;
-            let lost = recovered.get_ref().len();
-            // Said once the lane has taken it, not for a QEMU that the lane is done with and kills.
-            if read == 0 && lost > 0 {
-                println!(
-                    "\n[COM1] the serial connection was reset; {lost} lost bytes recovered from QEMU's log"
-                );
-            }
-            return Ok(read);
-        }
         let reset = match self.stream.read(buffer) {
             Ok(read) => {
                 self.received.extend_from_slice(&buffer[..read]);
@@ -94,7 +119,7 @@ impl Read for SerialPort {
                     format!("the serial connection was reset and output was lost: {reason}");
                 io::Error::new(reset.kind(), format!("{message} ({reset})"))
             })?;
-        self.recovered.insert(Cursor::new(lost)).read(buffer)
+        Err(io::Error::new(reset.kind(), Reset { lost, error: reset }))
     }
 }
 
@@ -141,8 +166,11 @@ fn open_unwritten(path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
-/// What `log` holds beyond `received`, which must be exactly how it starts. It is not if the reader
-/// once left so much unread that the socket was full: QEMU logs a byte again when it retries it.
+/// What `log` holds beyond `received`, which must be exactly how it starts.
+///
+/// If the reader once left so much unread that the socket was full, a byte QEMU had to retry is in
+/// the log once more than the guest printed it. That is found among the bytes received, but not in
+/// what was lost: there it can only spoil the line it is in.
 fn lost_output(received: &[u8], log: Vec<u8>) -> Result<Vec<u8>, String> {
     let mut printed = if cfg!(windows) {
         without_text_mode(&log)?
@@ -230,9 +258,10 @@ mod tests {
     fn output_lost_to_a_reset_is_read_from_the_log() {
         let mut port = reset_port(PRINTED, Some(PRINTED));
         let log = port.log.clone();
-        let mut read = String::new();
-        port.read_to_string(&mut read).expect("recovered");
-        assert_eq!(read, PRINTED);
+        let mut read = Vec::new();
+        let error = port.read_to_end(&mut read).expect_err("a reset");
+        read.extend_from_slice(lost_to(&error).expect("recovered"));
+        assert_eq!(read, PRINTED.as_bytes());
         drop(port);
         assert!(!log.exists());
     }
@@ -247,7 +276,9 @@ mod tests {
         ] {
             let mut port = reset_port("", log);
             port.received = received.into();
-            let error = port.read(&mut [0; 64]).unwrap_err().to_string();
+            let error = port.read(&mut [0; 64]).unwrap_err();
+            assert!(lost_to(&error).is_none());
+            let error = error.to_string();
             assert!(error.contains("was reset and output was lost"), "{error}");
         }
     }

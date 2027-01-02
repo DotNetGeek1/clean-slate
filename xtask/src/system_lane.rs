@@ -83,7 +83,7 @@ use crate::system_boot::{
 };
 use crate::system_shell::{
     check_busybox_boot, check_lines, check_native_boot, kernel_lines, lines, only_kernel_line,
-    port_gone, prompt_after, whole_lines_at, OutputChecks, Shell, ShellKind, SHELL_SERVICE,
+    prompt_after, whole_lines_at, OutputChecks, Shell, ShellKind, SHELL_SERVICE,
 };
 use crate::{
     announce_qemu_version, prepare_vm, workspace_root, xtask_artifact_root, ReapOnDrop,
@@ -1379,7 +1379,7 @@ fn converse(
         let (expired, late) = match received {
             Received::Deadline(late) => (true, late),
             received => {
-                if let Some(gone) = port_gone(received, child)? {
+                if let Some(gone) = checks.port_gone(received, child, &transcript)? {
                     return fail(&transcript, gone);
                 }
                 (settle_until.is_some(), None)
@@ -1431,7 +1431,7 @@ fn converse(
                     // the lane. It is read before the next step is typed, so it belongs before
                     // that one's output.
                     let (received, printed) = after_deadline(rx, late, &mut transcript);
-                    if let Some(gone) = port_gone(received, child)? {
+                    if let Some(gone) = checks.port_gone(received, child, &transcript)? {
                         return fail(&transcript, gone);
                     }
                     if let Some(bad) = checks.next_in(&transcript) {
@@ -1499,6 +1499,7 @@ mod tests {
     use super::*;
     use crate::serial_input_lane::test_support::{read_at, running_child, LATE_FAILURES};
     use crate::serial_input_lane::SerialEvent;
+    use crate::serial_port::test_support::reset_port;
     use crate::system_shell::{expected_authority, expected_native_authority, NATIVE_READY_SUFFIX};
 
     /// [`receive_until`] as the drive loops call it, its deadline far off.
@@ -1689,6 +1690,63 @@ mod tests {
             .iter()
             .map(|text| read_at(text, now + Duration::from_secs(3600)));
         std::iter::once(read_at(&hi, now)).chain(late).collect()
+    }
+
+    /// Ends QEMU right behind its answer, which a reset loses and its log has.
+    struct CrashingGuest(mpsc::Sender<SerialRead>, String);
+
+    impl Write for CrashingGuest {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            spawn_serial_reader(reset_port("", Some(&self.1)), self.0.clone());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// (In parallel, as each boot takes three seconds to settle.)
+    #[test]
+    fn a_last_step_whose_answer_was_recovered_fails_every_time() {
+        const STEPS: [Step; 1] = [Step {
+            name: "hi",
+            send: b"echo hi\r",
+            expect: Expect::Network {
+                lines: &["hi"],
+                fixture_a_answers: 0,
+                http_responses: 0,
+                allowed: None,
+            },
+        }];
+        std::thread::scope(|scope| {
+            for run in 0..40 {
+                scope.spawn(move || {
+                    let (tx, rx) = mpsc::channel();
+                    let kernel_boot = format!("[BOOT] UEFI memory map acquired\n{}", boot());
+                    tx.send(read_at(&kernel_boot, Instant::now())).unwrap();
+                    let more = "[BOOT] more\n".repeat([0, 700][run % 2]);
+                    let hi = format!("echo hi\r\n[CON ] pid={SHELL}: hi\n{}", prompt_line());
+                    let error = converse(
+                        &rx,
+                        &mut CrashingGuest(tx, more + &hi),
+                        &mut running_child(),
+                        &FixtureCounts::default,
+                        &Boot {
+                            steps: &STEPS,
+                            transcript: "serial-recovered-test.log",
+                            ..NATIVE_BOOT
+                        },
+                        STEP_TIMEOUT,
+                        Instant::now() + Duration::from_secs(600),
+                    )
+                    .expect_err("QEMU is gone")
+                    .to_string();
+                    assert!(error.contains("connection was reset"), "{error}");
+                    assert!(error.contains("QEMU was still running"), "{error}");
+                });
+            }
+        });
     }
 
     /// #733: a step completes on output read in time, and what was read after its timeout and is

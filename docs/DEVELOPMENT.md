@@ -1139,12 +1139,15 @@ QEMU ends without closing its serial socket, and Windows then resets the connect
 the reader had not read yet: the guest's last lines. QEMU therefore logs COM1 to a file too
 (`-chardev socket,…,logfile=target/com1.<pid>.<port>.log`), and `SerialPort`
 (`xtask/src/serial_port.rs`) takes the rest from there after a reset, once QEMU has closed the log.
-What came over the socket must be exactly how the log begins. The rest counts as read when it is
-taken from the log, so the deadlines and the failure checks treat it like any other output, and the
-lane prints `[COM1] the serial connection was reset; N lost bytes recovered from QEMU's log`. If the
-log does not fit, is missing or stays open for 5 s, the port fails, and `Session::wait_for_exit`
-with it: `the serial connection was reset and output was lost`. This covers every lane with COM1 on
-a socket. The lanes with COM1 on `-serial stdio` read a pipe, which keeps what was written to it.
+What came over the socket must be exactly how the log begins. The rest reaches the loop together with
+the reset, as one event, and is saved and checked for failures. It counts only where QEMU's exit is
+what is awaited; the lane then prints `[COM1] the serial connection was reset; N lost bytes recovered
+from QEMU's log`. Every other wait fails with the reset and QEMU's state, even if the line it waits
+for was recovered: QEMU was to run on. If the log does not fit, is missing or stays open for 5 s, the
+wait for the exit fails too: `the serial connection was reset and output was lost`. This covers every
+lane with COM1 on a socket. The lanes with COM1 on `-serial stdio` read a pipe, which keeps what was
+written to it. Logs that a killed xtask leaves behind are swept after an hour, with the stale OVMF
+vars copies.
 
 When the pass that decides a step or a wait finds its time up and nothing read in time left, the
 loop also takes what is queued behind that point before it types the next step or passes. None of
