@@ -13,8 +13,9 @@
 //! - [`session`]: the compositor protocol client, sans IO.
 //! - [`reference`]: the reference states and their probes.
 //! - [`host`]: the runtime compositor client as the session's host.
-//! - [`run`]: the loop over the window's events and the stop notice.
-//! - [`stop`]: how long a stop's rescue save keeps trying while storage is busy (#823).
+//! - [`run`]: the loop over the window's events and the stop notice, and the rescue save of text
+//!   not saved when a stop or the loss of the window ends it.
+//! - [`stop`]: how long a rescue save keeps trying while storage is busy (#823).
 //! - [`state`]: the last open document, kept in the app's own state directory (#464).
 
 #![cfg_attr(not(test), no_std)]

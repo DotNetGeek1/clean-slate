@@ -54,8 +54,8 @@ const ELSEWHERE_SAVE: &str = "Opened from elsewhere: Save copy (Ctrl+Shift+S) ke
 /// The theme every part of the window paints with.
 pub const THEME: &Theme = &CLEAN_SLATE_DARK;
 
-/// #665: tries a stop's save of a dirty buffer makes while storage is busy
-/// ([`App::stop_waiting`]).
+/// #665: tries a rescue save of a dirty buffer makes while storage is busy
+/// ([`App::rescue_waiting`]).
 pub const STOP_BUSY_TRIES: u32 = 5;
 
 /// `attempt`, made again after `wait` while it fails `Error::WouldBlock`, [`STOP_BUSY_TRIES`]
@@ -773,6 +773,14 @@ impl App {
     /// `STOP_BUSY_TRIES - 1` waits, so a stop stays well inside its grace period. A store that
     /// waits out a busy queue by itself (`DocStore::stop_by`, #823) needs no `wait`.
     pub fn stop_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
+        let saved = self.rescue_waiting(store, wait);
+        self.log(format!("[DOC ] stop saved={saved}\n"));
+        saved
+    }
+
+    /// The save of [`Self::stop_waiting`] alone, without its `stop` line: also for a window that
+    /// was lost (#823), which is no stop.
+    pub fn rescue_waiting(&mut self, store: &mut dyn Store, wait: &mut dyn FnMut()) -> usize {
         let mut saved = 0;
         if let Some(open) = self.open.filter(|open| open.elsewhere) {
             if self.editor.is_dirty() && open.read_only.is_none() {
@@ -801,7 +809,6 @@ impl App {
                 }
             }
         }
-        self.log(format!("[DOC ] stop saved={saved}\n"));
         saved
     }
 

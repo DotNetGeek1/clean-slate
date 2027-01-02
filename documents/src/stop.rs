@@ -7,6 +7,9 @@
 //! that leaves open whether the request was carried out included. Before a stop it changes
 //! nothing.
 //!
+//! A window lost with text not saved (`crate::run`) gets the same rescue, as if a stop had been
+//! asked for at that moment; or by the deadline of a stop that was asked for already.
+//!
 //! How long before the deadline each part of a save gives up. The times are from 200 measured
 //! saves on a busy PC (#823):
 //!

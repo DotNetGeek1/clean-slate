@@ -1,11 +1,17 @@
 //! The app's life once it is connected to the compositor: its window, then its events and the
 //! stop notice (#374) through one work set, until something ends it. Over any [`Syscalls`], so
 //! that host tests run it whole.
+//!
+//! Text not saved yet is saved aside before the app ends, unless the person discarded it: at a
+//! stop, and when the window is lost (#823), because the compositor ended or closed the
+//! connection, or the app could not draw or wait any more.
 
+use clean_slate_native_abi::service_stop::{stop_deadline_after, SERVICE_STOP_GRACE_NS};
 use clean_slate_runtime::port::{Deadline, Wait, WorkSet};
-use clean_slate_runtime::{process, Error, Syscalls};
+use clean_slate_runtime::process::{self, StopNotice};
+use clean_slate_runtime::{clock, Error, Syscalls};
 
-use crate::app::STOP_BUSY_TRIES;
+use crate::app::{App, STOP_BUSY_TRIES};
 use crate::host::{allocate_buffers, Client};
 use crate::report::ready_line;
 use crate::state::LastOpen;
@@ -14,16 +20,14 @@ use crate::{DocStore, ExitReason, Outcome, Session, Store};
 /// Work-set bits: the compositor connection, and the stop notice (#374).
 pub const COMPOSITOR_BIT: u32 = 0;
 pub const STOP_BIT: u32 = 1;
-/// A bit nothing is bound to: a stop's wait for a busy storage queue sleeps on it.
+/// A bit nothing is bound to: a rescue's wait for a busy storage queue sleeps on it.
 pub const IDLE_BIT: u32 = 2;
-/// #665: how long a stop waits between tries of a save the busy storage queue refused, when the
-/// stop's deadline is not known or too near for `DocStore::stop_by`.
+/// #665: how long a rescue waits between tries of a save the busy storage queue refused, when its
+/// deadline is not known or too near for `DocStore::stop_by`.
 const STOP_BUSY_WAIT_NS: u64 = 50_000_000;
 // The waits take at most a tenth of the stop grace period init gives the app.
-const _: () = assert!(
-    (STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS
-        <= clean_slate_native_abi::service_stop::SERVICE_STOP_GRACE_NS / 10
-);
+const _: () =
+    assert!((STOP_BUSY_TRIES as u64 - 1) * STOP_BUSY_WAIT_NS <= SERVICE_STOP_GRACE_NS / 10);
 
 /// Why the app ended, beyond the session's own outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,7 +47,7 @@ pub fn drain(log: &mut dyn FnMut(&str), session: &mut Session) {
 }
 
 /// Maps the window over `client`, which is connected, and runs the app until it ends. `log`
-/// takes each console line.
+/// takes each console line. When the window is lost, `client` is closed before text is saved.
 pub fn attached<S: Syscalls, L: Store>(
     log: &mut dyn FnMut(&str),
     client: &mut Client<S>,
@@ -66,7 +70,37 @@ pub fn attached<S: Syscalls, L: Store>(
     {
         return End::WaitFailed;
     }
-    let stop = process::StopNotice::bind(client.sys(), work, STOP_BIT);
+    let stop = StopNotice::bind(client.sys(), work, STOP_BIT);
+    let end = events(log, client, store, last, session, work, stop);
+    // #823: the window is lost. Discarded text stays dirty when the close that followed failed:
+    // `wants_exit` tells it from text to keep.
+    let app = session.app();
+    if end != End::Stopped && app.is_dirty() && !app.wants_exit() {
+        // The compositor has the connection and its buffers back before the save, which can take
+        // a while.
+        client.shut_down();
+        // Only a stop sets the app a time to end by. Without one it takes as long as a stop would
+        // give it. The clock is read first: the deadline of a stop asked for after that is later.
+        let now = clock::monotonic(client.sys()).ok();
+        let asked = process::stop_requested(client.sys()).ok().flatten();
+        let deadline = asked.or(now.map(stop_deadline_after));
+        let save = App::rescue_waiting;
+        rescue(log, client.sys(), store, session, work, deadline, save);
+    }
+    end
+}
+
+/// Hands the window's events to the session until it ends, the stop notice comes, or the wait
+/// fails.
+fn events<S: Syscalls, L: Store>(
+    log: &mut dyn FnMut(&str),
+    client: &mut Client<S>,
+    store: &mut DocStore<S>,
+    last: &mut LastOpen<L>,
+    session: &mut Session,
+    work: WorkSet,
+    stop: StopNotice,
+) -> End {
     let mut outcome = session.start(client);
     let mut announced = false;
     while outcome == Outcome::Continue {
@@ -76,28 +110,9 @@ pub fn attached<S: Syscalls, L: Store>(
             Wait::FOREVER,
         ) {
             Ok(ready) if stop.asked(ready) => {
-                // #823: the store sends a refused request again until shortly before the
-                // deadline, and then lets no further try of the save begin.
                 let deadline = process::stop_requested(client.sys()).ok().flatten();
-                // #826: an error owed for an earlier crash of storage is not the rescue's.
-                if session.app().is_dirty() {
-                    store.take_old_refusal(deadline);
-                }
-                let keeps_trying = store.stop_by(deadline, work, IDLE_BIT);
-                // #665: without that, a busy storage queue gets a few short waits before the
-                // text is given up on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at
-                // most).
-                let mut wait = || {
-                    if keeps_trying {
-                        return;
-                    }
-                    if let Ok(now) = clean_slate_runtime::clock::monotonic(client.sys()) {
-                        let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
-                        let _ = work.sleep_until(client.sys(), 1 << IDLE_BIT, deadline);
-                    }
-                };
-                session.app_mut().stop_waiting(store, &mut wait);
-                drain(log, session);
+                let save = App::stop_waiting;
+                rescue(log, client.sys(), store, session, work, deadline, save);
                 return End::Stopped;
             }
             Ok(ready) => ready,
@@ -130,4 +145,37 @@ pub fn attached<S: Syscalls, L: Store>(
         }
     }
     End::Session(outcome)
+}
+
+/// Saves text not saved yet aside with `save`, by `deadline` (`None` when that is not known),
+/// and logs how it went.
+fn rescue<S: Syscalls>(
+    log: &mut dyn FnMut(&str),
+    sys: &mut S,
+    store: &mut DocStore<S>,
+    session: &mut Session,
+    work: WorkSet,
+    deadline: Option<u64>,
+    save: fn(&mut App, &mut dyn Store, &mut dyn FnMut()) -> usize,
+) {
+    // #826: an error owed for an earlier crash of storage is not the rescue's.
+    if session.app().is_dirty() {
+        store.take_old_refusal(deadline);
+    }
+    // #823: the store sends a refused request again until shortly before the deadline, and then
+    // lets no further try of the save begin.
+    let keeps_trying = store.stop_by(deadline, work, IDLE_BIT);
+    // #665: without that, a busy storage queue gets a few short waits before the text is given up
+    // on (`STOP_BUSY_TRIES`, `STOP_BUSY_WAIT_NS` apart: 200 ms at most).
+    let mut wait = || {
+        if keeps_trying {
+            return;
+        }
+        if let Ok(now) = clock::monotonic(sys) {
+            let deadline = Deadline::after(now, STOP_BUSY_WAIT_NS);
+            let _ = work.sleep_until(sys, 1 << IDLE_BIT, deadline);
+        }
+    };
+    save(session.app_mut(), store, &mut wait);
+    drain(log, session);
 }

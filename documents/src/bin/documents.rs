@@ -5,7 +5,8 @@
 //! which maps its window, then waits on the connection and the stop notice through one work
 //! set. It never wakes on its own. Closing the window asks about unsaved changes first; the
 //! stop notice (#374) saves a dirty buffer to `<name>.unsaved` and ends it. It keeps trying
-//! until shortly before the kernel ends the app (#823, `clean_slate_documents::stop`).
+//! until shortly before the kernel ends the app (#823, `clean_slate_documents::stop`). A lost
+//! window (the compositor ended, say) saves the buffer aside in the same way.
 //!
 //! Authority is exactly what its manifest row grants: `Graphics{GFX_CONNECT}`, the console
 //! its lines go to, `READ | WRITE | DIRECTORY` on the Documents folder alone, and the same on
